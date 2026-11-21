@@ -28,6 +28,12 @@ _Noreturn void process_exit(i32 status) {
     __builtin_trap();
 }
 
+i64 platform_read_stdin(void *buf, usize size) {
+    i64 r;
+    do r = darwin_call(D_READ, 0, (usize)buf, size, 0, 0, 0); while (r == -4);
+    return r;
+}
+
 void write_all(u32 fd, const void *data, usize size) {
     const u8 *p = data;
     while (size) {

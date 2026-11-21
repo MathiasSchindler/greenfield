@@ -500,6 +500,7 @@ smoke: all audit
 	sh src/tools/check.sh "$(BUILD)" "$(ARCH)" smoke
 
 clean:
+	rm -f $(EMU_BIN) $(EMU_TEST) $(EMU_OBJECTS) $(EMU_OBJECTS:.o=.d) $(BUILD)/emu_main.o $(BUILD)/emu_main.d $(BUILD)/emu_check.o $(BUILD)/emu_check.d $(EMU_MINI) $(BUILD)/emu_mini_guest.o $(EMU_BENCH_IMAGE) $(BUILD)/emu_bench_guest.o
 	rm -f $(DOCS_SMOKE) $(DOCS_OBJECTS) $(DOCS_OBJECTS:.o=.d)
 	rm -f $(DOCS_SERVER) $(DOCS_SERVER_OBJECTS) $(DOCS_SERVER_OBJECTS:.o=.d) $(DOCS_WASM) $(DOCS_ASSETS)
 	rm -f $(DOCS_TEST) $(DOCS_TEST_WASM) $(DOCS_TEST_OBJECT) $(DOCS_TEST_OBJECT:.o=.d)
@@ -522,5 +523,6 @@ ifeq ($(LTO),1)
 		$(PGO_ROOTS) $(BUILD)/profile_macos.d $(BUILD)/pgo-selection $(BUILD)/pgo-selection.tmp
 endif
 
+include src/projects/emu/build.mk
 include src/tools/conformance/check.mk
 -include $(wildcard $(BUILD)/*.d) $(wildcard $(LINKER_BUILD)/*.d)

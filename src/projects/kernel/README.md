@@ -21,6 +21,10 @@ make kernel-boot-bench # measure QEMU launch and guest boot phases
 
 Running requires `qemu-system-x86_64`. The target uses QEMU's TCG emulation,
 including on an ARM64 host, with no disk or network attached by default.
+The experimental [in-tree emulator](../emu/README.md) boots the same
+Multiboot image and can run shell commands from preloaded serial input or
+host stdin. Hardware beyond the emulator's narrow serial-console model
+still requires QEMU.
 All interactive sessions use `make kernel-run`, with optional settings:
 
 | Setting | Behavior |

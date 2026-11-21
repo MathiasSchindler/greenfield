@@ -19,11 +19,14 @@ CONFORMANCE_RUNTIME_INPUTS := $(filter-out $(CONFORMANCE_GUEST_SHARED) $(CONFORM
 CONFORMANCE_TOOLS := $(filter-out src/tools/bench_hosted.c src/tools/rtinspect.c,$(wildcard src/tools/*.c)) \
 	$(wildcard src/tools/conformance/*.c)
 CONFORMANCE_APPS := $(wildcard $(DOCS_SERVER_DIR)/*.c $(DOCS_TESTS)/*.c $(DOCS_CORE)/*.c) \
-	$(filter-out $(GND_DIR)/ap_worker.c,$(wildcard $(GND_DIR)/*.c))
+	$(filter-out $(GND_DIR)/ap_worker.c,$(wildcard $(GND_DIR)/*.c)) $(wildcard src/projects/emu/*.c)
 
 conformance-source-native: $(DOCS_ASSETS) $(BUILD)/gnd_unicode.h $(BUILD)/gnd_style.h
 	$(call conformance_scan,$(CONFORMANCE_RUNTIME_INPUTS) $(CONFORMANCE_TOOLS) $(CONFORMANCE_APPS),$(CFLAGS) -DGND_CONFORMANCE -I$(BUILD) -I$(DOCS_CORE))
 	$(call conformance_scan,$(ARCH_SOURCE),--target=$(TARGET))
+ifeq ($(OS)-$(ARCH),linux-x86_64)
+	$(call conformance_scan,$(wildcard src/projects/emu/tests/*.S),--target=x86_64-unknown-none-elf)
+endif
 ifeq ($(OS),macos)
 	$(call conformance_scan,$(wildcard src/linker/*.c) src/tools/rtinspect.c $(filter-out src/shared/os_macos.c src/shared/io_macos.c,$(wildcard src/shared/*_macos.c)),$(CFLAGS) -DRT_DIAGNOSTICS -DRT_PGO_GENERATE)
 	$(call conformance_scan,$(wildcard src/linker/*.S),--target=$(TARGET))

@@ -9,5 +9,6 @@ bool thread_start(void (*entry)(void *), void *arg);
 u32 platform_width(void);
 u64 platform_thread_id(void);
 int platform_random_bytes(u8 *out, usize len);
+i64 platform_read_stdin(void *buf, usize size);
 
 #endif

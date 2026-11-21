@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+emu=$1
+build=$2
+timeout=$3
+: "${EMU_NM:=llvm-nm}"
+symbols=$("$EMU_NM" --defined-only "$build/kernel.elf")
+
+symbol_address() {
+    address=$(printf '%s\n' "$symbols" | awk -v name="$1" '$3 == name { sub(/^0+/, "", $1); print $1 }')
+    if [ -z "$address" ]; then
+        echo "emu boot check: missing $1 in kernel symbols" >&2
+        exit 1
+    fi
+    printf '%s\n' "$address"
+}
+
+until_symbol() {
+    address=$(symbol_address "$1")
+    root=$(symbol_address "$4")
+    result=$("$timeout" 10 "$emu" "$build/kernel.bin" --until "$address" --max-steps 1000000)
+    printf '%s\n' "$result"
+    pattern="^reached rip=0x$address mode=64 cpl=0 retired=[1-9][0-9]* $2 rsp=0x[1-9a-f][0-9a-f]* cr3=0x$root $5 com1-configured=$3$"
+    if ! printf '%s\n' "$result" | grep -Eq "$pattern"; then
+        echo "emu boot check: unexpected machine state at $1" >&2
+        exit 1
+    fi
+}
+
+initial='tr=0x0 idt-limit=0x0 lstar=0x0 apic-spurious=0xff pic-mask=0x0'
+args='rdi=0x[0-9a-f]+ rsi=0x[0-9a-f]+'
+until_symbol kernel_main 'rdi=0x2badb002 rsi=0x5000' 0 boot_pml4 "$initial"
+until_symbol pages_init 'rdi=0x5000 rsi=0x5000' 1 boot_pml4 "$initial"
+until_symbol kernel_start "$args" 1 kernel_root "$initial"
+syscall=$(symbol_address syscall_entry)
+until_symbol start_program "$args" 1 kernel_root \
+    "tr=0x28 idt-limit=0xfff lstar=0x$syscall apic-spurious=0x1ff pic-mask=0xffff"
+
+status=0
+result=$("$timeout" 10 "$emu" "$build/kernel.bin" --max-steps 1000000 --serial-input 'echo emulator-ok
+exit
+' 2>&1) || status=$?
+transcript=$(printf '%s\n' "$result" | tr -d '\r')
+printf '%s\n' "$transcript"
+if [ "$status" -ne 0 ] ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'greenfield> echo emulator-ok' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'emulator-ok' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'kernel: init exited 0; all allocated pages reclaimed' ||
+    ! printf '%s\n' "$transcript" | grep -Eq '^exited .* guest-code=0x10$'; then
+    echo 'emu boot check: expected a shell command, its output, and clean guest exit' >&2
+    exit 1
+fi
+echo 'PASS: guest CPU setup, real shell command, and clean guest exit'
