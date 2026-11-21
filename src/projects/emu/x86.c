@@ -8,6 +8,7 @@
 #define LMA (1ull << 10)
 #define NXE (1ull << 11)
 #define PAGE_ADDRESS 0x000ffffffffff000ull
+#define PAGE_MASK 4095ull
 #define LAPIC_BASE 0xfee00000ull
 #define LAPIC_ENABLE (1ull << 11)
 #define CF (1ull << 0)
@@ -48,18 +49,40 @@ static bool canonical(u64 address) {
     return !high || high == 0x1ffff;
 }
 
+static void invalidate_pages(X86 *x) { x->code_page.watch_end = x->data_page.watch_end = 0; }
+
 static bool translate(X86 *x, u64 address, u32 access, u64 *physical) {
     u64 p = address;
     if (x->efer & LMA) {
+        X86PageMemo *memo = access == FETCH ? &x->code_page : &x->data_page;
+        u64 page = address & ~PAGE_MASK;
+        if (memo->watch_end && page == memo->linear && (access != WRITE || memo->writable)) {
+#ifdef RT_DIAGNOSTICS
+            if (access == FETCH) x->fetch_hits++;
+            else x->data_hits++;
+#endif
+            *physical = memo->physical | (address & PAGE_MASK);
+            return true;
+        }
+#ifdef RT_DIAGNOSTICS
+        if (access == FETCH) x->fetch_walks++;
+        else if (access == WRITE) x->write_walks++;
+        else x->read_walks++;
+#endif
         if (!canonical(address)) return fault(x, "noncanonical linear address", address);
         u64 table = x->cr3 & PAGE_ADDRESS;
+        u64 watch_start = USIZE_MAX, watch_end = 0, rights = 2;
+        bool protect = (x->cr0 & WP) || x->cpl == 3;
         for (u32 shift = 39;; shift -= 9) {
             u64 slot = table + ((address >> shift) & 511) * 8;
             if (!phys(x, slot, 8)) return fault(x, "page table outside RAM", address);
+            watch_start = min_size(watch_start, slot);
+            watch_end = max_size(watch_end, slot + 8);
             u64 pte = little_get(x->ram + slot, 8);
+            rights &= pte;
             if (!(pte & 1)) return fault(x, "page not present", address);
             if (x->cpl == 3 && !(pte & 4)) return fault(x, "user access to supervisor page", address);
-            if (access == WRITE && !(pte & 2) && ((x->cr0 & WP) || x->cpl == 3))
+            if (access == WRITE && !(pte & 2) && protect)
                 return fault(x, "write to read-only page", address);
             if ((pte >> 63) && !(x->efer & NXE)) return fault(x, "NX bit with NX disabled", address);
             if (access == FETCH && (pte >> 63)) return fault(x, "fetch from non-executable page", address);
@@ -73,6 +96,8 @@ static bool translate(X86 *x, u64 address, u32 access, u64 *physical) {
             if (pte & 128) return fault(x, "large page in PML4", address);
             table = pte & PAGE_ADDRESS;
         }
+        if (p < x->ram_size)
+            *memo = (X86PageMemo){page, p & ~PAGE_MASK, watch_start, watch_end, !protect || rights};
     }
     *physical = p;
     return true;
@@ -139,9 +164,16 @@ static bool mem_read(X86 *x, u64 address, u32 size, u32 access, u64 *value) {
     return true;
 }
 
+static void ram_put(X86 *x, u64 p, u32 size, u64 value) {
+    // Watch physical paging entries so writes through a virtual alias also invalidate.
+    if (p < x->code_page.watch_end && p + size > x->code_page.watch_start) x->code_page.watch_end = 0;
+    if (p < x->data_page.watch_end && p + size > x->data_page.watch_start) x->data_page.watch_end = 0;
+    little_put(x->ram + p, size, value);
+}
+
 static void write_ram(X86 *x, Memory m, u32 size, u64 value) {
-    little_put(x->ram + m.p, m.first, value);
-    if (m.first < size) little_put(x->ram + m.tail, size - m.first, value >> (m.first * 8));
+    ram_put(x, m.p, m.first, value);
+    if (m.first < size) ram_put(x, m.tail, size - m.first, value >> (m.first * 8));
 }
 
 static bool mem_write(X86 *x, u64 address, u32 size, u64 value) {
@@ -401,15 +433,16 @@ static bool descriptor(X86 *x, u16 selector, u8 level, u64 *desc) {
 
 static bool code64(u64 desc) { return ((desc >> 53) & 3) == 1 && ((desc >> 42) & 3) == 2; }
 
-bool x86_halted_with_if(const X86 *x) {
-    return x->stop == X86_HALTED && (x->flags & IF) != 0;
+bool x86_irq_ready(const X86 *x) {
+    return (x->stop == X86_RUNNING || x->stop == X86_HALTED) && !x->irq_shadow && (x->flags & IF) != 0;
 }
 
-bool x86_wake_irq(X86 *x, u8 vector) {
-    if (!x86_halted_with_if(x)) return false;
+bool x86_deliver_irq(X86 *x, u8 vector) {
+    if (!x86_irq_ready(x)) return false;
     x->stop = X86_RUNNING;
     x->why = 0;
     x->opcode = 0;
+    invalidate_pages(x);
     if (!x->mode64 || x->cpl) return unsupported(x, "IRQ delivery outside 64-bit kernel mode");
     u32 offset = (u32)vector * 16;
     if (offset + 15 > x->idt_limit || x->idt > USIZE_MAX - offset - 15)
@@ -453,6 +486,7 @@ static bool syscall_entry(Decode *d) {
     x->flags = (x->flags & ~(x->fmask | RF)) | 2;
     x->seg[X86_CS] = cs;
     x->seg[X86_SS] = (u16)(cs + 8);
+    if (x->cpl) invalidate_pages(x);
     x->cpl = 0;
     return true;
 }
@@ -481,6 +515,7 @@ static bool iret(Decode *d) {
     x->gpr[X86_SP] = frame[3];
     x->seg[X86_CS] = cs; x->seg[X86_SS] = ss;
     x->flags = (frame[2] & RFLAGS_MASK) | 2;
+    if (x->cpl != level) invalidate_pages(x);
     x->cpl = level;
     if (level)
         for (u32 i = 0; i <= X86_DS; i++)
@@ -533,6 +568,7 @@ static bool msr(X86 *x, bool write) {
         if (value & ~(1ull | LME | LMA | NXE)) return unsupported(x, "EFER bits");
         if ((x->cr0 & PG) && ((x->efer ^ value) & LME)) return fault(x, "EFER.LME changed with paging enabled", x->rip);
         value = (value & ~LMA) | (x->efer & LMA);
+        invalidate_pages(x);
     } else if (reg == &x->apic.base_msr) {
         if ((value & ~LAPIC_ENABLE) != (LAPIC_BASE | (1ull << 8)))
             return unsupported(x, "other APIC base, BSP bit or x2APIC mode");
@@ -556,15 +592,18 @@ static bool set_control(X86 *x, u32 reg, u64 value) {
             x->efer &= ~LMA;
         }
         x->cr0 = value;
+        invalidate_pages(x);
         return true;
     case 3:
         if (value & ~(PAGE_ADDRESS | 0x18ull)) return unsupported(x, "CR3 control bits");
         x->cr3 = value;
+        invalidate_pages(x);
         return true;
     case 4:
         if (value & ~PAE) return unsupported(x, "CR4 control bits other than PAE");
         if ((x->efer & LMA) && !(value & PAE)) return fault(x, "PAE disabled in long mode", x->rip);
         x->cr4 = value;
+        invalidate_pages(x);
         return true;
     default: return unsupported(x, "control register");
     }
@@ -718,6 +757,38 @@ static bool binary_alu(Decode *d, u8 op, u32 size) {
     return alu(d, m.operand, width, kind, read_reg(d, m.reg, width));
 }
 
+static bool div_unsigned(Decode *d, Operand src, u32 width) {
+    X86 *x = d->x;
+    u64 divisor;
+    if (!operand_read(d, src, width, &divisor)) return false;
+    u64 mask = mask_for(width), low = x->gpr[X86_AX] & mask;
+    u64 high = width == 1 ? (u8)(x->gpr[X86_AX] >> 8) : x->gpr[X86_DX] & mask;
+    if (high >= divisor) return fault(x, "divide by zero or quotient overflow", x->rip);
+    u64 quotient, remainder;
+    if (!high || width < 8) {
+        u64 dividend = high ? (high << (width * 8)) | low : low;
+        quotient = dividend / divisor;
+        remainder = dividend % divisor;
+    } else {
+        quotient = 0;
+        remainder = high;
+        for (u32 bit = 64; bit--;) {
+            bool overflow = (remainder >> 63) != 0;
+            remainder = (remainder << 1) | ((low >> bit) & 1);
+            if (overflow || remainder >= divisor) {
+                remainder -= divisor;
+                quotient |= 1ull << bit;
+            }
+        }
+    }
+    if (width == 1) set_reg(x, X86_AX, 2, quotient | remainder << 8);
+    else {
+        set_reg(x, X86_AX, width, quotient);
+        set_reg(x, X86_DX, width, remainder);
+    }
+    return true;
+}
+
 static bool string_op(Decode *d, u32 width, bool move) {
     X86 *x = d->x;
     u32 address_size = x->mode64 ? 8u : 4u;
@@ -785,7 +856,7 @@ static bool execute(Decode *d, u8 op) {
     case 0xfa: case 0xfb:
         if (!privileged(x)) return false;
         if (op == 0xfa) x->flags &= ~IF;
-        else x->flags |= IF;
+        else if (!(x->flags & IF)) { x->flags |= IF; x->irq_shadow = 2; }
         return true;
     case 0xfc: x->flags &= ~DF; return true;
     case 0x90:
@@ -853,6 +924,7 @@ static bool execute(Decode *d, u8 op) {
                 return operand_read(d, m.operand, width, &value) && operand_write(d, m.operand, width, ~value);
             }
             if (m.group == 3) return alu(d, m.operand, width, NEG, 0);
+            if (m.group == 6) return div_unsigned(d, m.operand, width);
             if (m.group == 4) {
                 u64 value;
                 if (!operand_read(d, m.operand, width, &value)) return false;
@@ -891,12 +963,16 @@ static bool execute(Decode *d, u8 op) {
         u32 count = op <= 0xc1 ? (u32)take(d, 1) : op <= 0xd1 ? 1u : (u8)x->gpr[X86_CX];
         return shift(d, m.operand, (op & 1) ? size : 1u, m.group, count);
     }
-    case 0x88: case 0x89: case 0x8a: case 0x8b: case 0x8d: case 0x8e: {
+    case 0x88: case 0x89: case 0x8a: case 0x8b: case 0x8c: case 0x8d: case 0x8e: {
         ModRM m = modrm(d);
         if (x->stop != X86_RUNNING) return false;
         u64 a;
         u32 width = (op & 1) ? size : 1u;
         if (op == 0x88 || op == 0x89) return operand_write(d, m.operand, width, read_reg(d, m.reg, width));
+        if (op == 0x8c) {
+            if (m.group > X86_GS) return unsupported(x, "segment source");
+            return operand_write(d, m.operand, m.operand.is_reg ? size : 2u, x->seg[m.group]);
+        }
         if (op == 0x8d) {
             if (m.operand.is_reg) return fault(x, "LEA needs a memory operand", x->rip);
             set_reg(x, m.reg, size, effective(d, m.operand));
@@ -981,7 +1057,7 @@ static bool execute(Decode *d, u8 op) {
 }
 
 void x86_init(X86 *x, u8 *ram, usize size, u32 entry) {
-    *x = (X86){.ram = ram, .ram_size = size, .rip = entry, .flags = 2, .cr0 = PE | 16,
+    *x = (X86){.ram = ram, .ram_size = size, .rip = entry, .flags = 2, .cr0 = PE | 16, .event_at = USIZE_MAX,
                .seg = {0x10, 8, 0x10, 0x10}, .apic = {
                    .base_msr = LAPIC_BASE | LAPIC_ENABLE | (1ull << 8), .spurious = 0xff, .timer_lvt = 1u << 16,
                }};
@@ -989,9 +1065,11 @@ void x86_init(X86 *x, u8 *ram, usize size, u32 entry) {
 
 X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
     if (x->stop != X86_RUNNING) return x->stop;
+    invalidate_pages(x);
     for (;;) {
         if (until && x->rip == *until) return X86_REACHED;
         if (!budget) return X86_LIMIT;
+        if (x->ticks >= x->event_at || (x->irq_pending && x86_irq_ready(x))) return X86_EVENT;
         budget--;
         Decode d = {.x = x, .next = x->rip};
         u8 op;
@@ -1009,6 +1087,7 @@ X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
         if (!execute(&d, op)) return x->stop;
         x->rip = x->mode64 ? d.next : (u32)d.next;
         x->ticks++;
+        if (x->irq_shadow) x->irq_shadow--;
         if (!d.repeat) x->retired++;
         if (x->stop != X86_RUNNING) return x->stop;
     }

@@ -1,5 +1,5 @@
 #include "threading.h"
-#include "x86.h"
+#include "pc.h"
 
 #define CHECK(test) do { if (!(test)) die("emu check: " #test); } while (0)
 
@@ -163,6 +163,12 @@ static void user_entry(Arena *a) {
     ram[0x6000] = 0xfa; // User CLI must not clear IF.
     CHECK(x86_run(&x, 2, 0) == X86_FAULT && x.cpl == 3 && x.flags == 0x202);
     CHECK(text_equal(x.why, "privileged instruction in user mode"));
+
+    x = initial;
+    little_put(ram + 0x5100, 8, 0x400002); // Return to the same page fetched by the kernel.
+    ram[0x5002] = 0xfa;
+    CHECK(x86_run(&x, 2, 0) == X86_FAULT && x.cpl == 3 && x.fault_address == 0x400002);
+    CHECK(text_equal(x.why, "user access to supervisor page"));
 }
 
 static void repeat_bounds(Arena *a) {
@@ -191,16 +197,69 @@ static void interrupt_wake(Arena *a) {
     little_put(ram + 0x6010, 8, 0x00cf93000000ffffull);
     little_put(ram + 0x6340, 8, 0x00408e0000080080ull);
     x.gpr[X86_SP] = 0x401fa8;
-    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x86_halted_with_if(&x) && x.rip == 0x400002);
+    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x86_irq_ready(&x) && x.rip == 0x400002);
     const X86 halted = x;
-    CHECK(x86_wake_irq(&x, 36) && x.rip == 0x400080 && x.gpr[X86_SP] == 0x401f78);
+    CHECK(x86_deliver_irq(&x, 36) && x.rip == 0x400080 && x.gpr[X86_SP] == 0x401f78);
     CHECK(little_get(ram + 0x6f78, 8) == 0x400002 && little_get(ram + 0x6f90, 8) == 0x401fa8);
     CHECK(x86_run(&x, 4, 0) == X86_HALTED && x.gpr[X86_AX] == 1 && x.gpr[X86_SP] == 0x401fa8);
-    CHECK(!x86_halted_with_if(&x) && !x86_wake_irq(&x, 36));
+    CHECK(!x86_irq_ready(&x) && !x86_deliver_irq(&x, 36));
     x = halted;
     x.gpr[X86_SP] = 0x402010;
-    CHECK(!x86_wake_irq(&x, 36) && x.stop == X86_FAULT && x.fault_address == 0x402000);
+    CHECK(!x86_deliver_irq(&x, 36) && x.stop == X86_FAULT && x.fault_address == 0x402000);
     CHECK(little_get(ram + 0x6fe8, 8) == 0 && x.gpr[X86_SP] == 0x402010 && x.rip == 0x400002);
+}
+
+static void timer_pic(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    paged(&x, ram);
+    Pc pc;
+    pc_init(&pc, &x);
+    ram[0x5000] = 0xfb; ram[0x5001] = 0xf4; // sti; hlt
+    x.gdt = 0x401000; x.gdt_limit = 23;
+    x.idt = 0x401100; x.idt_limit = 0x20f;
+    x.gpr[X86_SP] = 0x401fa8;
+    little_put(ram + 0x6008, 8, 0x00af9b000000ffffull);
+    little_put(ram + 0x6300, 8, 0x00408e0000080080ull);
+    CHECK(x.out(x.bus, 0x20, 1, 0x11) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x21, 1, 0x20) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x21, 1, 4) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x21, 1, 1) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x21, 1, 0xff) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x43, 1, 0x36) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x40, 1, 4) == X86_IO_OK && x.event_at == USIZE_MAX);
+    CHECK(x.out(x.bus, 0x40, 1, 0) == X86_IO_OK && x.event_at == 4);
+    x.ticks = 9;
+    pc_tick(&pc);
+    CHECK(pc.pic[0].pending == 1 && !x.irq_pending && x.event_at == 12);
+    CHECK(x.out(x.bus, 0x21, 1, 0xfe) == X86_IO_OK && x.irq_pending);
+    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.ticks == 11 && x.rip == 0x400002);
+    CHECK(pc_deliver(&pc) && pc.delivered[IRQ_PIT] == 1 && pc.pic[0].active == 1 && x.rip == 0x400080);
+    x.ticks = 12;
+    pc_tick(&pc);
+    CHECK(!x.irq_pending && pc.pic[0].pending == 1 && x.event_at == 16);
+    CHECK(x.out(x.bus, 0x20, 1, 0x20) == X86_IO_OK && x.irq_pending && !pc.pic[0].active);
+    CHECK(!pc_deliver(&pc) && pc.delivered[IRQ_PIT] == 1); // IF is clear inside the handler.
+    CHECK(x.out(x.bus, 0x43, 1, 0x30) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x40, 1, 0) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x40, 1, 0) == X86_IO_OK && x.event_at == 12 + 65536);
+    x.ticks = x.event_at;
+    pc_tick(&pc);
+    CHECK(x.event_at == USIZE_MAX);
+}
+
+static void divide(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    static const u8 code[] = {0x48, 0xf7, 0xf1, 0xf4}; // div rcx; hlt
+    paged(&x, ram);
+    memcpy(ram + 0x5000, code, sizeof code);
+    x.gpr[X86_DX] = 1; x.gpr[X86_CX] = 3;
+    const X86 initial = x;
+    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.gpr[X86_AX] == 0x5555555555555555ull && x.gpr[X86_DX] == 1);
+    x = initial;
+    x.gpr[X86_CX] = 1;
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.rip == initial.rip && x.gpr[X86_DX] == 1 && !x.gpr[X86_AX]);
 }
 
 static void decoder_bounds(Arena *a) {
@@ -238,6 +297,50 @@ static void fetch_boundary(Arena *a) {
     little_put(ram + 0x4008, 8, 0x7003);
     x = at;
     CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.gpr[X86_AX] == 0x1122334455667788ull);
+}
+
+static void page_memo(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    static const u8 remap_data[] = {
+        0x48, 0x8b, 0x04, 0x25, 0x20, 0x10, 0x40, 0,             // mov rax, [0x401020]
+        0x48, 0xc7, 0x04, 0x25, 0x08, 0x10, 0x40, 0, 3, 0x60, 0, 0, // map page via its own alias
+        0x48, 0x8b, 0x14, 0x25, 0x20, 0x10, 0x40, 0,             // mov rdx, [0x401020]
+        0xf4,
+    };
+    X86 x;
+    paged(&x, ram);
+    memcpy(ram + 0x5000, remap_data, sizeof remap_data);
+    little_put(ram + 0x4008, 8, 0x4003);
+    little_put(ram + 0x4020, 8, 41);
+    little_put(ram + 0x6020, 8, 42);
+    CHECK(x86_run(&x, 4, 0) == X86_HALTED && x.gpr[X86_AX] == 41 && x.gpr[X86_DX] == 42);
+
+    // A read memo must not authorize a subsequent write.
+    paged(&x, ram);
+    little_put(ram + 0x4008, 8, 0x4001);
+    CHECK(x86_run(&x, 4, 0) == X86_FAULT && x.retired == 1 && x.fault_address == 0x401008);
+    CHECK(text_equal(x.why, "write to read-only page") && little_get(ram + 0x4008, 8) == 0x4001);
+
+    static const u8 remap_code[] = {
+        0x48, 0xb8, 3, 0x50, 0, 0, 0, 0, 0, 0x80,                // movabs rax, NX | 0x5003
+        0x48, 0x89, 0x04, 0x25, 0x00, 0x10, 0x40, 0,              // mov [0x401000], rax
+        0xf4,
+    };
+    paged(&x, ram);
+    memcpy(ram + 0x5000, remap_code, sizeof remap_code);
+    little_put(ram + 0x4008, 8, 0x4003);
+    CHECK(x86_run(&x, 3, 0) == X86_FAULT && x.retired == 2 && x.fault_address == 0x400012);
+    CHECK(text_equal(x.why, "fetch from non-executable page"));
+
+    static const u8 switch_root[] = {
+        0xb8, 0, 0x70, 0, 0, // mov eax, replacement CR3
+        0x0f, 0x22, 0xd8,    // mov cr3, rax
+        0xf4,
+    };
+    paged(&x, ram);
+    memcpy(ram + 0x5000, switch_root, sizeof switch_root);
+    CHECK(x86_run(&x, 3, 0) == X86_FAULT && x.retired == 2 && x.cr3 == 0x7000);
+    CHECK(x.fault_address == 0x400008 && text_equal(x.why, "page not present"));
 }
 
 static void loader(Arena *a) {
@@ -304,8 +407,8 @@ static void elf_loader(Arena *a) {
 }
 
 static void (*const tests[])(Arena *) = {
-    execution, arithmetic, paging, task_register, user_entry, repeat_bounds, interrupt_wake,
-    decoder_bounds, fetch_boundary, loader, elf_loader,
+    execution, arithmetic, paging, task_register, user_entry, repeat_bounds, interrupt_wake, timer_pic, divide,
+    decoder_bounds, fetch_boundary, page_memo, loader, elf_loader,
 };
 
 static bool run_tests(void *arg, usize begin, usize end, Ctx *ctx) {
@@ -323,7 +426,7 @@ static bool run_tests(void *arg, usize begin, usize end, Ctx *ctx) {
 int tool_main(Ctx *ctx, int argc, char **argv) {
     (void)argc; (void)argv;
     CHECK(par_for(ctx, sizeof tests / sizeof *tests, 1, run_tests, 0));
-    static const char ok[] = "PASS: x86 execution, fetch and paging faults, privilege transitions, IRQ wake, repeat budget and Multiboot loaders\n";
+    static const char ok[] = "PASS: x86 execution, paging and translation coherence, privilege transitions, PIT/PIC wake, repeat budget and Multiboot loaders\n";
     write_all(1, ok, sizeof ok - 1);
     return 0;
 }

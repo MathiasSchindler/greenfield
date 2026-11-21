@@ -1,104 +1,59 @@
 #include "io.h"
 #include "platform.h"
-#include "x86.h"
+#include "pc.h"
 
-enum { IMAGE_MAX = 8 * MiB, RAM_SIZE = 64 * MiB, COM1 = 0x3f8, FW_SELECT = 0x510, FW_DATA = 0x511, DEBUG_EXIT = 0xf4 };
+enum { IMAGE_MAX = 8 * MiB, RAM_SIZE = 64 * MiB, MAX_KEYS = 4096 };
 
-typedef struct Uart { const u8 *input; usize left; u8 divisor[2], regs[8]; } Uart;
-typedef struct Pic { u8 phase, vector, cascade, mask; bool irq4_in_service; } Pic;
-typedef struct Pc {
-    Uart uart;
-    Pic pic[2];
-    u16 fw_select, text_cursor;
-    u8 crtc_index;
-    u32 fw_offset, exit_code;
-} Pc;
+typedef struct Keys { usize next, count; u8 *code; } Keys;
 
-static bool uart_write(Uart *u, u32 i, u8 value) {
-    if (i < 2 && (u->regs[3] & 0x80)) u->divisor[i] = value;
-    else if (i == 0) write_all(1, &value, 1);
-    else if (i <= 4 || i == 7) u->regs[i] = value;
-    else return false;
-    return true;
+static Keys encode_keys(Arena *a, const char *text) {
+    static const struct { u8 first; bool shift; const char *keys; } rows[] = {
+        {2, false, "1234567890-=\b\t"}, {16, false, "qwertyuiop[]\n"},
+        {30, false, "asdfghjkl;'`"}, {43, false, "\\zxcvbnm,./"}, {57, false, " "},
+        {2, true, "!@#$%^&*()_+"}, {16, true, "QWERTYUIOP{}"},
+        {30, true, "ASDFGHJKL:\"~"}, {43, true, "|ZXCVBNM<>?"},
+    };
+    usize n = 0;
+    while (text[n]) {
+        if (n == MAX_KEYS) die("emu: PS/2 script exceeds 4096 characters");
+        n++;
+    }
+    Keys encoded = {.code = arena_alloc(a, n * 4, 1)};
+    for (usize i = 0; i < n; i++) {
+        char key = text[i] == '\r' ? '\n' : text[i];
+        bool found = false;
+        for (usize r = 0; r < sizeof rows / sizeof *rows && !found; r++) {
+            for (u32 col = 0; rows[r].keys[col]; col++) {
+                if (rows[r].keys[col] != key) continue;
+                if (rows[r].shift) encoded.code[encoded.count++] = 0x2a;
+                u8 code = (u8)(rows[r].first + col);
+                encoded.code[encoded.count++] = code;
+                encoded.code[encoded.count++] = code | 0x80;
+                if (rows[r].shift) encoded.code[encoded.count++] = 0xaa;
+                found = true;
+                break;
+            }
+        }
+        if (!found) die("emu: PS/2 script needs US keyboard characters");
+    }
+    return encoded;
 }
 
-static u8 uart_read(Uart *u, u32 i) {
-    if (i < 2 && (u->regs[3] & 0x80)) return u->divisor[i];
-    if (i == 0) {
-        if (!u->left) return 0;
-        u->left--;
-        return *u->input++;
+static void vga_snapshot(const X86 *x) {
+    enum { BASE = 0xb8000, ROWS = 25, COLS = 80 };
+    static const char title[] = "\n--- VGA text (80x25) ---\n";
+    write_all(1, title, sizeof title - 1);
+    char row[COLS + 1];
+    for (u32 y = 0; y < ROWS; y++) {
+        usize end = 0;
+        for (u32 col = 0; col < COLS; col++) {
+            u8 c = x->ram[BASE + (y * COLS + col) * 2];
+            row[col] = !c ? ' ' : c < 32 || c > 126 ? '?' : (char)c;
+            if (row[col] != ' ') end = col + 1;
+        }
+        row[end++] = '\n';
+        write_all(1, row, end);
     }
-    if (i == 2) return 1; // No interrupt pending.
-    if (i == 5) return (u8)(0x60 | (u->left != 0));
-    return u->regs[i];
-}
-
-static bool pic_write(Pic *p, bool data, u8 value) {
-    if (!data) {
-        if (value == 0x20) { p->irq4_in_service = false; return true; }
-        if (value != 0x11) return false;
-        p->phase = 1;
-        p->irq4_in_service = false;
-        return true;
-    }
-    switch (p->phase) {
-    case 1: p->vector = value & 0xf8; p->phase = 2; break;
-    case 2: p->cascade = value; p->phase = 3; break;
-    case 3:
-        if (value != 1) return false;
-        p->phase = 0;
-        break;
-    default: p->mask = value; break;
-    }
-    return true;
-}
-
-static X86Io pc_write(void *bus, u16 port, u32 width, u32 value) {
-    Pc *pc = bus;
-    if (port == DEBUG_EXIT && width == 4) {
-        pc->exit_code = value;
-        return X86_IO_EXIT;
-    }
-    if (port == FW_SELECT && width == 2 && (value == 0 || value == 5)) {
-        pc->fw_select = (u16)value;
-        pc->fw_offset = 0;
-        return X86_IO_OK;
-    }
-    if (width != 1) return X86_IO_MISSING;
-    if (port >= COM1 && port < COM1 + 8 && uart_write(&pc->uart, port - COM1, (u8)value)) return X86_IO_OK;
-    if ((port == 0x20 || port == 0x21) && pic_write(&pc->pic[0], port == 0x21, (u8)value)) return X86_IO_OK;
-    if ((port == 0xa0 || port == 0xa1) && pic_write(&pc->pic[1], port == 0xa1, (u8)value)) return X86_IO_OK;
-    if (port == 0x80) return X86_IO_OK; // Legacy port I/O delay.
-    if (port == 0x3d4) {
-        pc->crtc_index = (u8)value;
-        return X86_IO_OK;
-    }
-    if (port == 0x3d5 && (pc->crtc_index == 14 || pc->crtc_index == 15)) {
-        pc->text_cursor = pc->crtc_index == 14 ? (u16)((pc->text_cursor & 255) | value << 8) :
-            (u16)((pc->text_cursor & 0xff00) | value);
-        return X86_IO_OK;
-    }
-    return X86_IO_MISSING;
-}
-
-static bool pc_read(void *bus, u16 port, u32 width, u32 *value) {
-    Pc *pc = bus;
-    if (width != 1) return false;
-    if (port >= COM1 && port < COM1 + 8) *value = uart_read(&pc->uart, port - COM1);
-    else if (port == 0x21) *value = pc->pic[0].mask;
-    else if (port == 0xa1) *value = pc->pic[1].mask;
-    else if (port == 0x3d4) *value = pc->crtc_index;
-    else if (port == 0x3d5 && (pc->crtc_index == 14 || pc->crtc_index == 15))
-        *value = pc->crtc_index == 14 ? pc->text_cursor >> 8 : (u8)pc->text_cursor;
-    else if (port == FW_DATA) {
-        static const u8 signature[] = {'Q', 'E', 'M', 'U'};
-        static const u8 cpus[] = {1, 0};
-        u32 size = pc->fw_select == 0 ? sizeof signature : sizeof cpus;
-        const u8 *bytes = pc->fw_select == 0 ? signature : cpus;
-        *value = pc->fw_offset < size ? bytes[pc->fw_offset++] : 0;
-    } else return false;
-    return true;
 }
 
 static usize read_image(Arena *a, const char *file, u8 *image) {
@@ -148,15 +103,22 @@ static void hex(Out *o, u64 n) {
 
 int tool_main(Ctx *ctx, int argc, char **argv) {
     (void)ctx;
-    if (argc < 2) die("usage: emu IMAGE [--until HEX_ADDRESS] [--max-steps COUNT] [--serial-input TEXT | --stdin]");
+    if (argc < 2) die("usage: emu IMAGE [--until HEX_ADDRESS] [--max-steps COUNT]"
+        " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]");
     u64 target, budget = 1000000;
     const u64 *until = 0;
-    const char *input = 0;
-    bool have_budget = false, stdin_mode = false;
+    const char *input = 0, *keyboard = 0;
+    u64 pit_goal = 0;
+    bool have_budget = false, stdin_mode = false, vga = false;
     for (int i = 2; i < argc; i++) {
         if (text_equal(argv[i], "--stdin")) {
             if (stdin_mode || input) die("emu: duplicate --stdin or --serial-input");
             stdin_mode = true;
+            continue;
+        }
+        if (text_equal(argv[i], "--vga-text")) {
+            if (vga) die("emu: duplicate --vga-text");
+            vga = true;
             continue;
         }
         if (i + 1 == argc) die("emu: option needs a value");
@@ -165,7 +127,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
             budget = parse_size(argv[++i], "emu: invalid instruction budget");
             if (!budget) die("emu: instruction budget is zero");
             have_budget = true;
-        } else if (!input && !stdin_mode && text_equal(argv[i], "--serial-input")) input = argv[++i];
+        } else if (!pit_goal && text_equal(argv[i], "--pit-wakes")) {
+            pit_goal = parse_size(argv[++i], "emu: invalid PIT wake count");
+            if (!pit_goal) die("emu: PIT wake count is zero");
+        } else if (!keyboard && text_equal(argv[i], "--ps2-input")) keyboard = argv[++i];
+        else if (!input && !stdin_mode && text_equal(argv[i], "--serial-input")) input = argv[++i];
         else die("emu: unknown or duplicate option");
     }
 
@@ -179,36 +145,64 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     const char *error = elf ? multiboot2_load(&cpu, ram, RAM_SIZE, image, size) :
         multiboot_load(&cpu, ram, RAM_SIZE, image, size);
     if (error) die(error);
-    Pc pc = {.uart = {.input = (const u8 *)input}};
+    Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
+    Pc pc;
+    pc_init(&pc, &cpu);
+    pc.uart.input = (const u8 *)input;
     if (input) while (input[pc.uart.left]) pc.uart.left++;
-    cpu.in = pc_read; cpu.out = pc_write; cpu.bus = &pc;
     u8 stream[1024];
-    u64 serial_irqs = 0;
     X86Stop state;
     for (;;) {
         u64 before = cpu.ticks;
         state = x86_run(&cpu, budget, until);
         budget -= cpu.ticks - before;
-        if (!stdin_mode || state != X86_HALTED) break;
-        if (!budget) { state = X86_LIMIT; break; }
-        Pic *master = &pc.pic[0];
-        if (!x86_halted_with_if(&cpu) || master->phase || master->irq4_in_service ||
-            (master->mask & 0x10) || !(pc.uart.regs[1] & 1))
-            die("emu: halted without COM1 receive IRQ enabled");
-        if (!pc.uart.left) {
-            i64 n = platform_read_stdin(stream, sizeof stream);
-            if (n < 0) die_os("emu: read stdin", (u32)-n);
-            if (!n) die("emu: stdin reached EOF while the guest was waiting for input");
-            if ((u64)n > sizeof stream) die("emu: invalid stdin read size");
-            pc.uart.input = stream;
-            pc.uart.left = (usize)n;
+        if (state != X86_HALTED && state != X86_EVENT) break;
+        pc_tick(&pc);
+        if (state == X86_HALTED && x86_irq_ready(&cpu)) {
+            if (!pc.scan_ready && keys.next < keys.count && pc_irq_unmasked(&pc, IRQ_KEYBOARD)) {
+                pc.scan_ready = true;
+                pc.scan_code = keys.code[keys.next++];
+                pc_raise(&pc, IRQ_KEYBOARD);
+            }
+            if (!cpu.irq_pending && pc.delivered[IRQ_PIT] < pit_goal && cpu.event_at != USIZE_MAX &&
+                pc_irq_unmasked(&pc, IRQ_PIT)) {
+                cpu.ticks = cpu.event_at;
+                pc_tick(&pc);
+            }
+            if (!cpu.irq_pending && stdin_mode) {
+                if (!budget) { state = X86_LIMIT; break; }
+                if (!pc_irq_unmasked(&pc, IRQ_SERIAL) || !(pc.uart.regs[1] & 1))
+                    die("emu: halted without COM1 receive IRQ enabled");
+                if (!pc.uart.left) {
+                    i64 n = platform_read_stdin(stream, sizeof stream);
+                    if (n < 0) die_os("emu: read stdin", (u32)-n);
+                    if (!n) die("emu: stdin reached EOF while the guest was waiting for input");
+                    if ((u64)n > sizeof stream) die("emu: invalid stdin read size");
+                    pc.uart.input = stream;
+                    pc.uart.left = (usize)n;
+                }
+                pc_raise(&pc, IRQ_SERIAL);
+            }
         }
-        if (!x86_wake_irq(&cpu, (u8)(master->vector + 4))) { state = cpu.stop; break; }
-        master->irq4_in_service = true;
-        serial_irqs++;
+        if (cpu.irq_pending && x86_irq_ready(&cpu)) {
+            if (!budget) { state = X86_LIMIT; break; }
+            if (!pc_deliver(&pc)) { state = cpu.stop; break; }
+        } else if (state == X86_HALTED) break;
     }
-    bool ok = state == X86_REACHED || (!until &&
-        ((state == X86_HALTED && !input) || (state == X86_EXITED && pc.exit_code == 0x10)));
+    bool completed = keys.next == keys.count && !pc.scan_ready && pc.delivered[IRQ_PIT] >= pit_goal;
+    bool ok = completed && (state == X86_REACHED || (!until &&
+        ((state == X86_HALTED && !input && !stdin_mode) || (state == X86_EXITED && pc.exit_code == 0x10))));
+    if (vga) vga_snapshot(&cpu);
+#ifdef RT_DIAGNOSTICS
+    Out counts = {0};
+    out_text(&counts, "page-walks fetch="); out_u64(&counts, cpu.fetch_walks);
+    out_text(&counts, " read="); out_u64(&counts, cpu.read_walks);
+    out_text(&counts, " write="); out_u64(&counts, cpu.write_walks);
+    out_text(&counts, " fetch-hits="); out_u64(&counts, cpu.fetch_hits);
+    out_text(&counts, " data-hits="); out_u64(&counts, cpu.data_hits);
+    out_char(&counts, '\n');
+    out_flush(&counts, 2);
+#endif
     Out o = {0};
     out_text(&o, state == X86_REACHED ? "reached" : state == X86_HALTED ? "halted" :
         state == X86_EXITED ? "exited" : state == X86_LIMIT ? "instruction budget exhausted" :
@@ -219,7 +213,6 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     out_text(&o, " retired="); out_u64(&o, cpu.retired);
     if (state == X86_EXITED) {
         out_text(&o, " guest-code="); hex(&o, pc.exit_code);
-        if (stdin_mode) { out_text(&o, " serial-irqs="); out_u64(&o, serial_irqs); }
     } else if (ok) {
         out_text(&o, " rdi="); hex(&o, cpu.gpr[X86_DI]);
         out_text(&o, " rsi="); hex(&o, cpu.gpr[X86_SI]);
@@ -238,6 +231,12 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         out_text(&o, " opcode="); hex(&o, cpu.opcode);
         out_text(&o, " address="); hex(&o, cpu.fault_address);
         out_text(&o, ": "); out_text(&o, cpu.why);
+    }
+    if (stdin_mode && state == X86_EXITED) { out_text(&o, " serial-irqs="); out_u64(&o, pc.delivered[IRQ_SERIAL]); }
+    if (pit_goal || keyboard) {
+        out_text(&o, " pit-irqs="); out_u64(&o, pc.delivered[IRQ_PIT]);
+        out_text(&o, " ps2-irqs="); out_u64(&o, pc.delivered[IRQ_KEYBOARD]);
+        if (!completed) out_text(&o, " (requested device input incomplete)");
     }
     out_char(&o, '\n');
     out_flush(&o, state == X86_REACHED ? 1u : 2u);

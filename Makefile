@@ -501,6 +501,7 @@ smoke: all audit
 
 clean:
 	rm -f $(EMU_BIN) $(EMU_TEST) $(EMU_OBJECTS) $(EMU_OBJECTS:.o=.d) $(BUILD)/emu_main.o $(BUILD)/emu_main.d $(BUILD)/emu_check.o $(BUILD)/emu_check.d $(EMU_MINI) $(BUILD)/emu_mini_guest.o $(EMU_BENCH_IMAGE) $(BUILD)/emu_bench_guest.o
+	rm -f $(EMU_DIFF_IMAGE) $(BUILD)/emu_differential_guest.o $(EMU_BENCH_PAGES) $(BUILD)/emu_bench_pages.o
 	rm -f $(DOCS_SMOKE) $(DOCS_OBJECTS) $(DOCS_OBJECTS:.o=.d)
 	rm -f $(DOCS_SERVER) $(DOCS_SERVER_OBJECTS) $(DOCS_SERVER_OBJECTS:.o=.d) $(DOCS_WASM) $(DOCS_ASSETS)
 	rm -f $(DOCS_TEST) $(DOCS_TEST_WASM) $(DOCS_TEST_OBJECT) $(DOCS_TEST_OBJECT:.o=.d)

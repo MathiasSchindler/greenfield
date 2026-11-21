@@ -15,6 +15,7 @@ make emu           # build and audit the interpreter
 make emu-check     # CPU and loader checks, real shell commands, and a standalone guest
 make emu-fixture   # build and copy the standalone guest to data/emu/mini-guest.bin
 make emu-bench     # host launch-to-prompt and sustained guest execution
+make emu-differential-check  # run the same CPU probe in the emulator and QEMU
 ```
 
 The integration test uses the kernel ELF only to resolve guest addresses.
@@ -71,29 +72,65 @@ per-worker scratch, not to add concurrency within a virtual CPU. See the
 specifications.
 
 The prototype supports the integer instructions used on the tested paths,
-four-level paging without a TLB or accessed/dirty-bit updates, and ring-0/3
-transitions via `IRETQ` and `SYSCALL`. It models the required PIC and xAPIC
-configuration registers and delivers COM1 IRQ4 to wake a halted kernel.
-It does not deliver other interrupts or run a timer.
-The virtual TSC counts execution steps instead of tracking host time.
+four-level paging without hardware TLB staleness or accessed/dirty-bit updates, and ring-0/3
+transitions via `IRETQ` and `SYSCALL`. The master PIC delivers timer IRQ0,
+keyboard IRQ1, and COM1 IRQ4 through ring-zero interrupt gates. The PIC
+models masking, priority, and non-specific EOI. PIT channel 0 supports
+low/high byte programming in modes 0, 2, and 3. Each emulation step
+advances the virtual TSC and PIT by one unit; this is a deterministic test
+clock, not a model of wall time or a calibrated oscillator.
 Guest faults stop the interpreter rather than invoking an exception
 handler. There is no firmware, SMP, or virtual disk/network device.
 This is a development tool, not an isolation boundary for untrusted guests.
 
+### PIT and keyboard scripts
+
+`--pit-wakes N` allows a halted CPU to advance its clock to the next
+timer deadline until at least `N` timer IRQs have been delivered. Timers
+also fire when due during guest execution. Without the option, idle
+time is not advanced to deliver additional timer ticks.
+
+`--ps2-input TEXT` sends US-layout set-1 make and break codes through
+port `0x60` and IRQ1, one byte per idle wake. `--vga-text` dumps the final
+80x25 text buffer. These are scripted facilities, not a live keyboard or
+a VGA renderer. Live `--stdin` continues to go to COM1.
+
 ## Performance
 
 `make emu-bench` reports median and p95 host launch-to-first-prompt for
-Greenfield and total wall time for a six-million-instruction paged integer
-and stack loop. The latter includes host startup but amortizes it over
-the loop. Set `EMU_BENCH_RUNS` to change the sample count (default 15).
+Greenfield, a six-million-instruction paged integer and stack loop, and
+an eight-million-instruction read/write loop cycling over four pages.
+The loop timings include host startup but amortize it over guest execution.
+Set `EMU_BENCH_RUNS` to change the sample count (default 15).
 Set `EMU_BASELINE` to an earlier emulator executable to alternate old
 and new runs using the same images and require matching guest instruction
 counts.
 
-Instruction fetch reuses the page translation only while decoding the
-current instruction. It checks a second page when needed and carries no
-translation across instructions, so guest page-table updates still take
-effect immediately. This is not a guest TLB or a JIT.
+The interpreter remembers one 4 KiB code translation and one data
+translation per CPU. Guest writes to the physical ranges containing their
+paging entries invalidate the affected translations, even through a
+virtual alias. Control-register, EFER, and privilege changes also clear
+them, as do new execution slices. A read-only data entry cannot authorize
+a write, and an access spanning two pages still checks both. This cache
+preserves immediate visibility of guest page-table updates; it does not
+model a hardware TLB or cache decoded instructions.
+
+On macOS ARM64, `make DIAGNOSTICS=1 emu` emits page-walk and cache-hit
+counts on stderr. Run the benchmark images with that executable to
+inspect the translation workload; use a normal release build for timing.
+Unaligned 1-, 2-, 4-, and 8-byte little-endian RAM accesses use fixed-width
+host loads/stores when possible; odd-width fragments still use the
+bytewise path.
+
+## CPU comparison with QEMU
+
+`make emu-differential-check` runs the same [guest probe](tests/differential.inc)
+under both engines and compares its serial results. It covers signed
+overflow and carry, split accesses to two non-contiguous physical pages,
+a real PIT IRQ's saved IP/CS/flags/SP/SS and `IRETQ` return, followed by
+ring-3 entry and `SYSCALL` back to ring 0. Debug resume (RF) is excluded
+from the flag comparison; QEMU TCG can set it on the halt/interrupt path.
+`make emu-check` runs the probe against expected values without QEMU.
 
 ## Other guests
 
@@ -110,13 +147,13 @@ from the local Tiny64OS 0.1.0 ISO in `data/emu/` without booting GRUB or
 modifying the ISO. Set `EMU_TINY_ISO` to override its path. The emulator
 can directly load little-endian static x86-64 ELF executables with a
 Multiboot 2 header, identity-linked load segments, and no unsupported
-mandatory boot tags. The check verifies Tiny64OS's serial output and
-IDT/PIC setup through the entry to `pit_init`. PIT and keyboard emulation
-are still missing, so it does not reach the Tiny64OS shell.
+mandatory boot tags. The check verifies Tiny64OS's serial output and IDT/PIC setup, then timer
+wakeups and `help`/`ticks` entered via PS/2. It checks the responses in
+the guest's VGA text memory.
 
 | Candidate | Fit |
 | --- | --- |
-| [Tiny64OS](https://github.com/dmtomczyk/tiny64os) | The first external kernel checked here. The loader runs it directly to PIT setup; VGA text RAM and cursor registers are modeled, but there is no VGA renderer. |
+| [Tiny64OS](https://github.com/dmtomczyk/tiny64os) | The first external kernel checked here. It boots directly to its VGA shell and accepts PS/2 scripts. |
 | [kvm-unit-tests](https://github.com/kvm-unit-tests/kvm-unit-tests) | Not an OS, but the best next external CPU tests. It builds individual `x86/*.flat` images for QEMU; port a small test and its startup requirements before trying the whole suite. |
 | [ToaruOS](https://github.com/klange/toaruos/tree/master) | A real x86-64 OS with a [Multiboot bootstrap](https://github.com/klange/toaruos/blob/master/kernel/arch/x86_64/bootstrap.S). Its Multiboot 1 header requests graphics, and the full boot needs more than the current CPU and device models. |
 | [BareMetal OS](https://github.com/ReturnInfinity/BareMetal-OS) | A small x86-64 assembly OS, but it uses Pure64 rather than the current flat Multiboot launch path. It would need a compatible loader or entry adapter and more device support. |

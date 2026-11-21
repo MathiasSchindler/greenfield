@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 
-const [count, emulator, kernel, loop, baseline] = process.argv.slice(2);
+const [count, emulator, kernel, loop, pages, baseline] = process.argv.slice(2);
 const runs = Number(count);
 assert(Number.isInteger(runs) && runs >= 1 && runs <= 100, 'EMU_BENCH_RUNS must be in 1..100');
 const cases = [
     { name: 'launch to prompt', args: [kernel, '--serial-input', 'exit\n'], prompt: true },
-    { name: 'integer and stack loop', args: [loop, '--max-steps', '7000000'], prompt: false },
+    { name: 'integer and stack loop', args: [loop, '--max-steps', '7000000'], minimum: 6000000 },
+    { name: 'four-page read/write loop', args: [pages, '--max-steps', '9000000'], minimum: 8000000 },
 ];
 
 function run(binary, test) {
@@ -27,7 +28,7 @@ function run(binary, test) {
             clearTimeout(timeout);
             const retired = Number(/retired=(\d+) guest-code=0x10\b/.exec(errors)?.[1]);
             if (failure || status !== 0 || !Number.isSafeInteger(retired) ||
-                (test.prompt ? prompt === undefined : output !== 'mini-guest: x86-64 ok\n' || retired < 6000000)) {
+                (test.prompt ? prompt === undefined : output !== 'mini-guest: x86-64 ok\n' || retired < test.minimum)) {
                 reject(new Error(`${binary}: ${test.name}: ${failure ?? signal ?? status}\n${output}${errors}`));
                 return;
             }
