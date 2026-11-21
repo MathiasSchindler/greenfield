@@ -1,0 +1,378 @@
+#include "scheduler.h"
+#include "kernel.h"
+#include "net.h"
+#include "port.h"
+#include "process.h"
+#include "query.h"
+#include "virtio_net.h"
+
+enum { QUANTUM_TICKS = 5000000, TASKS = BOOT_BACKGROUND_MAX + 1 };
+typedef enum TaskState {
+    TASK_FREE, TASK_RUNNING, TASK_READY, TASK_CONSOLE, TASK_NET,
+    TASK_WAIT_JOB, TASK_WAIT_AP, TASK_QUERY, TASK_REMOTE, TASK_DONE
+} TaskState;
+
+typedef struct Task {
+    Space *space, *ap_child;
+    Cpu *worker;
+    SysFrame saved;
+    TaskState state;
+    u32 id, status, preemptions, wait_id;
+    u64 deadline;
+} Task;
+
+/* Slot zero follows the synchronous foreground chain; the APs only touch their dispatch records. */
+static Task tasks[TASKS] = {[0] = {.state = TASK_RUNNING}};
+static Space background[BOOT_BACKGROUND_MAX];
+static u8 runnable[TASKS];
+static u32 head, count, running, next_id;
+
+static void quantum(bool enable) {
+    *lapic_reg(0x380) = enable ? QUANTUM_TICKS : 0;
+}
+
+static void enqueue(u32 slot) {
+    if (count == TASKS || tasks[slot].state == TASK_READY) panic("invalid runnable queue insertion");
+    tasks[slot].state = TASK_READY;
+    runnable[(head + count++) % TASKS] = (u8)slot;
+}
+
+static bool needs_quantum(void) {
+    if (count) return true;
+    for (u32 slot = 0; slot < TASKS; slot++) {
+        TaskState state = tasks[slot].state;
+        if (state == TASK_CONSOLE || state == TASK_NET || state == TASK_WAIT_AP ||
+            state == TASK_WAIT_JOB || state == TASK_QUERY) return true;
+    }
+    return false;
+}
+
+static Task *job_after(u32 id) {
+    Task *result = 0;
+    for (u32 slot = 1; slot < TASKS; slot++) {
+        Task *job = &tasks[slot];
+        if (job->state != TASK_FREE && job->id > id && (!result || job->id < result->id)) result = job;
+    }
+    return result;
+}
+
+static Task *find_job(u32 id) {
+    if (!id) return job_after(0);
+    for (u32 slot = 1; slot < TASKS; slot++)
+        if (tasks[slot].state != TASK_FREE && tasks[slot].id == id) return &tasks[slot];
+    return 0;
+}
+
+static void clear_task(Task *task) {
+    u8 *bytes = (u8 *)task;
+    usize n = sizeof *task;
+    __asm__ volatile("rep stosb" : "+D"(bytes), "+c"(n) : "a"(0u) : "memory");
+}
+
+static u32 reap(Task *job) {
+    u32 status = job->status;
+    clear_task(job);
+    return status;
+}
+
+static void net_finish_wait(void) {
+    out8(0xa1, 0xff);
+    out8(0x21, 0xff);
+    virtio_net_disarm();
+}
+
+static void collect_workers(void) {
+    for (u32 slot = 0; slot < TASKS; slot++) {
+        Task *task = &tasks[slot];
+        if ((task->state != TASK_REMOTE && task->state != TASK_WAIT_AP) ||
+            load_acquire(&task->worker->dispatch.state) != DISPATCH_DONE) continue;
+        u32 status = join_secondary(task->worker);
+        task->worker = 0;
+        if (task->state == TASK_WAIT_AP) {
+            space_destroy(task->ap_child);
+            task->ap_child = 0;
+            task->saved.rax = status;
+            enqueue(slot);
+        } else {
+            space_destroy(task->space);
+            task->status = status;
+            task->state = TASK_DONE;
+        }
+    }
+}
+
+typedef struct IdleWait {
+    u64 deadline;
+    bool console, network;
+} IdleWait;
+
+static void earlier(IdleWait *wait, u64 at) {
+    if (at && (!wait->deadline || at < wait->deadline)) wait->deadline = at;
+}
+
+static IdleWait service_waiters(bool idle) {
+    collect_workers();
+    IdleWait wait = {0};
+    for (u32 slot = 0; slot < TASKS; slot++) {
+        wait.console |= tasks[slot].state == TASK_CONSOLE;
+        wait.network |= tasks[slot].state == TASK_NET;
+    }
+    if (wait.console && idle) console_irq(true);
+    u64 now = clock_ns();
+    bool tx = false, device_ok = true;
+    if (wait.network) {
+        net_distribute(idle ? 1 : NET_RX_BUDGET);
+        if (idle) virtio_net_arm();
+        tx = virtio_net_tx_ready();
+        device_ok = net_service(now);
+        if (device_ok) earlier(&wait, virtio_net_deadline());
+    }
+    for (u32 slot = 0; slot < TASKS; slot++) {
+        Task *task = &tasks[slot];
+        if (task->state == TASK_CONSOLE) {
+            int byte = console_read_ready();
+            if (byte < 0) continue;
+            task->saved.rax = (u64)byte;
+        } else if (task->state == TASK_NET) {
+            if (!net_link_current(task->space)) task->saved.rax = (u64)BOOT_NET_LINK_CHANGED;
+            else if (!device_ok) task->saved.rax = (u64)BOOT_NOT_FOUND;
+            else if (!tx && !net_owner_ready(task->space) && (!task->deadline || now < task->deadline)) {
+                earlier(&wait, task->deadline);
+                continue;
+            }
+        } else if (task->state == TASK_WAIT_JOB) {
+            Task *job = find_job(task->wait_id);
+            if (!job || job->state != TASK_DONE) continue;
+            task->saved.rax = reap(job);
+        } else if (task->state == TASK_QUERY) {
+            if (!query_ready(task->space, task->wait_id)) continue;
+        } else continue;
+        enqueue(slot);
+    }
+    return wait;
+}
+
+static void wait_for_interrupt(IdleWait wait) {
+    u32 irq = wait.network ? virtio_net_irq() : 0;
+    bool timer = wait.deadline || (wait.network && !irq);
+    u8 master = 0xff;
+    if (wait.console) master &= (u8)~0x10u;
+    if (timer) {
+        u64 now = clock_ns();
+        u64 ns = !wait.deadline ? 1000000 : wait.deadline > now ? wait.deadline - now : 1;
+        ns = min_size(ns, wait.network && !irq ? 1000000 : 50000000);
+        u32 count_ticks = (u32)((ns * PIT_HZ + 999999999) / 1000000000);
+        out8(0x43, 0x30);
+        out8(0x40, (u8)count_ticks);
+        out8(0x40, (u8)(count_ticks >> 8));
+        master &= (u8)~1u;
+    }
+    if (wait.network) net_note_wait(timer);
+    if (irq) {
+        u8 bit = (u8)(1u << (irq - 8));
+        out8(0x4d1, (u8)(in8(0x4d1) | bit));
+        out8(0xa1, (u8)~bit);
+        master &= (u8)~4u;
+    }
+    out8(0x21, master);
+    interrupt_wait();
+    out8(0xa1, 0xff);
+    out8(0x21, 0xff);
+}
+
+static SysFrame *dispatch(Cpu *cpu) {
+    running = runnable[head];
+    head = (head + 1) % TASKS;
+    count--;
+    Task *task = &tasks[running];
+    task->state = TASK_RUNNING;
+    if (cpu->current != task->space) enter_space(cpu, task->space);
+    quantum(needs_quantum());
+    return &task->saved;
+}
+
+static SysFrame *schedule(Cpu *cpu) {
+    if (count) return dispatch(cpu);
+    quantum(false);
+    for (;;) {
+        IdleWait wait = service_waiters(true);
+        if (count) {
+            if (wait.console) console_irq(false);
+            if (wait.network) net_finish_wait();
+            return dispatch(cpu);
+        }
+        /* Recheck RX after arming to avoid sleeping through a concurrently posted descriptor. */
+        if (wait.network && virtio_net_rx_ready()) continue;
+        wait_for_interrupt(wait);
+    }
+}
+
+static SysFrame *block(Cpu *cpu, SysFrame *frame, TaskState state, u64 deadline) {
+    Task *task = &tasks[running];
+    task->space = cpu->current;
+    task->saved = *frame;
+    task->saved.rax = 0;
+    task->state = state;
+    task->deadline = deadline;
+    return schedule(cpu);
+}
+
+SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
+    if (vector == QUANTUM_VECTOR) {
+        *lapic_reg(LAPIC_EOI) = 0;
+        if (cpu->id) {
+            if (cpu->current && cpu->current->query_worker) exit_secondary(cpu, BOOT_QUERY_TIMEOUT);
+            return frame;
+        }
+        (void)service_waiters(false);
+        if (!count) {
+            quantum(needs_quantum());
+            return frame;
+        }
+        Task *task = &tasks[running];
+        task->space = cpu->current;
+        task->saved = *frame;
+        if (task->preemptions != (u32)-1) task->preemptions++;
+        enqueue(running);
+        return dispatch(cpu);
+    }
+    if (vector >= 41 && vector <= 44) net_interrupt_ack();
+    else if (vector == XHCI_VECTOR) *lapic_reg(LAPIC_EOI) = 0;
+    else {
+        if (vector == 36) console_irq(false);
+        out8(0x20, 0x20);
+    }
+    return frame;
+}
+
+SysFrame *scheduler_wait_ap(Cpu *cpu, SysFrame *frame, Cpu *worker, Space *child) {
+    tasks[running].worker = worker;
+    tasks[running].ap_child = child;
+    return block(cpu, frame, TASK_WAIT_AP, 0);
+}
+
+void scheduler_discard_job(void) {
+    for (u32 slot = 1; slot < TASKS; slot++) {
+        Task *job = &tasks[slot];
+        if (job->worker) (void)join_secondary(job->worker);
+        if (job->space && job->space->vm.root) space_destroy(job->space);
+        clear_task(job);
+    }
+    head = count = 0;
+    quantum(false);
+}
+
+SysFrame *scheduler_finish_job(Cpu *cpu, u32 status) {
+    Task *job = &tasks[running];
+    vm_activate_kernel();
+    space_destroy(job->space);
+    cpu->current = 0;
+    job->status = status;
+    job->state = TASK_DONE;
+    (void)service_waiters(false);
+    return schedule(cpu);
+}
+
+bool scheduler_is_job(const Cpu *cpu) {
+    for (u32 i = 0; i < BOOT_BACKGROUND_MAX; i++)
+        if (cpu->current == &background[i]) return true;
+    return false;
+}
+
+bool scheduler_allows_call(const Cpu *cpu, u64 op) {
+    if (!scheduler_is_job(cpu) || op == BOOT_EXIT || op == BOOT_CPU_ID || op == BOOT_CLOCK_SCALE) return true;
+    return cpu->current->may_net && op != BOOT_READ && op != BOOT_RUN &&
+           op != BOOT_START && op != BOOT_JOB;
+}
+
+SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
+    Space *current = cpu->current;
+    BootChain *chain = cpu->chain;
+    switch (frame->rax) {
+    case BOOT_QUERY_WAIT:
+        if (!current->may_query || !arg || arg > 3 || len) break;
+        if (query_ready(current, arg)) { frame->rax = 0; return frame; }
+        tasks[running].wait_id = (u32)arg;
+        return block(cpu, frame, TASK_QUERY, 0);
+    case BOOT_READ: {
+        if (!chain || chain->depth != 1 || arg || len) break;
+        boot_ready();
+        int byte = console_read_ready();
+        if (byte < 0) return block(cpu, frame, TASK_CONSOLE, 0);
+        frame->rax = (u64)byte;
+        return frame;
+    }
+    case BOOT_START: {
+        if (!chain || chain->depth != 1 || len != sizeof(BootArgs) ||
+            arg % _Alignof(BootArgs) || !user_range(&current->vm, arg, len, false)) break;
+        collect_workers();
+        u32 slot = 1;
+        while (slot < TASKS && tasks[slot].state != TASK_FREE) slot++;
+        if (slot == TASKS || next_id == (u32)-1) {
+            frame->rax = (u64)BOOT_NO_SPACE;
+            return frame;
+        }
+        const BootArgs *args = (const BootArgs *)arg;
+        if (args->output[0]) break;
+        Space *space = &background[slot - 1];
+        i64 status = prepare_child(chain->depth, space, args);
+        if (status < 0) {
+            frame->rax = (u64)status;
+            return frame;
+        }
+        if (!space->may_background) {
+            space_destroy(space);
+            break;
+        }
+        Task *job = &tasks[slot];
+        job->space = space;
+        job->id = ++next_id;
+        job->worker = space->may_net ? 0 : idle_secondary();
+        if (job->worker) {
+            job->state = TASK_REMOTE;
+            dispatch_to(job->worker, space);
+        } else {
+            job->saved = (SysFrame){.rdi = USER_ARGS, .ip = space->entry, .cs = 0x23,
+                                    .flags = 0x202, .sp = USER_STACK_TOP - sizeof(u64), .ss = 0x1b};
+            enqueue(slot);
+            quantum(true);
+        }
+        frame->rax = job->id;
+        return frame;
+    }
+    case BOOT_JOB: {
+        if (!chain || chain->depth != 1 || arg > BOOT_JOB_NEXT || len > (u32)-1) break;
+        collect_workers();
+        Task *job = arg == BOOT_JOB_NEXT ? job_after((u32)len) : find_job((u32)len);
+        if (!job) frame->rax = (u64)BOOT_NOT_FOUND;
+        else if (arg == BOOT_JOB_NEXT) frame->rax = job->id;
+        else if (arg == BOOT_JOB_PREEMPTIONS) frame->rax = job->preemptions;
+        else if (arg == BOOT_JOB_STATUS) frame->rax = job->state == TASK_DONE ? job->status : BOOT_JOB_RUNNING;
+        else if (job->state == TASK_DONE) frame->rax = reap(job);
+        else {
+            tasks[running].wait_id = job->id;
+            return block(cpu, frame, TASK_WAIT_JOB, 0);
+        }
+        return frame;
+    }
+    case BOOT_NET_IDLE: {
+        if (!current->net_opened || len) break;
+        if (!virtio_net_link() || !net_link_current(current)) {
+            frame->rax = (u64)BOOT_NET_LINK_CHANGED;
+            return frame;
+        }
+        u64 now = clock_ns();
+        if (net_owner_ready(current) || virtio_net_ready()) {
+            frame->rax = net_service(now) ? 0 : (u64)BOOT_NOT_FOUND;
+            net_finish_wait();
+            return frame;
+        }
+        u64 deadline = arg == BOOT_NET_NO_DEADLINE ? 0 : now + (arg ? min_size(arg, 50000000) : 1000000);
+        return block(cpu, frame, TASK_NET, deadline);
+    }
+    default:
+        break;
+    }
+    frame->rax = (u64)BOOT_INVALID;
+    return frame;
+}

@@ -1,0 +1,213 @@
+#include "io.h"
+#include "kernel_boot.h"
+#include "tcp_greenfield.h"
+
+enum { LISTENER = 100, JOURNAL = 101, JOURNAL_CAP = 16 * 1024 * 1024 };
+
+typedef struct Pending {
+    IoOp *op;
+    bool ready, cancelled;
+    u64 loaned, prefix_sent;
+} Pending;
+
+struct Io {
+    Pending *slots;
+    u32 depth, cursor;
+};
+
+static u8 *journal;
+static usize journal_len;
+
+i64 io_open_log(const char *path) {
+    if (journal || !text_equal(path, "docs.log")) return -22;
+    journal = vm_reserve(JOURNAL_CAP);
+    if (!journal) return -12;
+    if (!vm_commit(journal, JOURNAL_CAP)) {
+        vm_release(journal, JOURNAL_CAP);
+        journal = 0;
+        return -12;
+    }
+    return JOURNAL;
+}
+
+i64 io_open_read(const char *path) {
+    (void)path;
+    return -95;
+}
+
+i64 io_resize_file(u64 handle, u64 size) {
+    if (handle != JOURNAL || !journal || size > JOURNAL_CAP) return -22;
+    usize n = (usize)size;
+    if (n > journal_len) memset(journal + journal_len, 0, n - journal_len);
+    journal_len = n;
+    return 0;
+}
+
+i64 io_listen_loopback(unsigned short *port) {
+    /* This backend is reachable only through the guest NIC's loopback-only host forward. */
+    if (!*port) *port = 18443;
+    return tcp_listen(*port) ? LISTENER : -19;
+}
+
+Io *io_create(Arena *arena, u32 depth) {
+    if (!depth || depth > 64) die("invalid guest I/O depth");
+    Io *io = new(arena, Io);
+    io->slots = new_array(arena, Pending, depth + 1);
+    io->depth = depth;
+    return io;
+}
+
+static void file_op(IoOp *op) {
+    if (op->handle != JOURNAL || !journal) {
+        op->status = IO_ERR_ACCESS;
+        op->os[1] = 9;
+        return;
+    }
+    if (op->kind == IO_SYNC) return; /* Ordering boundary only: the journal is volatile. */
+    if (op->kind == IO_READ) {
+        if (op->offset >= journal_len) return;
+        usize n = min_size(journal_len - (usize)op->offset, op->len);
+        if (n) memcpy(op->buf, journal + (usize)op->offset, n);
+        op->result = n;
+        return;
+    }
+    if (op->offset > JOURNAL_CAP || op->len > JOURNAL_CAP - op->offset) {
+        op->status = IO_ERR_NO_SPACE;
+        op->os[1] = 28;
+        return;
+    }
+    if (!op->len) return;
+    usize at = (usize)op->offset;
+    if (at > journal_len) memset(journal + journal_len, 0, at - journal_len);
+    memcpy(journal + at, op->buf, op->len);
+    journal_len = max_size(journal_len, at + op->len);
+    op->result = op->len;
+}
+
+static bool advance(Pending *pending) {
+    IoOp *op = pending->op;
+    i64 result;
+    switch (op->kind) {
+    case IO_READ:
+    case IO_WRITE:
+    case IO_SYNC:
+        file_op(op);
+        return true;
+    case IO_ACCEPT:
+        if (op->handle != LISTENER) die("invalid guest listener");
+        result = tcp_accept();
+        break;
+    case IO_RECV: result = op->len ? tcp_recv(op->handle, op->buf, op->len) : 0; break;
+    case IO_SEND: {
+        if (pending->loaned) {
+            result = pending->cancelled ? TCP_CLOSED : tcp_loan_done(op->handle);
+            if (result == TCP_AGAIN) break;
+            const void *body = op->send_tail_len ? op->send_tail : op->buf;
+            i64 busy = boot_call(BOOT_NET_TX_PENDING, (usize)body, pending->loaned);
+            if (busy < 0) die("guest Ethernet TX completion unavailable");
+            if (busy) return false;
+            if (pending->cancelled) {
+                op->status = IO_ERR_CANCELLED;
+                return true;
+            }
+            if (!result) result = (i64)(pending->prefix_sent + pending->loaned);
+            break;
+        }
+        if (op->send_tail_len) {
+            u32 prefix = op->len - op->send_tail_len;
+            result = tcp_send(op->handle, op->buf, prefix);
+            if (result != (i64)prefix) break;
+            pending->prefix_sent = (u64)result;
+        }
+        const void *body = op->send_tail_len ? op->send_tail : op->buf;
+        u32 len = op->send_tail_len ? op->send_tail_len : op->len;
+        if ((op->send_loan || op->send_tail_len) && len >= 4096) {
+            result = tcp_send_loan(op->handle, body, len);
+            if (result > 0) { pending->loaned = (u64)result; return false; }
+        } else {
+            result = len ? tcp_send(op->handle, body, len) : 0;
+        }
+        if (pending->prefix_sent && result == TCP_AGAIN) result = 0;
+        if (result >= 0) result += (i64)pending->prefix_sent;
+        break;
+    }
+    case IO_CLOSE:
+        if (op->handle == JOURNAL && journal) {
+            vm_release(journal, JOURNAL_CAP);
+            journal = 0;
+            journal_len = 0;
+        } else tcp_close(op->handle);
+        return true;
+    default: die("unsupported guest I/O operation");
+    }
+    if (result == TCP_AGAIN) return false;
+    if (result == TCP_CLOSED) op->status = IO_ERR_CLOSED;
+    else op->result = (u64)result;
+    return true;
+}
+
+bool io_submit(Io *io, IoOp *op) {
+    if (op->state == IO_PENDING || op->kind > IO_CANCEL || !io_send_layout_valid(op))
+        die("invalid guest I/O submission");
+    const bool cancel = op->kind == IO_CANCEL;
+    u32 i = cancel ? io->depth : 0;
+    if (!cancel) while (i < io->depth && io->slots[i].op) i++;
+    if (io->slots[i].op || (!cancel && i == io->depth)) return false;
+    op->state = IO_PENDING;
+    op->status = 0;
+    op->result = 0;
+    op->os[1] = 0;
+    if (cancel) {
+        Pending *target = 0;
+        for (u32 j = 0; j < io->depth; j++) {
+            if (io->slots[j].op == op->buf && io->slots[j].op) {
+                target = &io->slots[j];
+                break;
+            }
+        }
+        if (!target) die("invalid guest I/O cancel target");
+        if (!target->ready) {
+            if (target->loaned) {
+                tcp_abort_loan(target->op->handle);
+                target->cancelled = true;
+            } else {
+                target->op->status = IO_ERR_CANCELLED;
+                target->ready = true;
+            }
+        }
+    }
+    Pending *pending = &io->slots[i];
+    *pending = (Pending){.op = op};
+    pending->ready = cancel || advance(pending);
+    return true;
+}
+
+u32 io_wait_until(Io *io, IoOp **done, u32 max, u64 deadline) {
+    if (!max) return 0;
+    u32 count = 0, slots = io->depth + 1;
+    for (;;) {
+        tcp_pump();
+        for (u32 n = 0; n < slots && count < max; n++) {
+            u32 i = (io->cursor + n) % slots;
+            Pending *p = &io->slots[i];
+            if (p->op && (p->ready || advance(p))) {
+                p->op->state = IO_DONE;
+                done[count++] = p->op;
+                p->op = 0;
+            }
+        }
+        io->cursor = (io->cursor + 1) % slots;
+        u64 now = time_ns();
+        if (count || (deadline && now >= deadline)) return count;
+        u64 at = tcp_deadline();
+        if (!at || (deadline && deadline < at)) at = deadline;
+        u64 delay = at ? (at > now ? at - now : 1000) : BOOT_NET_NO_DEADLINE;
+        i64 slept = boot_call(BOOT_NET_IDLE, (usize)delay, 0);
+        if (slept == BOOT_NET_LINK_CHANGED) die("network: link changed; recheck IPv4 configuration");
+        if (slept) die("guest I/O wait failed");
+    }
+}
+
+u32 io_wait(Io *io, IoOp **done, u32 max) {
+    return io_wait_until(io, done, max, 0);
+}

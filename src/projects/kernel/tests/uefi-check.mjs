@@ -1,0 +1,267 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, rmdir, stat } from "node:fs/promises";
+import { createConnection } from "node:net";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const [timeout, seconds, cpus, fault, ...qemu] = process.argv.slice(2);
+const duration = Number(seconds);
+assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
+const hub = fault === "1" ? "" : process.env.KERNEL_UEFI_USB_HUB ?? "";
+const iommu = fault === "1" ? "" : process.env.KERNEL_UEFI_XHCI_AMDVI ?? "";
+assert(["", "active", "inactive"].includes(iommu));
+assert(["", "1", "empty"].includes(hub), "expected KERNEL_UEFI_USB_HUB=1 or empty");
+if (hub === "1") {
+    const keyboard = qemu.indexOf("usb-kbd,bus=xhci.0,port=2");
+    assert(keyboard > 0, "USB hub check needs the default UEFI USB keyboard fixture");
+    qemu.splice(keyboard - 1, 2,
+        "-device", "usb-hub,bus=xhci.0,port=2,ports=3,port-power=on",
+        "-device", "usb-mouse,bus=xhci.0,port=2.1",
+        "-device", "usb-hub,bus=xhci.0,port=2.2,ports=3",
+        "-device", "usb-kbd,bus=xhci.0,port=2.2.3,usb_version=1");
+} else if (hub === "empty") {
+    const keyboard = qemu.indexOf("usb-kbd,bus=xhci.0,port=2");
+    assert(keyboard > 0, "USB hub check needs the default UEFI USB keyboard fixture");
+    qemu.splice(keyboard - 1, 2,
+        "-device", "usb-hub,bus=xhci.0,port=2,ports=3",
+        "-device", "usb-kbd,bus=xhci.0,port=3");
+}
+const dir = await mkdtemp("/tmp/greenfield-uefi-");
+const monitor = join(dir, "qmp"), image = join(dir, "screen.ppm"), qtest = join(dir, "qtest");
+const deadline = AbortSignal.timeout(duration * 1000);
+const downstream = fault === "1" ? [] : [
+    "-device", "usb-mouse,bus=xhci.0,port=1",
+    "-device", "pcie-root-port,id=inventory-net,chassis=1,slot=1", "-device", "e1000e,bus=inventory-net",
+    "-device", "pcie-root-port,id=inventory-disk,chassis=2,slot=2",
+    "-blockdev", "driver=null-co,node-name=inventory-media,read-only=on",
+    "-device", "nvme,bus=inventory-disk,drive=inventory-media,serial=inventory",
+];
+if (iommu) downstream.push("-device", "amd-iommu");
+if (iommu === "active") downstream.push("-S", "-qtest", `unix:${qtest},server=on,wait=off`, "-qtest-log", "/dev/null");
+const guest = spawn(timeout, [seconds, ...qemu, ...downstream, "-qmp", `unix:${monitor},server=on,wait=off`],
+    { stdio: ["pipe", "pipe", "inherit"] });
+guest.stdin.on("error", () => {});
+const exited = once(guest, "close");
+exited.catch(() => {});
+let output = "", qmp;
+guest.stdout.setEncoding("utf8").on("data", chunk => output += chunk.replaceAll("\r", ""));
+
+async function waitFor(text) {
+    while (!output.includes(text)) {
+        if (guest.exitCode !== null || guest.signalCode !== null) throw new Error("UEFI guest exited early");
+        await delay(20, undefined, { signal: deadline });
+    }
+}
+
+async function connect(path) {
+    while (!await stat(path).catch(error => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+    })) {
+        if (guest.exitCode !== null) throw new Error("UEFI guest exited before creating a test socket");
+        await delay(20, undefined, { signal: deadline });
+    }
+    const socket = createConnection(path);
+    await once(socket, "connect", { signal: deadline });
+    socket.on("error", () => {});
+    return socket;
+}
+
+async function armTestIommu() {
+    const socket = await connect(qtest);
+    try {
+        const reply = once(socket, "data", { signal: deadline });
+        socket.write("writeq 0xfed80018 0x1\n");
+        assert.equal((await reply)[0].toString().trim(), "OK");
+    } finally { socket.destroy(); }
+}
+
+function controller(socket) {
+    let remaining = "", next = 0;
+    const calls = new Map();
+    socket.setEncoding("utf8").on("data", chunk => {
+        remaining += chunk;
+        for (let at; (at = remaining.indexOf("\n")) >= 0;) {
+            const line = remaining.slice(0, at);
+            remaining = remaining.slice(at + 1);
+            const message = JSON.parse(line);
+            calls.get(message.id)?.(message);
+        }
+    });
+    return async (execute, args) => {
+        const id = ++next;
+        let reply;
+        try {
+            calls.set(id, message => { reply = message; });
+            socket.write(JSON.stringify({ execute, arguments: args, id }) + "\n");
+            while (!reply) await delay(10, undefined, { signal: deadline });
+        } finally {
+            calls.delete(id);
+        }
+        assert(!reply.error, reply.error?.desc);
+        return reply.return;
+    };
+}
+
+async function checkConsoleLine(command, text, columns) {
+    await command("screendump", { filename: image });
+    const bytes = await readFile(image);
+    const header = /^P6\s+(\d+)\s+(\d+)\s+255\n/.exec(bytes.subarray(0, 64).toString("ascii"));
+    assert(header, "expected a QEMU PPM screen capture");
+    const width = Number(header[1]), height = Number(header[2]);
+    const start = output.indexOf("kernel: UEFI GOP console\n");
+    const line = output.indexOf(text, start);
+    assert(start >= 0 && line >= start, text);
+    const rows = Math.floor(height / 12), chars = Math.floor(width / 8);
+    const row = Math.min(rows - 1, output.slice(start, line).split("\n").slice(0, -1)
+        .reduce((n, value) => n + Math.max(1, Math.ceil(value.length / chars)), 0));
+    assert(width >= columns * 8 && height >= (row + 1) * 12 &&
+           bytes.length === header[0].length + width * height * 3);
+    let ink = 0, paper = 0;
+    for (let y = row * 12; y < (row + 1) * 12; y++)
+        for (let x = 0; x < columns * 8; x++) {
+            const at = header[0].length + (y * width + x) * 3;
+            if (bytes[at] === 238 && bytes[at + 1] === 238 && bytes[at + 2] === 238) ink++;
+            if (bytes[at] === 24 && bytes[at + 1] === 24 && bytes[at + 2] === 24) paper++;
+        }
+    assert(ink > columns * 6 && paper > columns * 40, `${text} was not drawn to GOP`);
+}
+
+async function checkShell(command) {
+    const count = Number(cpus).toString(16).padStart(8, "0");
+    const acpi = new RegExp(`kernel: ACPI MADT CPUs=0x${count} IOAPICs=0x0*[1-9a-f][0-9a-f]*; MCFG validated`);
+    assert.match(output, acpi);
+    assert.match(output, /kernel: PCI ECAM base=0x[0-9a-f]{16} buses=00-ff\n/);
+    const inventory = [...output.matchAll(/^kernel: PCI ([\da-f]{2}):([\da-f]{2})\.([0-7]) ([\da-f]{4}):([\da-f]{4}) class=([\da-f]{6}) rev=([\da-f]{2})$/gm)];
+    const bdf = (bus, slot, fn) => `${bus}:${slot}.${fn}`;
+    const fromGuest = new Map(inventory.map(([, bus, slot, fn, vendor, device, cls]) => [
+        bdf(parseInt(bus, 16), parseInt(slot, 16), Number(fn)),
+        [parseInt(vendor, 16), parseInt(device, 16), parseInt(cls, 16) >> 8],
+    ]));
+    const fromQemu = new Map();
+    function collect(devices) {
+        for (const dev of devices) {
+            fromQemu.set(bdf(dev.bus, dev.slot, dev.function), [dev.id.vendor, dev.id.device, dev.class_info.class]);
+            if (dev.pci_bridge?.devices) collect(dev.pci_bridge.devices);
+        }
+    }
+    for (const bus of await command("query-pci")) collect(bus.devices);
+    assert.equal(fromGuest.size, inventory.length, "duplicate PCI function");
+    assert.deepEqual(fromGuest, fromQemu);
+    assert(inventory.some(([, bus, , , vendor, , cls]) => bus !== "00" && vendor === "8086" && cls === "020000"),
+        "expected the test NIC behind a PCI bridge");
+    assert(inventory.some(([, bus, , , , , cls]) => bus !== "00" && cls === "010802"),
+        "expected the test NVMe controller behind a PCI bridge");
+    assert.match(output, /kernel: PCI .* 1b36:000d class=0c0330 rev=[0-9a-f]{2}\n/);
+    const ram = /kernel: UEFI RAM eligible ([1-9]\d*) MiB \((\d+) MiB above 4 GiB\)\n/.exec(output);
+    assert(ram && Number(ram[2]) <= Number(ram[1]));
+    if (qemu[qemu.indexOf("-m") + 1] === "7G") {
+        assert(Number(ram[1]) > 6500 && Number(ram[2]) > 3000);
+    }
+    assert.match(output, /kernel: UEFI RAM bounds \[0x[\da-f]{16},0x[\da-f]{16}\)\n/);
+    assert.match(output, /kernel: ACPI IVRS (?:not found|checksum valid; DMA remapping not configured)\n/);
+    if (iommu === "inactive") {
+        assert.match(output, /ACPI IVRS checksum valid/);
+        assert.match(output, /experimental xHCI DMA preflight passed/);
+    }
+    assert.match(output, /kernel: USB HID boot keyboard ready\n/);
+    const tsc = /kernel: TSC calibrated to (\d+) kHz using PIT\n/.exec(output);
+    assert(tsc && Number(tsc[1]) >= 950000 && Number(tsc[1]) <= 1050000,
+        "expected the calibrated TCG clock to be within 5% of 1 GHz");
+    await checkConsoleLine(command, "greenfield> ", 10);
+
+    const key = async (...codes) => {
+        await command("send-key", {
+            keys: codes.map(data => ({ type: "qcode", data })), "hold-time": 30
+        });
+        await delay(65, undefined, { signal: deadline });
+    };
+    // No serial input until this command has woken the guest and executed.
+    await delay(100, undefined, { signal: deadline });
+    for (const code of ["e", "c", "h", "o", "spc"]) await key(code);
+    await key("shift", "u");
+    for (const code of ["s", "x", "backspace", "b", "ret"]) await key(code);
+    await waitFor("Usb\ngreenfield> ");
+
+    const long = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (const code of ["e", "c", "h", "o", "spc", ...long, "ret"]) await key(code);
+    await waitFor(`greenfield> echo ${long}\n${long}\ngreenfield> `);
+
+    guest.stdin.write("echo SERIAL\n");
+    await waitFor("greenfield> echo SERIAL\nSERIAL\ngreenfield> ");
+    const shell = async line => {
+        const start = output.length;
+        guest.stdin.write(line + "\n");
+        while (!output.slice(start).includes("\ngreenfield> ")) {
+            if (guest.exitCode !== null || guest.signalCode !== null) throw new Error("UEFI guest exited early");
+            await delay(20, undefined, { signal: deadline });
+        }
+        return output.slice(start).split("\n").slice(1, -1).join("\n");
+    };
+    assert.equal(await shell("lspci"), inventory.map(match => match[0].slice("kernel: PCI ".length)).join("\n"));
+    const usb = await shell("lsusb");
+    if (hub === "1") assert.equal(usb, "Root port 6.2.3: ID 0627:0001 interface=03:01:01 (12 Mb/s)");
+    else assert.match(usb, new RegExp(`^Root port ${hub === "empty" ? 7 : 6}: ID 0627:0001 interface=03:01:01 \\((?:12|480) Mb/s\\)$`));
+    const started = performance.now();
+    assert.equal(await shell("cpuburn 250"), "exit status 10");
+    const elapsed = performance.now() - started;
+    assert(elapsed >= 200 && elapsed < 850, `250 ms user clock interval took ${elapsed.toFixed(1)} ms`);
+    const cpu = await shell("cpuinfo");
+    assert.match(cpu, /^Vendor: [A-Za-z0-9]{12}$/m);
+    assert.match(cpu, /^Model name: .+$/m);
+    assert.match(cpu, /^Online CPUs: 1$/m);
+    assert.match(cpu, new RegExp(`^Firmware CPUs: ${cpus}$`, "m"));
+    const mem = /^MemTotal: (\d+) KiB\nMemFree: (\d+) KiB\nMemUsed: (\d+) KiB\nMemAbove4GiB: (\d+) KiB$/
+        .exec(await shell("meminfo"));
+    assert(mem);
+    const [total, free, used, high] = mem.slice(1).map(Number);
+    assert(free > 0 && used > 0 && total === free + used && high <= total);
+    if (qemu[qemu.indexOf("-m") + 1] === "7G") assert(high > 3 * 1024 * 1024);
+    guest.stdin.end("shutdown\n");
+    const [exit] = await exited;
+    assert.equal(exit, 33);
+    assert.match(output, /shutdown complete; all allocated pages reclaimed/);
+    console.log("PASS: OVMF, PCI inventory including downstream devices, visible prompt, USB keyboard, and hardware commands");
+}
+
+try {
+    if (iommu === "active") {
+        await armTestIommu();
+        qmp = await connect(monitor);
+        const resume = controller(qmp);
+        await resume("qmp_capabilities");
+        await resume("cont");
+    }
+    await waitFor(fault === "1" ? "kernel: invalid UEFI memory map\n" : "greenfield> ");
+    assert.match(output, /Greenfield: leaving UEFI boot services\n/);
+    assert.match(output, /kernel: UEFI GOP console\n/);
+    const gop = /kernel: GOP ([1-9]\d*)x([1-9]\d*) stride=([1-9]\d*)\n/.exec(output);
+    assert(gop && Number(gop[3]) >= Number(gop[1]));
+    if (iommu === "active") {
+        assert.match(output, /USB keyboard unavailable: AMD-Vi is active; USB DMA and MSI not enabled/);
+        assert(!output.includes("USB HID boot keyboard ready"));
+        guest.stdin.end("shutdown\n");
+        assert.equal((await exited)[0], 33);
+        console.log("PASS: active AMD-Vi rejected before xHCI takeover; serial shell still works");
+    } else {
+        qmp = await connect(monitor);
+        const command = controller(qmp);
+        await command("qmp_capabilities");
+        if (fault === "1") {
+            assert(!output.includes("kernel: x86-64 booted"));
+            await checkConsoleLine(command, "kernel: invalid UEFI memory map", 31);
+            console.log("PASS: early memory-map rejection visible on GOP before kernel paging");
+        } else await checkShell(command);
+    }
+} finally {
+    qmp?.destroy();
+    if (guest.exitCode === null && guest.signalCode === null) {
+        guest.kill("SIGTERM");
+        await exited.catch(() => {});
+    }
+    process.stdout.write(output);
+    for (const path of [image, monitor, qtest]) await rm(path, { force: true });
+    await rmdir(dir);
+}

@@ -1,0 +1,65 @@
+#include "../commands.h"
+
+typedef struct Registers { u32 a, b, c, d; } Registers;
+
+static inline Registers cpuid(u32 leaf) {
+    Registers r;
+    __asm__ volatile("cpuid" : "=a"(r.a), "=b"(r.b), "=c"(r.c), "=d"(r.d) : "a"(leaf), "c"(0));
+    return r;
+}
+
+BOOT_MAIN void _start(const BootArgs *args) {
+    if (args->count != 1) {
+        BOOT_WARN("usage: cpuinfo\n");
+        boot_exit(1);
+    }
+    BootCpuInfo topology;
+    if (boot_call(BOOT_CPU_INFO, (usize)&topology, sizeof topology)) {
+        BOOT_WARN("cpuinfo: cannot read kernel CPU topology\n");
+        boot_exit(1);
+    }
+    Registers id = cpuid(0), spec = cpuid(1);
+    const u32 vendor[] = {id.b, id.d, id.c};
+    u32 extended = cpuid(0x80000000u).a;
+    COMMAND_TEXT("Vendor: ");
+    command_write(vendor, sizeof vendor);
+    COMMAND_TEXT("\n");
+    if (extended >= 0x80000004u) {
+        Registers brand[3];
+        for (u32 i = 0; i < 3; i++) brand[i] = cpuid(0x80000002u + i);
+        const char *name = (const char *)brand;
+        usize end = 0, first = 0;
+        while (end < sizeof brand && name[end]) end++;
+        while (first < end && name[first] == ' ') first++;
+        if (first < end) {
+            COMMAND_TEXT("Model name: ");
+            command_write(name + first, end - first);
+            COMMAND_TEXT("\n");
+        }
+    }
+    u32 family = spec.a >> 8 & 15, model = spec.a >> 4 & 15;
+    if (family == 6 || family == 15) model |= (spec.a >> 12) & 0xf0;
+    if (family == 15) family += (spec.a >> 20) & 255;
+    COMMAND_TEXT("Family: ");
+    command_decimal(family);
+    COMMAND_TEXT("\nModel: ");
+    command_decimal(model);
+    COMMAND_TEXT("\nStepping: ");
+    command_decimal(spec.a & 15);
+    if (extended >= 0x80000008u) {
+        u32 sizes = cpuid(0x80000008u).a;
+        COMMAND_TEXT("\nAddress bits (physical/virtual): ");
+        command_decimal(sizes & 255);
+        COMMAND_TEXT("/");
+        command_decimal((sizes >> 8) & 255);
+    }
+    COMMAND_TEXT("\nOnline CPUs: ");
+    command_decimal(topology.online);
+    COMMAND_TEXT("\n");
+    if (topology.firmware) {
+        COMMAND_TEXT("Firmware CPUs: ");
+        command_decimal(topology.firmware);
+        COMMAND_TEXT("\n");
+    }
+    boot_exit(0);
+}

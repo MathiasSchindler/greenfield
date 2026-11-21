@@ -1,0 +1,570 @@
+#include "vm.h"
+#include "cpu_offsets.h"
+#include "kernel.h"
+#include "kernel_boot.h"
+#include "net.h"
+#ifdef GREENFIELD_UEFI
+#include "acpi.h"
+#endif
+
+enum { BOOT_MAP_LIMIT = LARGE_PAGE, LOW_PAGES = PHYS_LOW_LIMIT / PAGE, CHUNK_PAGES = 4 * PAGE };
+#define PHYS_PAGES (PHYS_LIMIT / PAGE)
+#define DIRECT_BASE 0xffff800000000000ull
+#define PTE_USER (1ull << 2)
+
+extern const u8 __text_start[], __text_end[], __rodata_start[], __rodata_end[];
+extern const u8 __data_start[], __data_end[], __bss_start[], __bss_end[];
+extern const u8 __image_end[], __images_start[], __load_end[];
+extern const u8 __kernel_stack[], __kernel_stack_top[], __trap_stack[], __trap_stack_top[];
+
+static _Alignas(PAGE) u64 kernel_root[512], kernel_pdpt[512], kernel_pd[512];
+static _Alignas(PAGE) u64 kernel_pt[PHYS_LOW_LIMIT / LARGE_PAGE][512];
+enum { PAGE_UNAVAILABLE, PAGE_FREE, PAGE_USED };
+static u8 low_state[LOW_PAGES];
+static u8 *high_state[PHYS_PAGES / CHUNK_PAGES];
+static usize live_pages, next_free, page_limit = LOW_PAGES;
+static struct { usize first, end; bool usable; } high_ranges[128];
+static usize high_count;
+static bool trampoline_usable;
+
+static u64 physical(const void *p) {
+    usize addr = (usize)p;
+    return addr >= DIRECT_BASE ? addr - DIRECT_BASE : addr;
+}
+
+static u64 *mapped_page(usize addr) {
+    return (u64 *)(addr < PHYS_LOW_LIMIT ? addr : DIRECT_BASE + addr);
+}
+
+static u8 state(usize i) {
+    if (i < LOW_PAGES) return low_state[i];
+    const u8 *p = high_state[i / CHUNK_PAGES];
+    return p ? (u8)((p[(i % CHUNK_PAGES) / 4] >> ((i % 4) * 2)) & 3) : PAGE_UNAVAILABLE;
+}
+
+static void set_state(usize i, u8 value) {
+    if (i < LOW_PAGES) { low_state[i] = value; return; }
+    u8 *p = &high_state[i / CHUNK_PAGES][(i % CHUNK_PAGES) / 4];
+    u32 shift = (u32)((i % 4) * 2);
+    *p = (u8)((*p & ~(3u << shift)) | ((u32)value << shift));
+}
+
+static void mark_range(usize start, usize end, bool usable, usize first) {
+    usize lo = max_size(first, (start + (usable ? PAGE - 1 : 0)) / PAGE);
+    usize hi = (end + (usable ? 0 : PAGE - 1)) / PAGE;
+    for (usize i = lo; i < min_size(hi, LOW_PAGES); i++)
+        low_state[i] = usable ? PAGE_FREE : PAGE_UNAVAILABLE;
+    lo = max_size(lo, LOW_PAGES);
+    if (lo < hi) {
+        if (high_count == sizeof high_ranges / sizeof high_ranges[0]) panic("too many high memory ranges");
+        high_ranges[high_count].first = lo;
+        high_ranges[high_count].end = hi;
+        high_ranges[high_count++].usable = usable;
+    }
+}
+
+static u32 boot_u32(const u8 *p) {
+    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+
+void pages_init(u32 info) {
+    if (info < PAGE || info > BOOT_MAP_LIMIT - 52) panic("invalid Multiboot info address");
+    const u8 *boot = (const u8 *)(usize)info;
+    u32 flags = boot_u32(boot);
+    if (!(flags & (1u << 6))) panic("missing Multiboot memory map");
+    if ((flags & (1u << 3)) && boot_u32(boot + 20)) panic("boot modules unsupported");
+    usize size = boot_u32(boot + 44), addr = boot_u32(boot + 48);
+    if (!size || addr < PAGE || addr >= BOOT_MAP_LIMIT || size > BOOT_MAP_LIMIT - addr)
+        panic("invalid Multiboot memory map range");
+    const u8 *map = (const u8 *)addr;
+    const usize first = (usize)__image_end / PAGE;
+    next_free = first;
+
+    /* A reserved interval wins over usable RAM, even when entries overlap. */
+    for (u32 pass = 0; pass < 2; pass++) {
+        for (usize offset = 0; offset < size;) {
+            const u8 *entry = map + offset;
+            if (size - offset < 24) panic("truncated Multiboot memory map");
+            usize len = boot_u32(entry);
+            if (len < 20 || len > size - offset - 4) panic("invalid Multiboot map entry");
+            offset += 4 + len;
+            usize start = boot_u32(entry + 4) | (u64)boot_u32(entry + 8) << 32;
+            usize bytes = boot_u32(entry + 12) | (u64)boot_u32(entry + 16) << 32;
+            bool usable = boot_u32(entry + 20) == 1;
+            if (!bytes || start >= PHYS_LIMIT || usable != (pass == 0)) continue;
+            usize end = start + min_size(bytes, PHYS_LIMIT - start);
+            if (usable ? start <= AP_TRAMPOLINE && end >= AP_TRAMPOLINE + PAGE
+                       : start < AP_TRAMPOLINE + PAGE && end > AP_TRAMPOLINE)
+                trampoline_usable = usable;
+            mark_range(start, end, usable, first);
+        }
+    }
+}
+
+u64 *page_try_alloc(void) {
+    for (usize i = next_free; i < page_limit; i++) {
+        if (i >= LOW_PAGES && !high_state[i / CHUNK_PAGES]) {
+            i = (i / CHUNK_PAGES + 1) * CHUNK_PAGES - 1;
+            continue;
+        }
+        if (state(i) != PAGE_FREE) continue;
+        set_state(i, PAGE_USED);
+        live_pages++;
+        next_free = i + 1;
+        u64 *page = mapped_page(i * PAGE), *dst = page;
+        usize words = PAGE / sizeof *page;
+        __asm__ volatile("rep stosq" : "+D"(dst), "+c"(words) : "a"(0ull) : "memory");
+        return page;
+    }
+    next_free = page_limit;
+    return 0;
+}
+
+static u64 *page_alloc(void) {
+    u64 *page = page_try_alloc();
+    if (!page) panic("out of physical pages");
+    return page;
+}
+
+void page_free(u64 *page) {
+    usize addr = physical(page);
+    if ((addr % PAGE) || addr >= PHYS_LIMIT || state(addr / PAGE) != PAGE_USED)
+        panic("invalid physical page release");
+    if (net_page_busy(addr)) {
+        /* An unconfirmed NIC reset must not put DMA-visible pages back in circulation. */
+        set_state(addr / PAGE, PAGE_UNAVAILABLE);
+    } else {
+        set_state(addr / PAGE, PAGE_FREE);
+        next_free = min_size(next_free, addr / PAGE);
+    }
+    live_pages--;
+}
+
+void check_page_reuse(void) {
+    u64 *page = page_alloc();
+    for (usize i = 0; i < PAGE / sizeof *page; i++) page[i] = ~(u64)0;
+    page_free(page);
+    u64 *reused = page_alloc();
+    if (reused != page) panic("first free physical page not reused");
+    for (usize i = 0; i < PAGE / sizeof *reused; i++)
+        if (reused[i]) panic("reused physical page not zeroed");
+    page_free(reused);
+}
+
+static void switch_root(u64 *root) {
+    __asm__ volatile("mov %0, %%cr3" :: "r"(physical(root)) : "memory");
+}
+
+void map_kernel(const u8 *start, const u8 *end, u64 flags) {
+    for (usize addr = (usize)start; addr < (usize)end; addr += PAGE)
+        kernel_pt[addr / LARGE_PAGE][addr / PAGE % 512] = addr | flags | PTE_PRESENT;
+}
+
+static u64 *boot_page(void) {
+    u64 *page = page_alloc();
+    live_pages--;
+    return page;
+}
+
+static void map_high_memory(void) {
+    usize limit = LOW_PAGES;
+    for (usize r = 0; r < high_count; r++) {
+        usize end = high_ranges[r].end;
+        if (high_ranges[r].usable) limit = max_size(limit, end);
+        for (usize i = high_ranges[r].first; i < end;) {
+            usize chunk = i / CHUNK_PAGES;
+            usize stop = min_size(end, (chunk + 1) * CHUNK_PAGES);
+            if (high_ranges[r].usable && !high_state[chunk]) high_state[chunk] = (u8 *)boot_page();
+            if (high_state[chunk]) for (; i < stop; i++)
+                set_state(i, high_ranges[r].usable ? PAGE_FREE : PAGE_UNAVAILABLE);
+            i = stop;
+        }
+    }
+    if (limit == LOW_PAGES) return;
+    u64 *pdpt = boot_page();
+    kernel_root[256] = physical(pdpt) | PTE_PRESENT | PTE_WRITE | PTE_NX;
+    for (usize first = LOW_PAGES; first < limit; first += 512) {
+        if (!high_state[first / CHUNK_PAGES]) {
+            first = (first / CHUNK_PAGES + 1) * CHUNK_PAGES - 512;
+            continue;
+        }
+        usize last = first + 512, addr = first * PAGE;
+        usize page = first;
+        while (page < last && state(page) != PAGE_FREE) page++;
+        if (page == last) continue;
+        usize gb = addr >> 30, slot = (addr / LARGE_PAGE) % 512;
+        if (!pdpt[gb]) pdpt[gb] = physical(boot_page()) | PTE_PRESENT | PTE_WRITE;
+        u64 *pd = mapped_page(pdpt[gb] & PTE_ADDR);
+        while (page < last && state(page) == PAGE_FREE) page++;
+        u64 flags = PTE_PRESENT | PTE_WRITE | PTE_NX;
+        if (page == last && state(first) == PAGE_FREE) pd[slot] = addr | flags | PDE_LARGE;
+        else {
+            u64 *pt = boot_page();
+            for (usize i = first; i < last; i++)
+                if (state(i) == PAGE_FREE) pt[i - first] = i * PAGE | flags;
+            pd[slot] = physical(pt) | PTE_PRESENT | PTE_WRITE;
+        }
+    }
+    page_limit = limit;
+    switch_root(kernel_root);
+}
+
+void paging_init(void) {
+    kernel_root[0] = (u64)kernel_pdpt | PTE_WRITE | PTE_PRESENT;
+    kernel_pdpt[0] = (u64)kernel_pd | PTE_WRITE | PTE_PRESENT;
+    for (usize i = 0; i < PHYS_LOW_LIMIT / LARGE_PAGE; i++)
+        kernel_pd[i] = (u64)kernel_pt[i] | PTE_WRITE | PTE_PRESENT;
+    map_kernel(__text_start, __text_end, 0);
+    map_kernel(__rodata_start, __rodata_end, PTE_NX);
+    map_kernel(__data_start, __data_end, PTE_NX | PTE_WRITE);
+    map_kernel(__images_start, __load_end, PTE_NX);
+    map_kernel(__bss_start, __bss_end, PTE_NX | PTE_WRITE);
+    map_kernel(__kernel_stack, __kernel_stack_top, PTE_NX | PTE_WRITE);
+    map_kernel(__trap_stack, __trap_stack_top, PTE_NX | PTE_WRITE);
+    for (usize base = next_free / 512; base < PHYS_LOW_LIMIT / LARGE_PAGE; base++) {
+        usize first = base * 512, end = first + 512;
+        usize i = first;
+        while (i < end && low_state[i] == PAGE_FREE) i++;
+        if (i == end) {
+            kernel_pd[base] = first * PAGE | PTE_NX | PTE_WRITE | PTE_PRESENT | PDE_LARGE;
+        } else {
+            for (i = max_size(first, next_free); i < end; i++)
+                if (low_state[i] == PAGE_FREE)
+                    kernel_pt[base][i % 512] = i * PAGE | PTE_NX | PTE_WRITE | PTE_PRESENT;
+        }
+    }
+    switch_root(kernel_root);
+    map_high_memory();
+}
+
+#ifdef GREENFIELD_UEFI
+UefiRam uefi_memory_init(const UefiBoot *boot) {
+    if (!boot->map || !boot->map_size || boot->descriptor_size < sizeof(UefiMemory) ||
+        boot->descriptor_size % 8 || boot->map_size % boot->descriptor_size)
+        panic("invalid UEFI memory map");
+    next_free = BOOT_MAP_LIMIT / PAGE;
+    UefiRam ram = {.first = PHYS_LIMIT};
+    const usize high = (4ull << 30) / PAGE;
+    for (usize i = 0; i < boot->map_size; i += boot->descriptor_size) {
+        const UefiMemory *m = uefi_memory_at(boot, i);
+        if (m->type != UEFI_CONVENTIONAL_MEMORY || m->physical % PAGE ||
+            m->physical >= PHYS_LIMIT) continue;
+        usize first = (usize)m->physical / PAGE;
+        usize end = first + min_size((usize)m->pages, PHYS_PAGES - first);
+        first = max_size(first, next_free);
+        if (first >= end) continue;
+        mark_range(first * PAGE, end * PAGE, true, next_free);
+        ram.pages += end - first;
+        if (end > high) ram.high_pages += end - max_size(first, high);
+        ram.first = min_size(ram.first, first * PAGE);
+        ram.end = max_size(ram.end, end * PAGE);
+    }
+    if (!ram.pages) panic("no eligible UEFI conventional memory");
+    return ram;
+}
+
+#endif
+
+bool vm_all_pages_reclaimed(void) { return !live_pages; }
+bool vm_mmio_range(usize start, usize size) {
+    if (start < PHYS_LOW_LIMIT || !size || start % PAGE || size % PAGE ||
+        start > PTE_ADDR || size - PAGE > PTE_ADDR - start) return false;
+    for (usize addr = start; addr < min_size(start + size, PHYS_LIMIT); addr += PAGE)
+        if (state(addr / PAGE) != PAGE_UNAVAILABLE) return false;
+    return true;
+}
+BootMemInfo vm_memory_info(void) {
+    usize free = 0, used = 0, high = 0;
+    for (usize i = 0; i < page_limit; i++) {
+        if (i >= LOW_PAGES && !high_state[i / CHUNK_PAGES]) {
+            i = (i / CHUNK_PAGES + 1) * CHUNK_PAGES - 1;
+            continue;
+        }
+        u8 page = state(i);
+        if (page == PAGE_UNAVAILABLE) continue;
+        free += page == PAGE_FREE;
+        used += page == PAGE_USED;
+        high += i >= (4ull << 30) / PAGE;
+    }
+    return (BootMemInfo){(free + used) * (PAGE / KiB), free * (PAGE / KiB), high * (PAGE / KiB)};
+}
+bool vm_trampoline_usable(void) { return trampoline_usable; }
+void vm_set_low_page(usize addr, u64 pte) { kernel_pt[0][addr / PAGE] = pte; }
+void vm_set_kernel_slot(usize slot, u64 pte) { kernel_root[slot] = pte; }
+void vm_set_kernel_pdpt_slot(usize slot, u64 pte) { kernel_pdpt[slot] = pte; }
+usize vm_kernel_root(void) { return (usize)kernel_root; }
+void vm_activate_kernel(void) { switch_root(kernel_root); }
+void vm_activate(const VmSpace *s) { switch_root(s->root); }
+
+void *vm_alloc_args(VmSpace *s) {
+    _Static_assert(sizeof(BootArgs) <= PAGE, "boot arguments fit on one page");
+    s->args = page_try_alloc();
+    if (s->args) s->pt[(USER_ARGS - USER_IMAGE) / PAGE] = physical(s->args) | PTE_PRESENT | PTE_USER | PTE_NX;
+    return s->args;
+}
+
+i64 vm_load(VmSpace *s, const u8 *image, const u8 *end, usize *entry) {
+    ElfProgram program;
+    if (!elf_decode(image, (usize)end - (usize)image, &program)) return BOOT_INVALID;
+    if (!(s->root = page_try_alloc()) || !(s->pdpt = page_try_alloc()) ||
+        !(s->pd = page_try_alloc()) || !(s->pt = page_try_alloc())) goto exhausted;
+
+    u64 branch = PTE_WRITE | PTE_USER | PTE_PRESENT;
+    s->root[0] = physical(s->pdpt) | branch;
+    s->root[256] = kernel_root[256];
+#ifdef GREENFIELD_UEFI
+    s->root[1] = kernel_root[1];
+    s->root[2] = kernel_root[2];
+    s->root[3] = kernel_root[3];
+#endif
+    s->pdpt[0] = kernel_pdpt[0];
+    s->pdpt[3] = kernel_pdpt[3];
+    s->pdpt[USER_IMAGE >> 30] = physical(s->pd) | branch;
+    s->pd[0] = physical(s->pt) | branch;
+    for (usize addr = USER_STACK; addr < USER_STACK_TOP; addr += PAGE) {
+        u64 *page = page_try_alloc();
+        if (!page) goto exhausted;
+        s->pt[(addr - USER_IMAGE) / PAGE] = physical(page) | PTE_NX | branch;
+    }
+    for (usize i = 0; i < program.count; i++) {
+        const ElfLoad *seg = &program.load[i];
+        u64 flags = PTE_USER | PTE_PRESENT;
+        if (seg->write) flags |= PTE_WRITE;
+        if (!seg->exec) flags |= PTE_NX;
+        for (usize offset = 0; offset < seg->memsz; offset += PAGE) {
+            u8 *page = (u8 *)page_try_alloc();
+            if (!page) goto exhausted;
+            if (offset < seg->filesz) {
+                usize n = min_size(PAGE, seg->filesz - offset);
+                const u8 *src = image + seg->off + offset;
+                u8 *dst = page;
+                __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
+            }
+            s->pt[(seg->addr + offset - USER_IMAGE) / PAGE] = physical(page) | flags;
+        }
+    }
+    *entry = program.entry;
+    return 0;
+
+exhausted:
+    vm_destroy(s);
+    return BOOT_NO_MEMORY;
+}
+
+static void destroy_tables(VmSpace *s, usize first, usize end, bool owned) {
+    if (!s->pdpt) return;
+    for (usize i = first >> 30; i < end >> 30; i++) {
+        if (!(s->pdpt[i] & PTE_PRESENT)) continue;
+        u64 *pd = mapped_page(s->pdpt[i] & PTE_ADDR);
+        for (usize j = 0; j < 512; j++) {
+            if (!(pd[j] & PTE_PRESENT)) continue;
+            u64 *pt = mapped_page(pd[j] & PTE_ADDR);
+            if (owned) for (usize k = 0; k < 512; k++)
+                if (pt[k] & PTE_PRESENT) page_free(mapped_page(pt[k] & PTE_ADDR));
+            page_free(pt);
+        }
+        page_free(pd);
+        s->pdpt[i] = 0;
+    }
+}
+
+void vm_destroy(VmSpace *s) {
+    if (s->pt) for (usize i = 0; i < (USER_STACK_TOP - USER_IMAGE) / PAGE; i++)
+        if (s->pt[i] & PTE_PRESENT) page_free(mapped_page(s->pt[i] & PTE_ADDR));
+    destroy_tables(s, BOOT_QUERY_SNAPSHOT, BOOT_QUERY_SNAPSHOT + USER_HEAP_LIMIT - USER_HEAP, false);
+    destroy_tables(s, USER_HEAP, USER_HEAP_LIMIT, true);
+    if (s->args) page_free(s->args);
+    if (s->pt) page_free(s->pt);
+    if (s->pd) page_free(s->pd);
+    if (s->pdpt) page_free(s->pdpt);
+    if (s->root) page_free(s->root);
+    u8 *dst = (u8 *)s;
+    usize n = sizeof *s;
+    __asm__ volatile("rep stosb" : "+D"(dst), "+c"(n) : "a"(0u) : "memory");
+}
+
+static u64 *user_pte(const VmSpace *s, usize addr) {
+    u64 pdpe = s->pdpt[addr >> 30];
+    if (!(pdpe & PTE_PRESENT)) return 0;
+    u64 pde = mapped_page(pdpe & PTE_ADDR)[addr / LARGE_PAGE % 512];
+    if (!(pde & PTE_PRESENT)) return 0;
+    return mapped_page(pde & PTE_ADDR) + (addr / PAGE % 512);
+}
+
+static u64 *create_user_pte(VmSpace *s, usize addr) {
+    u64 branch = PTE_PRESENT | PTE_USER | PTE_WRITE;
+    u64 *pdpe = &s->pdpt[addr >> 30];
+    if (!*pdpe) {
+        u64 *pd = page_try_alloc();
+        if (!pd) return 0;
+        *pdpe = physical(pd) | branch;
+    }
+    u64 *pde = &mapped_page(*pdpe & PTE_ADDR)[addr / LARGE_PAGE % 512];
+    if (!*pde) {
+        u64 *pt = page_try_alloc();
+        if (!pt) return 0;
+        *pde = physical(pt) | branch;
+    }
+    return mapped_page(*pde & PTE_ADDR) + (addr / PAGE % 512);
+}
+
+bool vm_seal(VmSpace *s, usize start, usize size) {
+    if (s->sealed.size || !size || start % VM_GRANULE || size % VM_GRANULE ||
+        start < USER_HEAP || start >= USER_HEAP_LIMIT || size > USER_HEAP_LIMIT - start ||
+        !user_range(s, start, size, true)) return false;
+    s->sealed = (Region){start, size};
+    for (usize addr = start; addr < start + size; addr += PAGE)
+        *user_pte(s, addr) &= ~PTE_WRITE;
+    vm_activate(s);
+    return true;
+}
+
+void vm_unseal(VmSpace *s) {
+    for (usize addr = s->sealed.start; addr < s->sealed.start + s->sealed.size; addr += PAGE)
+        *user_pte(s, addr) |= PTE_WRITE;
+    s->sealed = (Region){0};
+    /* Close can run during exit after the address space has already been detached. */
+    u64 root;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(root));
+    if (root == physical(s->root)) vm_activate(s);
+}
+
+bool vm_share_snapshot(VmSpace *worker, const VmSpace *source) {
+    for (usize off = 0; off < source->sealed.size; off += PAGE) {
+        u64 *dst = create_user_pte(worker, BOOT_QUERY_SNAPSHOT + off);
+        if (!dst) return false;
+        *dst = user_physical(source, source->sealed.start + off) | PTE_PRESENT | PTE_USER | PTE_NX;
+    }
+    return true;
+}
+
+usize user_physical(const VmSpace *s, usize addr) {
+    return *user_pte(s, addr) & PTE_ADDR;
+}
+
+bool user_range(const VmSpace *s, usize start, usize len, bool write) {
+    if (!len) return true;
+    if (!((start >= USER_IMAGE && start < USER_ARGS + PAGE && len <= USER_ARGS + PAGE - start) ||
+          (start >= USER_HEAP && start < USER_HEAP_LIMIT && len <= USER_HEAP_LIMIT - start)))
+        return false;
+    u64 expect = PTE_PRESENT | PTE_USER | (write ? PTE_WRITE : 0);
+    for (usize addr = start & ~(usize)(PAGE - 1); addr < start + len; addr += PAGE) {
+        const u64 *pte = user_pte(s, addr);
+        if (!pte || (*pte & expect) != expect) return false;
+    }
+    return true;
+}
+
+i64 vm_reserve_range(VmSpace *s, usize size) {
+    if (!size || size % VM_GRANULE || size > USER_HEAP_LIMIT - USER_HEAP)
+        return BOOT_INVALID;
+    Region *slot = 0;
+    for (usize i = 0; i < VM_REGIONS; i++)
+        if (!s->region[i].size) { slot = &s->region[i]; break; }
+    if (!slot) return BOOT_NO_SPACE;
+    for (usize addr = USER_HEAP; size <= USER_HEAP_LIMIT - addr;) {
+        bool clear = true;
+        for (usize i = 0; i < VM_REGIONS; i++) {
+            const Region *r = &s->region[i];
+            if (!r->size || addr >= r->start + r->size || r->start >= addr + size) continue;
+            addr = r->start + r->size;
+            clear = false;
+            break;
+        }
+        if (clear) {
+            *slot = (Region){addr, size};
+            return (i64)addr;
+        }
+    }
+    return BOOT_NO_SPACE;
+}
+
+static void vm_unmap_range(VmSpace *s, usize start, usize end) {
+    for (usize addr = start & ~(usize)(LARGE_PAGE - 1); addr < end; addr += LARGE_PAGE) {
+        u64 *pdpe = &s->pdpt[addr >> 30];
+        if (!(*pdpe & PTE_PRESENT)) {
+            addr = (addr | ((1ull << 30) - 1)) + 1 - LARGE_PAGE;
+            continue;
+        }
+        u64 *pd = mapped_page(*pdpe & PTE_ADDR);
+        u64 *pde = &pd[addr / LARGE_PAGE % 512];
+        if (!(*pde & PTE_PRESENT)) continue;
+        u64 *pt = mapped_page(*pde & PTE_ADDR);
+        for (usize p = max_size(addr, start); p < min_size(addr + LARGE_PAGE, end); p += PAGE) {
+            u64 *pte = &pt[(p - addr) / PAGE];
+            if (*pte & PTE_PRESENT) {
+                page_free(mapped_page(*pte & PTE_ADDR));
+                *pte = 0;
+            }
+        }
+        usize i = 0;
+        while (i < 512 && !(pt[i] & PTE_PRESENT)) i++;
+        if (i == 512) {
+            *pde = 0;
+            page_free(pt);
+        }
+    }
+    for (usize p = start >> 30; p <= (end - 1) >> 30; p++) {
+        if (!s->pdpt[p]) continue;
+        u64 *pd = mapped_page(s->pdpt[p] & PTE_ADDR);
+        usize i = 0;
+        while (i < 512 && !pd[i]) i++;
+        if (i != 512) continue;
+        s->pdpt[p] = 0;
+        page_free(pd);
+    }
+    // No other CPU can use these mappings, and nothing reallocates pages before this flush.
+    switch_root(s->root);
+}
+
+i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
+    if (!size || start % VM_GRANULE || size % VM_GRANULE ||
+        start < USER_HEAP || start >= USER_HEAP_LIMIT || size > USER_HEAP_LIMIT - start)
+        return BOOT_INVALID;
+    usize end = start + size;
+    if (s->sealed.size && start < s->sealed.start + s->sealed.size && end > s->sealed.start)
+        return BOOT_NO_SPACE;
+    Region *r = 0;
+    for (usize i = 0; i < VM_REGIONS; i++) {
+        Region *candidate = &s->region[i];
+        if (candidate->size && start >= candidate->start && end <= candidate->start + candidate->size) {
+            r = candidate;
+            break;
+        }
+    }
+    if (!r) return BOOT_INVALID;
+    if (op != BOOT_VM_COMMIT) {
+        if (may_net) for (usize addr = start; addr < end; addr += PAGE) {
+            const u64 *pte = user_pte(s, addr);
+            if (pte && (*pte & PTE_PRESENT) && net_page_busy(*pte & PTE_ADDR))
+                return BOOT_NO_SPACE;
+        }
+        if (op == BOOT_VM_RELEASE) {
+            if (start != r->start || size != r->size) return BOOT_INVALID;
+            r->size = 0;
+        }
+        vm_unmap_range(s, start, end);
+        return 0;
+    }
+
+    // Commit fresh pages only; validate the full input before installing any mappings.
+    for (usize addr = start; addr < end; addr += PAGE) {
+        const u64 *pte = user_pte(s, addr);
+        if (pte && (*pte & PTE_PRESENT)) return BOOT_INVALID;
+    }
+    usize addr = start;
+    for (; addr < end; addr += PAGE) {
+        u64 *pte = user_pte(s, addr);
+        if (!pte && !(pte = create_user_pte(s, addr))) break;
+        u64 *page = page_try_alloc();
+        if (!page) break;
+        *pte = physical(page) | PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_NX;
+    }
+    if (addr != end) {
+        vm_unmap_range(s, start, end);
+        return BOOT_NO_SPACE;
+    }
+    switch_root(s->root);
+    return 0;
+}
+

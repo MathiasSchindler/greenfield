@@ -1,0 +1,937 @@
+#include "kernel.h"
+#include "process.h"
+#include "vm.h"
+#include "net.h"
+#include "scheduler.h"
+#include "query.h"
+#ifdef GREENFIELD_GND
+#include "virtio_blk.h"
+#endif
+#include "elf.h"
+#include "ramfs.h"
+#include "cpu.h"
+#include "port.h"
+#include "pci.h"
+#ifdef GREENFIELD_UEFI
+#include "acpi.h"
+#include "framebuffer.h"
+#include "xhci.h"
+extern void xhci_entry(void);
+#endif
+
+enum {
+    QEMU_EXIT = 0xf4, MAX_CPUS = 4,
+    AP_STACK_SIZE = 16 * 1024, AP_STACK_STRIDE = 2 * (PAGE + AP_STACK_SIZE)
+};
+extern const u8 __kernel_stack[], __kernel_stack_top[], __trap_stack[], __trap_stack_top[];
+extern const u8 __ap_stacks[], __ap_stacks_end[], ap_trampoline_start[], ap_trampoline_end[];
+extern void (*const trap_entries[32])(void);
+extern const u64 boot_gdt[5];
+extern void syscall_entry(void);
+extern void pit_entry(void);
+extern void serial_entry(void);
+extern void net_irq_9(void), net_irq_10(void), net_irq_11(void), net_irq_12(void);
+extern void pic_spurious_entry(void);
+extern void ap_work_entry(void);
+extern void dispatch_entry(void);
+extern void quantum_entry(void);
+
+static _Alignas(PAGE) u64 lapic_pd[512], lapic_pt[512];
+#ifdef GREENFIELD_UEFI
+enum { FB_PAGES = UEFI_GOP_APERTURE / PAGE };
+#define FB_VIRTUAL (1ull << 39)
+#define XHCI_VIRTUAL (2ull << 39)
+#define ECAM_VIRTUAL (3ull << 39)
+static _Alignas(PAGE) u64 fb_pdpt[512], fb_pd[512], fb_pt[FB_PAGES];
+static _Alignas(PAGE) u64 usb_pdpt[512], usb_pd[512], usb_pt[512];
+static _Alignas(PAGE) u64 ecam_pdpt[512], ecam_pd[512], ecam_edge[2][512];
+static AcpiInfo uefi_devices;
+static PciDevice uefi_xhci;
+static bool efi_booted, serial_present, efi_qemu;
+#ifdef UEFI_LENOVO_XHCI
+static u32 iommu_pci_count, lenovo_xhci_count;
+#endif
+#endif
+
+static BootChain boot_chain;
+static _Alignas(CACHE_LINE) Cpu boot_cpu;
+static _Alignas(CACHE_LINE) Cpu ap_cpus[MAX_CPUS - 1];
+static u32 secondary_count, next_secondary;
+static BootPciInfo pci_inventory[256];
+static usize pci_count;
+static bool pci_scanned, pci_truncated;
+u64 clock_scale = BOOT_CLOCK_UNIT;
+u32 ap_boot_cr3;
+usize ap_boot_stack;
+Cpu *ap_boot_cpu;
+extern _Noreturn void ap_resume(Cpu *cpu);
+_Noreturn void stop(u32 code) {
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) xhci_keyboard_stop();
+#endif
+#ifdef UEFI_FAULT_TEST
+    if (efi_booted && code == 0x11) for (;;) __asm__ volatile("cli; hlt");
+#endif
+#ifdef GREENFIELD_UEFI
+    if (!efi_booted || efi_qemu)
+#endif
+    __asm__ volatile("outl %0, %1" :: "a"(code), "Nd"((u16)QEMU_EXIT) : "memory");
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+static void serial_init(void) {
+    out8(COM1 + 1, 0);
+    out8(COM1 + 3, 0x80);
+    out8(COM1, 1);
+    out8(COM1 + 1, 0);
+    out8(COM1 + 3, 3);
+    out8(COM1 + 2, 7);
+    out8(COM1 + 4, 3);
+}
+
+static void serial_byte(u8 byte) {
+#ifdef GREENFIELD_UEFI
+    if (efi_booted && !serial_present) return;
+#endif
+    for (u32 n = 0; n < 1000000; n++) {
+        if (in8(COM1 + 5) & 0x20) {
+            out8(COM1, byte);
+            return;
+        }
+        cpu_relax();
+    }
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) { serial_present = false; return; }
+#endif
+    stop(0x11);
+}
+
+void console_byte(u8 byte) {
+#ifdef GREENFIELD_UEFI
+    framebuffer_byte(byte);
+#endif
+    if (byte == '\n') serial_byte('\r');
+    serial_byte(byte);
+}
+
+void serial_text(const char *text) {
+    while (*text) console_byte((u8)*text++);
+}
+
+#ifdef BOOT_TIMING
+u64 boot_entry_tsc;
+static u64 boot_stamp[BOOT_PHASES];
+
+void boot_mark(BootPhase phase) {
+    u32 lo, hi;
+    __asm__ volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
+    boot_stamp[phase] = ((u64)hi << 32) | lo;
+}
+
+static void boot_hex(u64 value) {
+    static const char digits[] = "0123456789abcdef";
+    for (u32 shift = 64; shift;) {
+        shift -= 4;
+        serial_byte((u8)digits[(value >> shift) & 15]);
+    }
+}
+
+void boot_ready(void) {
+    if (boot_stamp[BOOT_PROMPT_READY]) return;
+    boot_mark(BOOT_PROMPT_READY);
+    serial_text("\nboot-timing: ");
+    boot_hex(boot_entry_tsc);
+    for (u32 i = 0; i < BOOT_PHASES; i++) {
+        serial_byte(' ');
+        boot_hex(boot_stamp[i]);
+    }
+    console_byte('\n');
+}
+#endif
+
+int console_read_ready(void) {
+#ifdef GREENFIELD_UEFI
+    int byte = xhci_keyboard_read();
+    if (byte >= 0) return byte;
+    if (byte == -2) serial_text("kernel: USB keyboard transfer failed\n");
+    if (efi_booted && !serial_present) return -1;
+#endif
+    return (in8(COM1 + 5) & 1) ? in8(COM1) : -1;
+}
+
+void console_irq(bool enable) {
+#ifdef GREENFIELD_UEFI
+    if (efi_booted && !serial_present) return;
+#endif
+    out8(COM1 + 1, enable ? 1 : 0);
+}
+
+_Noreturn void panic(const char *message) {
+    serial_text("kernel: ");
+    serial_text(message);
+    serial_text("\n");
+    stop(0x11);
+}
+
+static void save_pci(const PciDevice *dev) {
+    if (pci_count == sizeof pci_inventory / sizeof pci_inventory[0]) {
+        pci_truncated = true;
+        return;
+    }
+    pci_inventory[pci_count++] = (BootPciInfo){
+        dev->class_code, dev->vendor, dev->device, dev->bus, dev->slot, dev->function, dev->revision,
+    };
+}
+
+#ifdef GREENFIELD_UEFI
+static void uefi_framebuffer(const UefiBoot *boot) {
+    usize bytes;
+    if (boot->width < 8 || boot->height < 12 || boot->pitch < boot->width ||
+        boot->pixel_format > 1 || boot->framebuffer % sizeof(u32) ||
+        boot->framebuffer < PHYS_LOW_LIMIT || boot->framebuffer > PTE_ADDR ||
+        __builtin_mul_overflow((usize)boot->pitch * sizeof(u32), boot->height, &bytes) ||
+        bytes > boot->framebuffer_size)
+        panic("invalid UEFI framebuffer");
+    usize offset = boot->framebuffer % PAGE;
+    if (bytes > FB_PAGES * PAGE - offset) panic("UEFI framebuffer exceeds console aperture");
+    usize pages = (offset + bytes + PAGE - 1) / PAGE;
+    u64 physical = boot->framebuffer - offset;
+    if (pages - 1 > (PTE_ADDR - physical) / PAGE) panic("UEFI framebuffer crosses physical address limit");
+    vm_set_kernel_slot(1, (u64)fb_pdpt | PTE_WRITE | PTE_PRESENT);
+    fb_pdpt[0] = (u64)fb_pd | PTE_WRITE | PTE_PRESENT;
+    for (usize i = 0; i < pages; i++) {
+        if (i % 512 == 0) fb_pd[i / 512] = (u64)&fb_pt[i] | PTE_WRITE | PTE_PRESENT;
+        fb_pt[i] = (physical + i * PAGE) | PTE_PRESENT | PTE_WRITE | PTE_NX | PTE_UNCACHED;
+    }
+}
+
+static void console_hex(u64 value, u32 width) {
+    static const char digits[] = "0123456789abcdef";
+    while (width) console_byte((u8)digits[(value >> (--width * 4)) & 15u]);
+}
+
+static void console_decimal(u32 value) {
+    u8 digits[10];
+    usize n = 0;
+    do { digits[n++] = (u8)('0' + value % 10); } while (value /= 10);
+    while (n) console_byte(digits[--n]);
+}
+
+static u64 pit_tsc_sample(void) {
+    enum { COUNT = (PIT_HZ + 50) / 100 };
+    u8 state = in8(0x61);
+    out8(0x61, (u8)(state & ~3u));
+    out8(0x43, 0xb0);
+    out8(0x42, (u8)COUNT);
+    out8(0x42, (u8)(COUNT >> 8));
+    u64 start = boot_tsc(), elapsed = 0;
+    out8(0x61, (u8)((state & ~2u) | 1u));
+    while (!(in8(0x61) & 0x20)) {
+        if (boot_tsc() - start >= 500000000) break;
+        cpu_relax();
+    }
+    if (in8(0x61) & 0x20) elapsed = boot_tsc() - start;
+    out8(0x61, state);
+    return elapsed * PIT_HZ / COUNT;
+}
+
+static void uefi_clock_init(void) {
+    if (!efi_qemu) {
+        u32 leaf = 0x80000000u, flags;
+        __asm__ volatile("cpuid" : "+a"(leaf) :: "rbx", "rcx", "rdx");
+        if (leaf < 0x80000007u) panic("invariant TSC is required");
+        leaf = 0x80000007u;
+        __asm__ volatile("cpuid" : "+a"(leaf), "=d"(flags) :: "rbx", "rcx");
+        if (!(flags & (1u << 8))) panic("invariant TSC is required");
+    }
+    u64 a = pit_tsc_sample(), b = pit_tsc_sample(), c = pit_tsc_sample();
+    if (a < 100000000 || a > 20000000000ull || b < 100000000 || b > 20000000000ull ||
+        c < 100000000 || c > 20000000000ull) panic("TSC calibration against PIT failed");
+    u64 low = min_size(a, min_size(b, c)), high = max_size(a, max_size(b, c));
+    u64 hz = a + b + c - low - high;
+    if (high - low > hz / 20) panic("TSC calibration against PIT was unstable");
+    clock_scale = (1000000000ull * BOOT_CLOCK_UNIT) / hz;
+    serial_text("kernel: TSC calibrated to ");
+    console_decimal((u32)(hz / 1000));
+    serial_text(" kHz using PIT\n");
+}
+
+static void report_pci(const PciDevice *dev) {
+    save_pci(dev);
+    serial_text("kernel: PCI ");
+    console_hex(dev->bus, 2);
+    console_byte(':');
+    console_hex(dev->slot, 2);
+    console_byte('.');
+    console_hex(dev->function, 1);
+    console_byte(' ');
+    console_hex(dev->vendor, 4);
+    console_byte(':');
+    console_hex(dev->device, 4);
+    serial_text(" class=");
+    console_hex(dev->class_code, 6);
+    serial_text(" rev=");
+    console_hex(dev->revision, 2);
+    console_byte('\n');
+    if (!uefi_xhci.config && dev->class_code == 0x0c0330 &&
+        efi_qemu && dev->vendor == 0x1b36 && dev->device == 0x000d)
+        uefi_xhci = *dev;
+#ifdef UEFI_LENOVO_XHCI
+    if (dev->class_code >> 8 == 0x0806) iommu_pci_count++;
+    if (!efi_qemu && dev->class_code == 0x0c0330 && dev->vendor == 0x1022 &&
+        dev->device == 0x43ef && pci_read32(dev, 0x2c) == 0x372817aau) {
+        lenovo_xhci_count++;
+        uefi_xhci = *dev;
+    }
+#endif
+}
+
+static void uefi_pci_init(const PciEcam *range) {
+    usize first = (usize)range->first_bus << 20, end = ((usize)range->last_bus + 1) << 20;
+    if (range->base + first < PHYS_LOW_LIMIT) panic("PCI ECAM overlaps low memory");
+    const u64 flags = PTE_WRITE | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
+    vm_set_kernel_slot(3, (u64)ecam_pdpt | PTE_WRITE | PTE_PRESENT);
+    ecam_pdpt[0] = (u64)ecam_pd | PTE_WRITE | PTE_PRESENT;
+    u32 edge = 0;
+    for (usize off = first / LARGE_PAGE * LARGE_PAGE; off < end; off += LARGE_PAGE) {
+        u64 physical = range->base + off;
+        if (off >= first && end - off >= LARGE_PAGE && physical % LARGE_PAGE == 0) {
+            ecam_pd[off / LARGE_PAGE] = physical | flags | PDE_LARGE;
+        } else {
+            if (edge >= 2) panic("unsupported PCI ECAM alignment");
+            u64 *pt = ecam_edge[edge++];
+            ecam_pd[off / LARGE_PAGE] = (u64)pt | PTE_WRITE | PTE_PRESENT;
+            for (usize p = max_size(first, off); p < min_size(end, off + LARGE_PAGE); p += PAGE)
+                pt[(p - off) / PAGE] = (range->base + p) | flags;
+        }
+    }
+    vm_activate_kernel();
+    serial_text("kernel: PCI ECAM base=0x");
+    console_hex(range->base, 16);
+    serial_text(" buses=");
+    console_hex(range->first_bus, 2);
+    console_byte('-');
+    console_hex(range->last_bus, 2);
+    console_byte('\n');
+    pci_enumerate((volatile u8 *)ECAM_VIRTUAL, range, report_pci);
+    pci_scanned = true;
+}
+
+static void uefi_map_usb(u64 address, usize size, bool write) {
+    vm_set_kernel_slot(2, (u64)usb_pdpt | PTE_WRITE | PTE_PRESENT);
+    usb_pdpt[0] = (u64)usb_pd | PTE_WRITE | PTE_PRESENT;
+    usb_pd[0] = (u64)usb_pt | PTE_WRITE | PTE_PRESENT;
+    for (usize i = 0; i < XHCI_LENOVO_APERTURE / PAGE; i++)
+        usb_pt[i] = i < size / PAGE ? (address + i * PAGE) |
+            (write ? PTE_WRITE : 0) | PTE_PRESENT | PTE_NX | PTE_UNCACHED : 0;
+    vm_activate_kernel();
+}
+
+#ifdef UEFI_LENOVO_XHCI
+static const char *check_amd_dma(void) {
+    const AcpiInfo *info = &uefi_devices;
+    if (!info->ivrs_present)
+        return iommu_pci_count ? "IOMMU is visible without a usable IVRS table" : 0;
+    if (!info->ivrs_units_valid || info->iommu_count != iommu_pci_count)
+        return "cannot verify AMD-Vi units from IVRS and PCI";
+    for (u32 i = 0; i < info->iommu_count; i++) {
+        const AmdIommu *unit = &info->iommu[i];
+        u32 bus = unit->requester >> 8;
+        if (bus < info->ecam.first_bus || bus > info->ecam.last_bus || !vm_mmio_range(unit->base, PAGE))
+            return "AMD-Vi unit is outside the verified MMIO ranges";
+        PciDevice dev = {.config = (volatile u8 *)(ECAM_VIRTUAL + ((usize)unit->requester << 12))};
+        u32 cap = unit->capability;
+        u64 base = (u64)pci_read32(&dev, cap + 8) << 32 | (pci_read32(&dev, cap + 4) & ~0x3fffu);
+        if ((pci_read32(&dev, 0) & 0xffffu) != 0x1022 || pci_read32(&dev, 8) >> 16 != 0x0806 ||
+            (pci_read32(&dev, cap) & 0xffu) != 0x0f || base != unit->base)
+            return "AMD-Vi PCI capability does not match IVRS";
+        uefi_map_usb(base, PAGE, false);
+        u64 control = *(const volatile u64 *)(XHCI_VIRTUAL + 0x18);
+        uefi_map_usb(0, 0, false);
+        if (control & 1) return "AMD-Vi is active; USB DMA and MSI not enabled";
+    }
+    return 0;
+}
+#endif
+
+static void uefi_keyboard_init(void) {
+#ifndef UEFI_LENOVO_XHCI
+    if (!efi_qemu) {
+        serial_text("kernel: USB keyboard unavailable: only QEMU xHCI is supported\n");
+        return;
+    }
+#endif
+    if (!uefi_xhci.config) {
+        serial_text(efi_qemu ? "kernel: USB keyboard unavailable: QEMU xHCI not found\n" :
+                    "kernel: USB keyboard unavailable: Lenovo 1022:43ef xHCI not found\n");
+        return;
+    }
+    const char *failure = 0;
+#ifdef UEFI_LENOVO_XHCI
+    if (!efi_qemu && lenovo_xhci_count != 1) failure = "ambiguous Lenovo xHCI controller";
+    else failure = check_amd_dma();
+    if (!failure)
+        serial_text("kernel: experimental xHCI DMA preflight passed\n");
+#endif
+    u64 bar = 0;
+    usize size = efi_qemu ? XHCI_QEMU_APERTURE : XHCI_LENOVO_APERTURE;
+    if (!failure) {
+        // Use the firmware assignment for the allowlisted controller without resizing BAR0.
+        if (!pci_assigned_memory_bar0(&uefi_xhci, &bar) || bar % size || !vm_mmio_range(bar, size))
+            failure = "unsupported xHCI BAR0 assignment";
+        else {
+            uefi_map_usb(bar, size, true);
+#ifdef UEFI_LENOVO_XHCI
+            if (!efi_qemu) {
+                serial_text("kernel: attempting Lenovo 1022:43ef xHCI at BAR0=0x");
+                console_hex(bar, 16);
+                console_byte('\n');
+            }
+#endif
+            failure = xhci_keyboard_start(&uefi_xhci, (volatile void *)XHCI_VIRTUAL, size,
+                                         *(const volatile u32 *)((usize)LAPIC_BASE + 0x20) >> 24,
+                                         XHCI_VECTOR);
+        }
+    }
+    if (failure) {
+        serial_text("kernel: USB keyboard unavailable: ");
+        serial_text(failure);
+        console_byte('\n');
+    } else serial_text("kernel: USB HID boot keyboard ready\n");
+}
+#endif
+
+static Gate interrupt_gate(void (*entry)(void), u8 ist) {
+    u64 address = (u64)entry;
+    return (Gate){.low = (u16)address, .selector = 8, .ist = ist, .attr = 0x8e,
+                  .mid = (u16)(address >> 16), .high = (u32)(address >> 32)};
+}
+
+static void traps_init(Cpu *cpu) {
+    for (usize i = 0; i < 5; i++) cpu->gdt[i] = boot_gdt[i];
+    cpu->tss.rsp[0] = cpu->syscall_stack;
+    cpu->tss.ist[0] = cpu->trap_stack;
+    cpu->tss.iomap = sizeof cpu->tss;
+    u64 base = (u64)&cpu->tss;
+    cpu->gdt[5] = (sizeof cpu->tss - 1) | ((base & 0xffffff) << 16) |
+                 (0x89ull << 40) | ((base & 0xff000000) << 32);
+    cpu->gdt[6] = base >> 32;
+    struct __attribute__((packed)) { u16 limit; u64 base; } gdtr = {
+        .limit = sizeof cpu->gdt - 1, .base = (u64)cpu->gdt
+    };
+    __asm__ volatile("lgdt %0" :: "m"(gdtr) : "memory");
+    __asm__ volatile("ltr %0" :: "r"((u16)0x28) : "memory");
+
+    for (u32 i = 0; i < 32; i++) cpu->idt[i] = interrupt_gate(trap_entries[i], 1);
+    cpu->idt[32] = interrupt_gate(pit_entry, 0);
+    cpu->idt[36] = interrupt_gate(serial_entry, 0);
+    cpu->idt[39] = interrupt_gate(pic_spurious_entry, 0);
+    cpu->idt[41] = interrupt_gate(net_irq_9, 0);
+    cpu->idt[42] = interrupt_gate(net_irq_10, 0);
+    cpu->idt[43] = interrupt_gate(net_irq_11, 0);
+    cpu->idt[44] = interrupt_gate(net_irq_12, 0);
+    cpu->idt[WORK_VECTOR] = interrupt_gate(ap_work_entry, 0);
+    cpu->idt[DISPATCH_VECTOR] = interrupt_gate(dispatch_entry, 0);
+    cpu->idt[QUANTUM_VECTOR] = interrupt_gate(quantum_entry, 0);
+#ifdef GREENFIELD_UEFI
+    cpu->idt[XHCI_VECTOR] = interrupt_gate(xhci_entry, 0);
+#endif
+    cpu->idt[LAPIC_SPURIOUS] = interrupt_gate(pic_spurious_entry, 0);
+    struct __attribute__((packed)) { u16 limit; u64 base; } idtr = {
+        .limit = sizeof cpu->idt - 1, .base = (u64)cpu->idt
+    };
+    __asm__ volatile("lidt %0" :: "m"(idtr) : "memory");
+}
+
+static void pic_init(void) {
+    out8(0x20, 0x11); out8(0xa0, 0x11);
+    out8(0x21, 0x20); out8(0xa1, 0x28);
+    out8(0x21, 4);    out8(0xa1, 2);
+    out8(0x21, 1);    out8(0xa1, 1);
+    out8(0x21, 0xff); out8(0xa1, 0xff);
+}
+
+static void wrmsr(u32 reg, u64 value) {
+    __asm__ volatile("wrmsr" :: "c"(reg), "a"((u32)value), "d"((u32)(value >> 32)) : "memory");
+}
+
+static void cpu_init(Cpu *cpu) {
+    cpu->self = cpu;
+    traps_init(cpu);
+    wrmsr(0xc0000101, (u64)cpu); /* GS base in kernel mode. */
+    wrmsr(0xc0000102, 0);       /* GS base in user mode. */
+    wrmsr(0xc0000081, 8ull << 32);
+    wrmsr(0xc0000082, (u64)syscall_entry);
+    wrmsr(0xc0000084, 0x44700);  /* Clear AC, NT, DF, IF and TF on entry. */
+    wrmsr(0xc0000080, 0x901);    /* Long mode, NX and SYSCALL enable. */
+}
+
+static u32 qemu_cpu_count(void) {
+    out16(0x510, 0);
+    if (in8(0x511) != 'Q' || in8(0x511) != 'E' || in8(0x511) != 'M' || in8(0x511) != 'U')
+        return 1;
+    out16(0x510, 5); /* FW_CFG_NB_CPUS */
+    u32 count = in8(0x511);
+    return count | (u32)in8(0x511) << 8;
+}
+
+static u32 lapic_id(void) {
+    return *lapic_reg(0x20) >> 24;
+}
+
+static void lapic_enable(void) {
+    u32 lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1bu));
+    u64 base = (u64)hi << 32 | lo;
+    if ((base & PTE_ADDR) != LAPIC_BASE || (lo & (1u << 10))) panic("expected QEMU xAPIC");
+    if (!(lo & (1u << 11))) wrmsr(0x1b, base | (1u << 11));
+    *lapic_reg(0x80) = 0;
+    *lapic_reg(0xf0) = (1u << 8) | LAPIC_SPURIOUS;
+}
+
+static bool wait_cpu(const u32 *value, u32 expected, u64 timeout) {
+    u64 start = clock_ns();
+    do {
+        if (load_acquire(value) == expected) return true;
+        cpu_relax();
+    } while (clock_ns() - start < timeout);
+    return false;
+}
+
+static void lapic_send(u32 id, u32 command) {
+    u64 start = clock_ns();
+    while (*lapic_reg(0x300) & (1u << 12)) {
+        if (clock_ns() - start >= 500000000) panic("xAPIC delivery timeout");
+        cpu_relax();
+    }
+    *lapic_reg(0x310) = id << 24;
+    *lapic_reg(0x300) = command;
+}
+
+static void ap_delay(u64 delay) {
+    u64 start = clock_ns();
+    while (clock_ns() - start < delay) cpu_relax();
+}
+
+_Noreturn void ap_idle(Cpu *cpu) {
+    Dispatch *work = &cpu->dispatch;
+    if (load_relaxed(&work->state) == DISPATCH_RUNNING) {
+        store_release(&work->state, DISPATCH_DONE);
+        lapic_send(0, DISPATCH_VECTOR);
+    }
+
+    u32 done = load_relaxed(&cpu->completed);
+    for (;;) {
+        if (load_acquire(&work->state) == DISPATCH_QUEUED) {
+            store_release(&work->state, DISPATCH_RUNNING);
+            if (work->space->query_worker) query_watchdog(true);
+            start_program(cpu, work->space);
+        }
+        u32 received = load_acquire(&cpu->work_ipis);
+        if (done != received) {
+            u32 request = load_acquire(&cpu->request);
+            if (request != received || request != done + 1) panic("unexpected CPU work notification");
+            cpu->result = cpu->input ^ ((u64)lapic_id() << 32);
+            done = request;
+            store_release(&cpu->completed, done);
+        }
+        interrupt_wait();
+    }
+}
+
+_Noreturn void ap_main(Cpu *cpu) {
+    cpu_init(cpu);
+    lapic_enable();
+    *lapic_reg(0x350) = 1u << 16;
+    *lapic_reg(0x360) = 1u << 16;
+    Cpu *self;
+    usize sp;
+    __asm__ volatile("mov %%gs:%c2, %0; mov %%rsp, %1"
+                     : "=r"(self), "=r"(sp) : "i"(CPU_SELF));
+    if (self != cpu || lapic_id() != cpu->id ||
+        sp < cpu->syscall_stack - AP_STACK_SIZE || sp >= cpu->syscall_stack)
+        panic("secondary CPU identity or stack mismatch");
+    /* No further references to the trampoline after switching stacks and GDT. */
+    __asm__ volatile("invlpg (%0)" :: "r"((usize)AP_TRAMPOLINE) : "memory");
+    store_release(&cpu->online, 1);
+    ap_idle(cpu);
+}
+
+static void smp_start(void) {
+#ifdef GREENFIELD_UEFI
+    u32 count = efi_booted ? 1 : qemu_cpu_count();
+#else
+    u32 count = qemu_cpu_count();
+#endif
+    vm_set_kernel_pdpt_slot(3, (u64)lapic_pd | PTE_PRESENT | PTE_WRITE);
+    lapic_pd[(LAPIC_BASE >> 21) & 511] = (u64)lapic_pt | PTE_PRESENT | PTE_WRITE;
+    lapic_pt[(LAPIC_BASE >> 12) & 511] = LAPIC_BASE | PTE_PRESENT | PTE_WRITE | PTE_NX | PTE_UNCACHED;
+    vm_activate_kernel();
+    lapic_enable();
+    *lapic_reg(0x320) = QUANTUM_VECTOR; /* One-shot, divide by one. */
+    *lapic_reg(0x3e0) = 0x0b;
+    *lapic_reg(0x380) = 0;
+    if (count == 1) return;
+    if (!count || count > MAX_CPUS) panic("unsupported QEMU CPU count");
+    if (!vm_trampoline_usable()) panic("secondary CPU trampoline needs usable low RAM");
+    if ((usize)__ap_stacks_end - (usize)__ap_stacks != sizeof ap_cpus / sizeof ap_cpus[0] * AP_STACK_STRIDE)
+        panic("secondary CPU stack reservation mismatch");
+
+    usize size = (usize)ap_trampoline_end - (usize)ap_trampoline_start;
+    if (!size || size > PAGE) panic("secondary CPU trampoline does not fit");
+    vm_set_low_page(AP_TRAMPOLINE, AP_TRAMPOLINE | PTE_PRESENT | PTE_WRITE | PTE_NX);
+    usize dest = AP_TRAMPOLINE;
+    const u8 *src = ap_trampoline_start;
+    __asm__ volatile("rep movsb" : "+D"(dest), "+S"(src), "+c"(size) :: "memory");
+    vm_set_low_page(AP_TRAMPOLINE, AP_TRAMPOLINE | PTE_PRESENT);
+
+    for (u32 id = 1; id < count; id++) {
+        Cpu *cpu = &ap_cpus[id - 1];
+        const u8 *stack = __ap_stacks + (id - 1) * AP_STACK_STRIDE + PAGE;
+        cpu->id = id;
+        cpu->syscall_stack = (usize)(stack + AP_STACK_SIZE);
+        map_kernel(stack, stack + AP_STACK_SIZE, PTE_WRITE | PTE_NX);
+        stack += AP_STACK_SIZE + PAGE;
+        cpu->trap_stack = (usize)(stack + AP_STACK_SIZE);
+        map_kernel(stack, stack + AP_STACK_SIZE, PTE_WRITE | PTE_NX);
+    }
+    vm_activate_kernel();
+    if (lapic_id() != 0) panic("expected boot CPU xAPIC ID zero");
+    ap_boot_cr3 = (u32)vm_kernel_root();
+    for (u32 id = 1; id < count; id++) {
+        Cpu *cpu = &ap_cpus[id - 1];
+        ap_boot_cpu = cpu;
+        ap_boot_stack = cpu->syscall_stack;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        lapic_send(id, 0xc500); /* INIT level assert, then deassert. */
+        ap_delay(10000000);
+        lapic_send(id, 0x8500);
+        ap_delay(200000);
+        lapic_send(id, 0x4600 | (AP_TRAMPOLINE / PAGE));
+        if (!wait_cpu(&cpu->online, 1, 200000)) {
+            lapic_send(id, 0x4600 | (AP_TRAMPOLINE / PAGE));
+            if (!wait_cpu(&cpu->online, 1, 500000000)) panic("secondary CPU startup timeout");
+        }
+    }
+
+    for (u32 round = 1; round <= 2; round++) {
+        for (u32 id = 1; id < count; id++) {
+            Cpu *cpu = &ap_cpus[id - 1];
+            cpu->input = round * 101u + id;
+            store_release(&cpu->request, round);
+            lapic_send(id, WORK_VECTOR);
+        }
+        for (u32 id = 1; id < count; id++) {
+            Cpu *cpu = &ap_cpus[id - 1];
+            if (!wait_cpu(&cpu->completed, round, 500000000) ||
+                cpu->result != ((u64)round * 101u + id) + ((u64)id << 32))
+                panic("secondary CPU work check failed");
+        }
+    }
+    vm_set_low_page(AP_TRAMPOLINE, 0);
+    __asm__ volatile("invlpg (%0)" :: "r"((usize)AP_TRAMPOLINE) : "memory");
+    secondary_count = count - 1;
+    serial_text("kernel: SMP verified ");
+    console_byte((u8)('0' + count));
+    serial_text(" CPUs\n");
+}
+
+Cpu *idle_secondary(void) {
+    for (u32 n = 0; n < secondary_count; n++) {
+        Cpu *target = &ap_cpus[next_secondary];
+        next_secondary = (next_secondary + 1) % secondary_count;
+        if (load_acquire(&target->dispatch.state) == DISPATCH_IDLE) return target;
+    }
+    return 0;
+}
+
+Cpu *query_cpu(u32 slot) {
+    if (slot >= secondary_count) return 0;
+    Cpu *cpu = &ap_cpus[slot];
+    return load_acquire(&cpu->dispatch.state) == DISPATCH_IDLE ? cpu : 0;
+}
+
+void dispatch_to(Cpu *target, Space *child) {
+    Dispatch *work = &target->dispatch;
+    if (load_relaxed(&work->state) != DISPATCH_IDLE) panic("secondary CPU already scheduled");
+
+    work->space = child;
+    work->result = 0;
+    work->result_size = 0;
+    store_release(&work->state, DISPATCH_QUEUED);
+    lapic_send(target->id, DISPATCH_VECTOR);
+}
+
+u32 join_secondary(Cpu *target) {
+    Dispatch *work = &target->dispatch;
+    // The halted parent never uses the allocator or devices concurrently with the child.
+    while (load_acquire(&work->state) != DISPATCH_DONE) interrupt_wait();
+    u32 status = work->status;
+    work->space = 0;
+    store_release(&work->state, DISPATCH_IDLE);
+    return status;
+}
+
+_Noreturn void exit_secondary(Cpu *cpu, u32 status) {
+    if (load_relaxed(&cpu->dispatch.state) != DISPATCH_RUNNING ||
+        cpu->dispatch.space != cpu->current) panic("secondary CPU exited without a job");
+    if (cpu->current->query_worker) query_watchdog(false);
+    // Detach and flush locally before the parent is allowed to free these pages.
+    vm_activate_kernel();
+    cpu->current = 0;
+    cpu->dispatch.status = status;
+    ap_resume(cpu);
+}
+
+_Noreturn void kernel_trap(u32 vector) {
+    static const char hex[] = "0123456789abcdef";
+    serial_text("kernel: exception 0x");
+    serial_byte((u8)hex[(vector >> 4) & 15]);
+    serial_byte((u8)hex[vector & 15]);
+    console_byte('\n');
+    stop(0x11);
+}
+
+SysFrame *kernel_user_fault(u32 vector, Cpu *cpu) {
+    switch (vector) {
+    case 0: case 1: case 3: case 4: case 5: case 6: case 7:
+    case 10: case 11: case 12: case 13: case 14: case 16: case 17:
+    case 19: case 21:
+        if (cpu->current) return process_exit_status(cpu, BOOT_FAULT_BASE + vector);
+        break;
+    }
+    kernel_trap(vector);
+}
+
+SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
+    Space *current = cpu->current;
+    if (current->query_worker) {
+        if (frame->rax == BOOT_QUERY_DONE && (!len ||
+            (len <= BOOT_QUERY_OUTPUT_MAX && user_range(&current->vm, arg, len, false))))
+            query_worker_done(cpu, arg, len);
+        if (frame->rax != BOOT_EXIT && frame->rax != BOOT_CPU_ID) {
+            frame->rax = (u64)BOOT_INVALID;
+            return frame;
+        }
+    }
+    if (!scheduler_allows_call(cpu, frame->rax)) {
+        frame->rax = (u64)BOOT_INVALID;
+        return frame;
+    }
+    switch (frame->rax) {
+    case BOOT_ERROR:
+    case BOOT_WRITE: {
+        if (len <= 256 && user_range(&current->vm, arg, len, false)) {
+            const u8 *bytes = (const u8 *)arg;
+            if (frame->rax == BOOT_WRITE && current->output)
+                frame->rax = (u64)ram_write(current->output, bytes, len);
+            else {
+                for (usize i = 0; i < len; i++) console_byte(bytes[i]);
+                frame->rax = len;
+            }
+            return frame;
+        }
+        break;
+    }
+    case BOOT_READ:
+    case BOOT_START:
+    case BOOT_JOB:
+    case BOOT_NET_IDLE:
+    case BOOT_QUERY_WAIT:
+        return scheduler_call(cpu, frame, arg, len);
+    case BOOT_QUERY_OPEN:
+    case BOOT_QUERY_SUBMIT:
+    case BOOT_QUERY_COLLECT:
+    case BOOT_QUERY_CLOSE:
+        frame->rax = (u64)query_call(current, frame->rax, arg, len);
+        return frame;
+#ifdef GREENFIELD_GND
+    case BOOT_BLOCK_SIZE:
+        if (!current->may_block || arg || len) break;
+        frame->rax = (u64)virtio_blk_size();
+        return frame;
+    case BOOT_BLOCK_READ: {
+        if (!current->may_block || len != sizeof(BootBlockRead) || arg % _Alignof(BootBlockRead) ||
+            !user_range(&current->vm, arg, len, false)) break;
+        BootBlockRead req = *(const BootBlockRead *)arg;
+        if (!req.size || req.size > BOOT_BLOCK_MAX ||
+            !user_range(&current->vm, (usize)req.buffer, req.size, true)) break;
+        frame->rax = (u64)virtio_blk_read(req.offset, req.buffer, req.size);
+        return frame;
+    }
+#endif
+    case BOOT_RUN:
+    case BOOT_EXIT:
+    case BOOT_SHUTDOWN:
+        return process_call(cpu, frame, arg, len);
+    case BOOT_VM_RESERVE:
+        if (arg) break;
+        frame->rax = (u64)vm_reserve_range(&current->vm, len);
+        return frame;
+    case BOOT_VM_COMMIT:
+    case BOOT_VM_DECOMMIT:
+    case BOOT_VM_RELEASE:
+        frame->rax = (u64)vm_change(&current->vm, current->may_net, frame->rax, arg, len);
+        return frame;
+    case BOOT_NET_OPEN:
+    case BOOT_NET_CONFIG:
+    case BOOT_NET_SET_CONFIG:
+    case BOOT_NET_BIND:
+    case BOOT_NET_READ:
+    case BOOT_NET_WRITE:
+    case BOOT_NET_BATCH:
+    case BOOT_NET_TX_PENDING:
+    case BOOT_NET_STATS:
+        frame->rax = (u64)net_call(current, frame->rax, arg, len);
+        return frame;
+    case BOOT_FILE_LIST:
+        if (!user_range(&current->vm, arg, BOOT_WORD, true)) break;
+        frame->rax = (u64)ram_list(len, (char *)arg);
+        return frame;
+    case BOOT_FILE_READ:
+        if (len != sizeof(BootFile) || !user_range(&current->vm, arg, len, true)) break;
+        frame->rax = (u64)ram_read((BootFile *)arg);
+        return frame;
+    case BOOT_FILE_TOUCH:
+    case BOOT_FILE_REMOVE:
+        if (len != BOOT_WORD || !user_range(&current->vm, arg, len, false)) break;
+        frame->rax = (u64)(frame->rax == BOOT_FILE_TOUCH ? ram_open((const char *)arg, false)
+                                                        : ram_remove((const char *)arg));
+        return frame;
+    case BOOT_CPU_ID:
+        if (arg || len) break;
+        frame->rax = cpu->id;
+        return frame;
+    case BOOT_CLOCK_SCALE:
+        if (arg || len) break;
+        frame->rax = clock_scale;
+        return frame;
+    case BOOT_PCI_INFO:
+        if (cpu != &boot_cpu || arg % _Alignof(BootPciInfo) ||
+            !user_range(&current->vm, arg, sizeof(BootPciInfo), true)) break;
+        if (!pci_scanned) {
+            const PciEcam legacy = {.last_bus = 255};
+            pci_enumerate(0, &legacy, save_pci);
+            pci_scanned = true;
+        }
+        if (len >= pci_count) frame->rax = pci_truncated ? (u64)BOOT_NO_SPACE : 0;
+        else {
+            *(BootPciInfo *)arg = pci_inventory[len];
+            frame->rax = 1;
+        }
+        return frame;
+    case BOOT_USB_INFO:
+        if (cpu != &boot_cpu || len != sizeof(BootUsbInfo) || arg % _Alignof(BootUsbInfo) ||
+            !user_range(&current->vm, arg, len, true)) break;
+        frame->rax = (u64)BOOT_NOT_FOUND;
+#ifdef GREENFIELD_UEFI
+        if (xhci_keyboard_info((BootUsbInfo *)arg)) frame->rax = 0;
+#endif
+        return frame;
+    case BOOT_MEM_INFO:
+        if (cpu != &boot_cpu || len != sizeof(BootMemInfo) || arg % _Alignof(BootMemInfo) ||
+            !user_range(&current->vm, arg, len, true)) break;
+        *(BootMemInfo *)arg = vm_memory_info();
+        frame->rax = 0;
+        return frame;
+    case BOOT_CPU_INFO: {
+        if (len != sizeof(BootCpuInfo) || arg % _Alignof(BootCpuInfo) ||
+            !user_range(&current->vm, arg, len, true)) break;
+        u32 firmware = 0;
+#ifdef GREENFIELD_UEFI
+        firmware = uefi_devices.cpus;
+#endif
+        *(BootCpuInfo *)arg = (BootCpuInfo){1 + secondary_count, firmware};
+        frame->rax = 0;
+        return frame;
+    }
+    default:
+        break;
+    }
+    frame->rax = ~(u64)0;
+    return frame;
+}
+
+static _Noreturn void kernel_start(void) {
+    boot_mark(BOOT_VM_READY);
+    boot_cpu.syscall_stack = (usize)__kernel_stack_top;
+    boot_cpu.trap_stack = (usize)__trap_stack_top;
+    boot_cpu.chain = &boot_chain;
+    cpu_init(&boot_cpu);
+    pic_init();
+    smp_start();
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) uefi_keyboard_init();
+#endif
+    boot_mark(BOOT_CPU_READY);
+    check_page_reuse();
+    i64 status = prepare_init(&boot_chain.spaces[0]);
+    if (status == BOOT_NO_MEMORY) panic("out of memory loading init");
+    if (status) panic("invalid init ELF");
+    boot_mark(BOOT_INIT_LOADED);
+    serial_text("kernel: x86-64 booted\n");
+    start_program(&boot_cpu, &boot_chain.spaces[0]);
+}
+
+_Noreturn void kernel_main(u32 magic, u32 info) {
+    boot_mark(BOOT_LONG_MODE);
+    serial_init();
+    boot_mark(BOOT_SERIAL_READY);
+    if (magic != 0x2badb002) panic("bad Multiboot magic");
+    pages_init(info);
+    paging_init();
+    kernel_start();
+}
+
+#ifdef GREENFIELD_UEFI
+_Noreturn void kernel_uefi_main(const UefiBoot *boot) {
+    efi_booted = true;
+    out16(0x510, 0);
+    efi_qemu = in8(0x511) == 'Q' && in8(0x511) == 'E' && in8(0x511) == 'M' && in8(0x511) == 'U';
+    serial_present = in8(COM1 + 5) != 0xff;
+    if (serial_present) serial_init();
+    uefi_framebuffer(boot);
+    usize offset = boot->framebuffer % PAGE;
+    framebuffer_init((volatile u32 *)(usize)boot->framebuffer, boot->width, boot->height, boot->pitch);
+    serial_text("kernel: UEFI GOP console\n");
+    serial_text("kernel: GOP ");
+    console_decimal(boot->width);
+    console_byte('x');
+    console_decimal(boot->height);
+    serial_text(" stride=");
+    console_decimal(boot->pitch);
+    console_byte('\n');
+#ifdef UEFI_FAULT_TEST
+    UefiBoot broken = *boot;
+    broken.map_size = 0;
+    uefi_memory_init(&broken);
+#endif
+    UefiRam ram = uefi_memory_init(boot);
+    serial_text("kernel: UEFI RAM eligible ");
+    console_decimal((u32)(ram.pages / (MiB / PAGE)));
+    serial_text(" MiB (");
+    console_decimal((u32)(ram.high_pages / (MiB / PAGE)));
+    serial_text(" MiB above 4 GiB)\n");
+    serial_text("kernel: UEFI RAM bounds [0x");
+    console_hex(ram.first, 16);
+    serial_text(",0x");
+    console_hex(ram.end, 16);
+    serial_text(")\n");
+    AcpiInfo *info = &uefi_devices;
+    bool acpi_ok = acpi_discover(boot, info);
+    paging_init();
+    framebuffer_rebind((volatile u32 *)(FB_VIRTUAL + offset));
+    if (!acpi_ok) panic("invalid or unsupported ACPI tables");
+    serial_text("kernel: ACPI MADT CPUs=0x");
+    console_hex(info->cpus, 8);
+    serial_text(" IOAPICs=0x");
+    console_hex(info->io_apics, 8);
+    serial_text("; MCFG validated\n");
+    serial_text(info->ivrs_valid ? "kernel: ACPI IVRS checksum valid; DMA remapping not configured\n" :
+                info->ivrs_present ? "kernel: ACPI IVRS invalid; DMA remapping not configured\n" :
+                "kernel: ACPI IVRS not found\n");
+    uefi_pci_init(&info->ecam);
+    uefi_clock_init();
+    kernel_start();
+}
+#endif

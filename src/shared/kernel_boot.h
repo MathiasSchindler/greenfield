@@ -1,0 +1,165 @@
+#ifndef GREENFIELD_KERNEL_BOOT_H
+#define GREENFIELD_KERNEL_BOOT_H
+
+/* Temporary ABI for the built-in boot images, not a general process API. */
+#define BOOT_WRITE 0
+#define BOOT_EXIT 1
+#define BOOT_RUN 2
+#define BOOT_READ 3
+#define BOOT_SHUTDOWN 4
+#define BOOT_ERROR 5
+#define BOOT_FILE_LIST 6
+#define BOOT_FILE_READ 7
+#define BOOT_FILE_TOUCH 8
+#define BOOT_FILE_REMOVE 9
+#define BOOT_VM_RESERVE 10
+#define BOOT_VM_COMMIT 11
+#define BOOT_VM_DECOMMIT 12
+#define BOOT_VM_RELEASE 13
+#define BOOT_NET_OPEN 14
+#define BOOT_NET_READ 15
+#define BOOT_NET_WRITE 16
+#define BOOT_NET_IDLE 17
+#define BOOT_NET_CONFIG 18
+#define BOOT_NET_SET_CONFIG 19
+#define BOOT_CPU_ID 20
+#define BOOT_START 21
+#define BOOT_JOB 22
+#define BOOT_NET_BATCH 23
+#define BOOT_NET_STATS 24
+#define BOOT_NET_TX_PENDING 25
+#define BOOT_NET_BIND 26
+#define BOOT_QUERY_OPEN 27
+#define BOOT_QUERY_SUBMIT 28
+#define BOOT_QUERY_WAIT 29
+#define BOOT_QUERY_COLLECT 30
+#define BOOT_QUERY_CLOSE 31
+#define BOOT_QUERY_DONE 32
+#define BOOT_BLOCK_SIZE 33
+#define BOOT_BLOCK_READ 34
+#define BOOT_PCI_INFO 35
+#define BOOT_USB_INFO 36
+#define BOOT_MEM_INFO 37
+#define BOOT_CPU_INFO 38
+#define BOOT_CLOCK_SCALE 39
+
+#ifndef __ASSEMBLER__
+#include "base.h"
+
+#define BOOT_CLOCK_UNIT (1ull << 32)
+static inline u64 boot_tsc(void) {
+    u32 lo, hi;
+    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    return (u64)hi << 32 | lo;
+}
+
+/* The boot clock uses a fixed-point ratio of nanoseconds per TSC tick. */
+static inline u64 boot_clock_ns(u64 scale) {
+    return (u64)(((__uint128_t)boot_tsc() * scale) >> 32);
+}
+
+enum {
+    BOOT_ARG_MAX = 8, BOOT_WORD = 65, BOOT_FILE_MAX = 1024, BOOT_FILE_SLOTS = 16,
+    BOOT_INVALID = -1, BOOT_NOT_FOUND = -2, BOOT_NO_SPACE = -3, BOOT_NO_MEMORY = -4,
+    BOOT_NET_LINK_CHANGED = -5,
+    BOOT_BLOCK_ERROR = -6,
+    BOOT_JOB_RUNNING = 256, BOOT_BACKGROUND_MAX = 8, BOOT_FAULT_BASE = 128, BOOT_QUERY_TIMEOUT = 160
+};
+enum { BOOT_BLOCK_MAX = 64 * 1024 };
+typedef struct BootBlockRead {
+    u64 offset;
+    void *buffer;
+    usize size;
+} BootBlockRead;
+
+typedef struct BootPciInfo {
+    u32 class_code;
+    u16 vendor, device;
+    u8 bus, slot, function, revision;
+} BootPciInfo;
+
+typedef struct BootUsbInfo {
+    u32 route;
+    u16 vendor, product;
+    u8 port, speed, interface_class, subclass, protocol, reserved[3];
+} BootUsbInfo;
+
+typedef struct BootMemInfo {
+    u64 total_kib, free_kib, high_kib;
+} BootMemInfo;
+
+typedef struct BootCpuInfo {
+    u32 online, firmware;
+} BootCpuInfo;
+#define BOOT_QUERY_SNAPSHOT (16ull << 30)
+enum { BOOT_QUERY_INPUT_MAX = 1536, BOOT_QUERY_OUTPUT_MAX = 256 };
+
+typedef struct BootQuery {
+    u64 offset, length, argument;
+    u32 operation, reserved;
+    u8 input[BOOT_QUERY_INPUT_MAX];
+} BootQuery;
+
+typedef struct BootQueryResult {
+    u64 value;
+    u32 status, cpu;
+    u32 size;
+    u8 output[BOOT_QUERY_OUTPUT_MAX];
+} BootQueryResult;
+_Static_assert(sizeof(BootQuery) <= 4096, "query command fits on the argument page");
+enum { BOOT_JOB_STATUS, BOOT_JOB_WAIT, BOOT_JOB_PREEMPTIONS, BOOT_JOB_NEXT };
+
+typedef struct BootArgs {
+    u32 count;
+    char word[BOOT_ARG_MAX][BOOT_WORD];
+    char output[BOOT_WORD];
+} BootArgs;
+
+typedef struct BootFile {
+    char name[BOOT_WORD];
+    u8 data[BOOT_FILE_MAX];
+} BootFile;
+
+enum { BOOT_NET_DEFAULT, BOOT_NET_STATIC, BOOT_NET_DHCP };
+typedef struct BootNetConfig {
+    u32 address, mask, gateway, dns, kind, server;
+    u64 expires, renew_at, rebind_at;
+} BootNetConfig;
+
+enum { BOOT_NET_BATCH_MAX = 8, BOOT_NET_FRAME_MAX = 1514 };
+enum { BOOT_NET_ICMP = 1, BOOT_NET_TCP = 6, BOOT_NET_UDP = 17, BOOT_NET_ARP = 0x806 };
+#define BOOT_NET_ENDPOINT(protocol, id) (((u32)(protocol) << 16) | (u32)(id))
+#define BOOT_NET_NO_DEADLINE ((usize)-1)
+enum {
+    BOOT_NET_DMA_BYTES, BOOT_NET_IRQS, BOOT_NET_TIMER_ARMS, BOOT_NET_IRQ_WAITS,
+    BOOT_NET_TX_FULL, BOOT_NET_TX_RESETS, BOOT_NET_TX_PEAK, BOOT_NET_EVENT_IDX,
+    BOOT_NET_QUEUE_PUBLISHES, BOOT_NET_RX_KICKS, BOOT_NET_TX_KICKS,
+    BOOT_NET_QUEUE_FRAMES, BOOT_NET_ENDPOINT_DROPS, BOOT_NET_STAT_COUNT
+};
+typedef struct BootNetFrame {
+    u32 len;
+    u32 tail_len;
+    const u8 *tail;
+    u8 bytes[BOOT_NET_FRAME_MAX];
+} BootNetFrame;
+
+static inline i64 boot_call(usize number, usize arg, usize len) {
+    i64 result;
+    __asm__ volatile("syscall"
+                     : "=a"(result), "+D"(arg), "+S"(len)
+                     : "a"(number)
+                     : "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+    return result;
+}
+
+#define BOOT_PRINT(text) boot_call(BOOT_WRITE, (usize)(text), sizeof(text) - 1)
+#define BOOT_WARN(text) boot_call(BOOT_ERROR, (usize)(text), sizeof(text) - 1)
+#define BOOT_MAIN _Noreturn __attribute__((section(".text.start")))
+
+static inline _Noreturn void boot_exit(usize status) {
+    boot_call(BOOT_EXIT, status, 0);
+    __builtin_trap();
+}
+#endif
+
+#endif

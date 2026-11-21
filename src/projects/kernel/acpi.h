@@ -1,0 +1,23 @@
+#ifndef GREENFIELD_KERNEL_ACPI_H
+#define GREENFIELD_KERNEL_ACPI_H
+
+#include "uefi_boot.h"
+#include "pci.h"
+
+typedef struct AmdIommu {
+    u64 base;
+    u16 requester, capability;
+} AmdIommu;
+
+typedef struct AcpiInfo {
+    u32 cpus, io_apics;
+    PciEcam ecam;
+    bool ivrs_present, ivrs_valid, ivrs_units_valid;
+    u32 iommu_count;
+    AmdIommu iommu[4];
+} AcpiInfo;
+
+const UefiMemory *uefi_memory_at(const UefiBoot *boot, usize offset);
+bool acpi_discover(const UefiBoot *boot, AcpiInfo *info);
+
+#endif

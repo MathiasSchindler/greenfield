@@ -1,0 +1,352 @@
+CC := clang
+LD := ld.lld
+OBJCOPY := llvm-objcopy
+QEMU ?= qemu-system-x86_64
+QEMU_DISPLAY ?= none
+TIMEOUT ?= timeout
+KERNEL_TIMEOUT ?= 15
+KERNEL_RUN_TIMEOUT ?= 0
+KERNEL_BOOT_RUNS ?= 20
+KERNEL_BOOT_RESULTS ?=
+KERNEL_DOCS_PORT ?= 18443
+KERNEL_NET_TX_FAULT ?= 0
+KERNEL_NETWORK ?= off
+KERNEL_CPUS ?= 1
+KERNEL_BOOT ?= multiboot
+KERNEL_GND ?= 0
+KERNEL_GND_PORT ?= 18084
+KERNEL_GND_RAM ?= 2G
+KERNEL_UEFI_LENOVO_XHCI ?= 0
+ifneq ($(words $(filter 0 1,$(KERNEL_UEFI_LENOVO_XHCI))),1)
+$(error KERNEL_UEFI_LENOVO_XHCI must be 0 or 1)
+endif
+ifneq ($(words $(KERNEL_UEFI_LENOVO_XHCI)),1)
+$(error KERNEL_UEFI_LENOVO_XHCI must be a single number)
+endif
+ifeq ($(KERNEL_UEFI_LENOVO_XHCI),1)
+ifneq ($(KERNEL_BOOT),uefi)
+$(error KERNEL_UEFI_LENOVO_XHCI=1 requires UEFI)
+endif
+endif
+ifeq ($(KERNEL_GND),1)
+ifneq ($(KERNEL_BOOT),multiboot)
+$(error KERNEL_GND=1 requires Multiboot)
+endif
+endif
+ifeq ($(KERNEL_BOOT),uefi)
+EFI_DIR ?= $(dir $(shell command -v "$(QEMU)"))../share/qemu
+KERNEL_UEFI_FAULT ?= 0
+ifeq ($(filter 0 1,$(KERNEL_UEFI_FAULT)),)
+$(error KERNEL_UEFI_FAULT must be 0 or 1)
+endif
+ifneq ($(words $(KERNEL_UEFI_FAULT)),1)
+$(error KERNEL_UEFI_FAULT must be a single number)
+endif
+else ifneq ($(KERNEL_BOOT),multiboot)
+$(error KERNEL_BOOT must be multiboot or uefi)
+endif
+ifeq ($(filter 1 2 3 4,$(KERNEL_CPUS)),)
+$(error KERNEL_CPUS must be 1, 2, 3, or 4)
+endif
+ifneq ($(words $(KERNEL_CPUS)),1)
+$(error KERNEL_CPUS must be a single number)
+endif
+
+ROOT := ../../..
+BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
+TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
+ELF := $(BUILD)/kernel.elf
+IMAGE := $(BUILD)/kernel.bin
+OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o process.o scheduler.o query.o elf.o ramfs.o pci.o virtio_net.o images.o)
+ifeq ($(KERNEL_BOOT),uefi)
+ELF := $(BUILD)/kernel-uefi.elf
+IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
+OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o)
+KERNEL_FLAGS := -DGREENFIELD_UEFI $(if $(filter 1,$(KERNEL_UEFI_FAULT)),-DUEFI_FAULT_TEST)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),-DUEFI_LENOVO_XHCI)
+KERNEL_LINK := --defsym=kernel_load_base=0x2000000 -e uefi_entry
+QEMU_BOOT := sh uefi-qemu.sh "$(EFI_DIR)" "$(BUILD)/esp" "$(QEMU)"
+QEMU_BOOT_ARGS := -device VGA -device qemu-xhci,id=xhci,msi=on,msix=off -device usb-kbd,bus=xhci.0,port=2
+QEMU_MEMORY := 128M
+else
+QEMU_BOOT := "$(QEMU)"
+QEMU_BOOT_ARGS := -kernel $(IMAGE)
+QEMU_MEMORY := 64M
+endif
+ifeq ($(KERNEL_GND),1)
+OBJECTS += $(BUILD)/virtio_blk.o
+KERNEL_FLAGS += -DGREENFIELD_GND
+QEMU_MEMORY := $(KERNEL_GND_RAM)
+endif
+BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
+programs = $(shell awk -F '[,[:space:]]+' '$$1 == "program" && ($(1)) { print $$2 }' programs.inc)
+USER_COMMANDS := $(call programs,$$3 == "tool")
+NET_COMMANDS := $(call programs,$$3 == "net")
+USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(filter-out $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd gndworker),$(call programs,1))))
+vpath %.c $(addprefix $(ROOT)/src/userland/,$(USER_COMMANDS) $(NET_COMMANDS))
+TARGET := --target=x86_64-unknown-none-elf -march=x86-64
+CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
+	-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
+	-mno-red-zone -mgeneral-regs-only -Wall -Wextra -Werror -Wconversion \
+	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I$(ROOT)/src/shared
+QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64 -m $(QEMU_MEMORY) \
+	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CPUS),threads=1 -nodefaults \
+	-monitor none -nic none -no-reboot \
+	-device isa-debug-exit,iobase=0xf4,iosize=4 $(QEMU_BOOT_ARGS)
+QEMU_STDIO := -display none -serial stdio
+DOCS := $(ROOT)/src/projects/docs
+GND := $(ROOT)/src/projects/gnd
+SHARED := $(ROOT)/src/shared
+DOCS_ASSETS := $(ROOT)/build/x86_64/release/docs_assets.h
+DOCS_COMMON := base memory os_greenfield io_greenfield tcp_greenfield net_greenfield \
+	crypto/aes crypto/aes_gcm crypto/crypto_util crypto/curve25519 crypto/hkdf_sha256 \
+	crypto/hmac_sha2 crypto/rsa crypto/sha256 crypto/sha512 \
+	tls/tls13 tls/tls13_record tls/tls13_transcript tls/tls13_server
+DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) start arch server websocket doc))
+NET_COMMON := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base os_greenfield arch net_greenfield dns_greenfield tcp_greenfield))
+DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
+	-DGREENFIELD_GUEST -ffunction-sections -fdata-sections -MMD -MP
+GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory os_greenfield io_greenfield tcp_greenfield net_greenfield arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode))
+GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch os_greenfield gnd_ap_worker gnd_reader))
+
+include $(ROOT)/src/tools/conformance/scan.mk
+
+.PHONY: conformance-source conformance-symbols
+ifeq ($(KERNEL_BOOT),multiboot)
+conformance-source: $(DOCS_ASSETS) $(BUILD)/gnd_unicode.h $(BUILD)/gnd_style.h
+endif
+conformance-source:
+	$(call conformance_scan,$(abspath $(wildcard *.c *.S tests/*.c tests/*.S)),$(CFLAGS) $(KERNEL_FLAGS))
+ifeq ($(KERNEL_BOOT),multiboot)
+	$(call conformance_scan,$(abspath $(wildcard $(ROOT)/src/userland/*/*.c $(ROOT)/src/system/init/*.c $(SHARED)/*_greenfield.c $(DOCS)/server/*.c $(GND)/*.c)),$(DOCS_FLAGS) -I$(DOCS)/core -I$(dir $(DOCS_ASSETS)) -I$(BUILD))
+	$(call conformance_scan,$(abspath $(SHARED)/arch_x86_64.S),$(TARGET) -DGREENFIELD_GUEST)
+endif
+
+conformance-symbols: $(BUILD)/docs.user.elf $(BUILD)/echo.user.elf
+	@set -eu; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	for app in docs echo; do \
+		"$(NM)" --defined-only --format=just-symbols "$(BUILD)/$$app.user.elf" >"$$tmp"; \
+		"$(CONFORMANCE)" symbols "$$tmp" "guest-$$app"; \
+	done
+
+.DEFAULT_GOAL := kernel
+.DELETE_ON_ERROR:
+.PHONY: kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-boot-bench boot-timing-run kernel-docs-check kernel-memory-check
+kernel: $(IMAGE)
+
+.PHONY: kernel-gnd-run kernel-gnd-check
+ifeq ($(KERNEL_GND),1)
+GND_DISK := $(BUILD)/snapshot.raw
+GND_INDEX := $(if $(GND_SNAPSHOT),$(GND_SNAPSHOT),$(ROOT)/build/gnd/gnd.gnd)
+
+kernel-gnd-run: $(IMAGE)
+	node tests/gnd-disk.mjs "$(GND_INDEX)" "$(GND_DISK)"
+	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" gnd \
+		"$(KERNEL_GND_PORT)" $(QEMU_BOOT) $(QEMU_ARGS) \
+		-drive "if=none,id=gnddisk,format=raw,readonly=on,file=$(GND_DISK)" \
+		-device virtio-blk-pci,drive=gnddisk,disable-modern=on
+
+kernel-gnd-check: $(IMAGE)
+ifeq ($(strip $(GND_SNAPSHOT)),)
+	$(MAKE) -C $(ROOT)/src/projects/gnd importer
+endif
+	node tests/gnd-check.mjs "$(KERNEL_TIMEOUT)" "$(abspath $(ROOT)/build/gnd/gnd-import)" \
+		"$(GND_SNAPSHOT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+else
+kernel-gnd-run kernel-gnd-check:
+	@printf '%s\n' 'GND checks require KERNEL_GND=1.' >&2; exit 2
+endif
+
+kernel-run: $(IMAGE)
+ifeq ($(KERNEL_BOOT),uefi)
+	@test "$(KERNEL_NETWORK)" = off || { printf '%s\n' 'UEFI bring-up supports only offline boot.' >&2; exit 2; }
+	@test "$(QEMU_DISPLAY)" != curses || { printf '%s\n' 'UEFI GOP needs QEMU_DISPLAY=cocoa for visible output on macOS.' >&2; exit 2; }
+endif
+	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" "$(KERNEL_NETWORK)" \
+		"$(KERNEL_DOCS_PORT)" $(QEMU_BOOT) $(QEMU_ARGS)
+
+kernel-check: $(IMAGE)
+ifeq ($(KERNEL_BOOT),uefi)
+	node tests/uefi-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_UEFI_FAULT)" $(QEMU_BOOT) $(QEMU_ARGS) $(QEMU_STDIO)
+else
+	node tests/shell-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+endif
+
+ifeq ($(KERNEL_BOOT),multiboot)
+kernel-memory-check: $(IMAGE)
+	node tests/memory-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+
+kernel-net-check: $(IMAGE)
+	node tests/net-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+
+kernel-network-check: $(IMAGE)
+	node tests/network-tools-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+
+kernel-docs-check: $(IMAGE)
+	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/docs-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+else
+kernel-net-check kernel-network-check kernel-docs-check kernel-memory-check:
+	@printf '%s\n' 'This check requires KERNEL_BOOT=multiboot.' >&2; exit 2
+endif
+
+kernel-boot-bench:
+	$(MAKE) KERNEL_BOOT=multiboot BOOT_TIMING=1 boot-timing-run
+
+boot-timing-run: $(IMAGE)
+	node tests/boot-bench.mjs "$(KERNEL_BOOT_RUNS)" "$(KERNEL_TIMEOUT)" \
+		"$(KERNEL_BOOT_RESULTS)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/%.o: %.S Makefile | $(BUILD)
+	$(CC) $(TARGET) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/entry.o: cpu_offsets.h
+
+KERNEL_PRIVATE_HEADERS := kernel.h net.h vm.h process.h scheduler.h query.h cpu.h cpu_offsets.h elf.h $(SHARED)/base.h $(BOOT_HEADER) $(if $(KERNEL_FLAGS),$(SHARED)/uefi_boot.h)
+
+$(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h virtio_net.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h xhci.h $(SHARED)/uefi_boot.h) | $(BUILD)
+	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/kernel.o: virtio_blk.h
+
+$(BUILD)/virtio_blk.o: virtio_blk.c virtio_blk.h kernel.h port.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) virtio_net.h port.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/vm.o: vm.c $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/process.o: process.c $(KERNEL_PRIVATE_HEADERS) boot_image.h ramfs.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/scheduler.o: scheduler.c $(KERNEL_PRIVATE_HEADERS) virtio_net.h port.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/query.o: query.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/acpi.o: acpi.c acpi.h pci.h $(SHARED)/uefi_boot.h $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/framebuffer.o: framebuffer.c framebuffer.h $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/pci.o: pci.c pci.h port.h $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/xhci.o: xhci.c xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/virtio_net.o: virtio_net.c virtio_net.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_NET_TX_FAULT)),-DNET_TX_FAULT_TEST) -c $< -o $@
+
+$(BUILD)/ramfs.o: ramfs.c ramfs.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/elf.o: elf.c elf.h $(ROOT)/src/shared/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/init.user.o: $(ROOT)/src/system/init/init.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/probe.user.o: tests/probe.S $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(TARGET) -I$(ROOT)/src/shared -c $< -o $@
+
+$(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/memprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/%.user.elf: $(BUILD)/%.user.o user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined -z max-page-size=4096 -T user.ld $< -o $@
+
+$(BUILD)/queryprobe.user.elf: $(BUILD)/queryprobe.user.o $(BUILD)/guest/arch.o user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@
+
+$(addprefix $(BUILD)/guest/,$(addsuffix .o,$(NET_COMMANDS))): $(BUILD)/guest/%.o: %.c $(ROOT)/src/userland/net_commands.h Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(addprefix $(BUILD)/,$(addsuffix .user.elf,$(NET_COMMANDS))): $(BUILD)/%.user.elf: $(BUILD)/guest/%.o $(NET_COMMON) user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 \
+		-T user.ld $(filter %.o,$^) -o $@
+
+$(DOCS_ASSETS): $(wildcard $(DOCS)/core/* $(DOCS)/client/*) $(ROOT)/Makefile
+	$(MAKE) -C $(ROOT) OS=linux ARCH=x86_64 build/x86_64/release/docs_assets.h
+
+$(BUILD)/guest/%.o: $(SHARED)/%.c Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(BUILD)/guest/start.o: docs_start.c Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(BUILD)/guest/arch.o: $(SHARED)/arch_x86_64.S Makefile
+	mkdir -p $(@D)
+	$(CC) $(TARGET) -DGREENFIELD_GUEST -c $< -o $@
+
+$(BUILD)/guest/server.o $(BUILD)/guest/websocket.o: $(BUILD)/guest/%.o: $(DOCS)/server/%.c $(DOCS_ASSETS) Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -I$(DOCS)/core -I$(dir $(DOCS_ASSETS)) -c $< -o $@
+
+$(BUILD)/guest/doc.o: $(DOCS)/core/doc.c Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(BUILD)/docs.user.elf: $(DOCS_OBJECTS) user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 \
+		-T user.ld $(DOCS_OBJECTS) -o $@
+
+$(BUILD)/guest/gnd_start.o: gnd_start.c $(BOOT_HEADER) | $(BUILD)
+	mkdir -p "$(@D)"
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(BUILD)/guest/gnd_%.o: $(GND)/%.c $(GND)/service.h Makefile | $(BUILD)
+	mkdir -p "$(@D)"
+	$(CC) $(DOCS_FLAGS) -I$(BUILD) -c $< -o $@
+
+$(BUILD)/gnd_unicode.h: $(GND)/unicode.mjs | $(BUILD)
+	node $< >$@.tmp && mv $@.tmp $@
+
+$(BUILD)/gnd_style.h: $(GND)/style.css | $(BUILD)
+	{ printf 'static const u8 gnd_style[] = {\n'; xxd -i <$< && printf '};\n'; } >$@.tmp && mv $@.tmp $@
+
+$(BUILD)/guest/gnd_unicode.o: $(BUILD)/gnd_unicode.h
+$(BUILD)/guest/gnd_server.o: $(BUILD)/gnd_style.h
+
+$(BUILD)/gnd.user.elf: $(GND_OBJECTS) user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(GND_OBJECTS) -o $@
+
+$(BUILD)/gndworker.user.elf: $(GND_WORKER_OBJECTS) user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(GND_WORKER_OBJECTS) -o $@
+
+-include $(DOCS_OBJECTS:.o=.d) $(GND_OBJECTS:.o=.d) $(GND_WORKER_OBJECTS:.o=.d) $(NET_COMMON:.o=.d) $(addprefix $(BUILD)/guest/,$(addsuffix .d,$(NET_COMMANDS)))
+
+$(BUILD)/images.o: images.S boot_image.h programs.inc $(USER_ELFS) Makefile | $(BUILD)
+	$(CC) $(TARGET) $(KERNEL_FLAGS) -I$(BUILD) -c $< -o $@
+
+$(ELF): $(OBJECTS) kernel.ld Makefile
+	$(LD) --fatal-warnings --no-undefined $(KERNEL_LINK) -T kernel.ld $(OBJECTS) -o $@
+
+ifeq ($(KERNEL_BOOT),uefi)
+$(IMAGE): $(ELF) $(wildcard $(ROOT)/src/system/uefi/*) $(SHARED)/uefi_boot.h framebuffer.c framebuffer.h
+	$(MAKE) -C $(ROOT)/src/system/uefi BUILD="$(abspath $(BUILD))"
+else
+$(IMAGE): $(ELF)
+	$(OBJCOPY) -O binary $< $@
+endif

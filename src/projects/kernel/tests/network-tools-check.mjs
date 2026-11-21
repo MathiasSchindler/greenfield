@@ -1,0 +1,551 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:net";
+
+const [seconds, qemu, ...args] = process.argv.slice(2);
+const duration = Number(seconds);
+assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
+const deadline = AbortSignal.timeout(duration * 1000);
+const address = 0x0a07002c, mask = 0xffffff00, router = 0x0a070001, dns = 0x0a070035;
+const target = 0xc0000250, mac = Buffer.from([2, 0, 0, 0, 0, 1]);
+const fastText = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const allowTimeout = process.env.KERNEL_NETWORK_ALLOW_TIMEOUT === "1";
+const compareAdverse = process.env.KERNEL_NETWORK_COMPARE_ADVERSE === "1";
+const commands = [
+    "dhcp show", "dhcp static 10.7.0.45 255.255.255.0 10.7.0.1 10.7.0.53",
+    "dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.53",
+    "dhcp show", "dhcp", "dhcp renew", "dhcp show", "dig fixture.test.", "ping fixture.test",
+    "traceroute fixture.test 3", "netcat fixture.test 9000 'hello world!'",
+    `netcat 192.0.2.80 9001 ${fastText}`, "dhcp renew", "docs 9002 &", "dig fixture.test.",
+    "ping fixture.test", "netprobe hold", "wait", "shutdown",
+];
+let discovered = 0, requested = 0, renewed = 0, sourcePort = 0, peerNext = 0, received = "";
+let syns = 0, probes = 0, mssSegments = 0, overlapInFlight = false;
+let dnsQueries = 0, traces = 0, socket, output = "", cursor = 0, command = 0, failure;
+let fastPort, fastNext, fastGapAt, fastRecoveryMs, fastDuplicateAcks = 0, fastReceived = "";
+let replyStarted, replyCompleted, backupResponse;
+let dnsPort, dnsNext, dnsWire = Buffer.alloc(0), dnsReplyAt;
+let dnsTcpMs, probeCount = 0;
+let renewedAt, rebindTimer;
+let guestMac, docsStarted, echoCount = 0, echoAt, echoMs;
+let heldDns, holdStarted, overlappedHold = false;
+const flows = [49100, 49101].map((port, index) => ({
+    port, explicit: !index, seq: 7000 + index * 1000, data: Buffer.alloc(0),
+}));
+const getAsset = Buffer.from("GET /visual.mjs HTTP/1.1\r\nHost: 127.0.0.1:9002\r\nConnection: close\r\n\r\n");
+const fastAhead = new Map();
+
+function checksum(...parts) {
+    let sum = 0;
+    for (const p of parts) {
+        for (let i = 0; i < p.length; i += 2) sum += (p[i] << 8) | (p[i + 1] ?? 0);
+    }
+    while (sum >> 16) sum = (sum & 65535) + (sum >>> 16);
+    return sum ^ 65535;
+}
+
+function ethernet(to, type, data) {
+    const frame = Buffer.alloc(18 + data.length);
+    frame.writeUInt32BE(frame.length - 4, 0);
+    to.copy(frame, 4);
+    mac.copy(frame, 10);
+    frame.writeUInt16BE(type, 16);
+    data.copy(frame, 18);
+    socket.write(frame);
+}
+
+function ipv4(to, source, dest, proto, data) {
+    const ip = Buffer.alloc(20 + data.length);
+    ip[0] = 0x45;
+    ip.writeUInt16BE(ip.length, 2);
+    ip[8] = 64;
+    ip[9] = proto;
+    ip.writeUInt32BE(source, 12);
+    ip.writeUInt32BE(dest, 16);
+    ip.writeUInt16BE(checksum(ip.subarray(0, 20)), 10);
+    data.copy(ip, 20);
+    ethernet(to, 0x0800, ip);
+}
+
+function udp(to, source, dest, sport, dport, data) {
+    const message = Buffer.alloc(8 + data.length);
+    message.writeUInt16BE(sport, 0);
+    message.writeUInt16BE(dport, 2);
+    message.writeUInt16BE(message.length, 4);
+    data.copy(message, 8);
+    ipv4(to, source, dest, 17, message);
+}
+
+function u32(n) {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32BE(n);
+    return bytes;
+}
+
+function dhcp(to, request, source, dest) {
+    assert.equal(request.readUInt32BE(236), 0x63825363);
+    assert.equal(request[240], 53);
+    assert.equal(request[241], 1);
+    const kind = request[242];
+    const ciaddr = request.readUInt32BE(12);
+    if (ciaddr) {
+        assert.equal(kind, 3);
+        assert.equal(ciaddr, address);
+        assert.equal(source, address);
+        assert.equal(dest, renewed ? 0xffffffff : router);
+        assert(!request.includes(Buffer.concat([Buffer.from([50, 4]), u32(address)]), 243));
+        if (++renewed === 1) renewedAt = performance.now();
+    } else if (kind === 1) discovered++;
+    else {
+        assert.equal(kind, 3);
+        assert(request.includes(Buffer.concat([Buffer.from([50, 4]), u32(address)]), 243));
+        assert(request.includes(Buffer.concat([Buffer.from([54, 4]), u32(router)]), 243));
+        requested++;
+    }
+    const data = Buffer.alloc(240);
+    request.copy(data, 0, 0, 8);
+    data[0] = 2;
+    data.writeUInt32BE(address, 16);
+    request.copy(data, 28, 28, 34);
+    data.writeUInt32BE(0x63825363, 236);
+    const option = (n, v) => Buffer.concat([Buffer.from([n, 4]), u32(v)]);
+    const options = Buffer.concat([Buffer.from([53, 1, kind === 1 ? 2 : 5]), option(54, router),
+        option(1, mask), option(3, router), option(6, dns), option(51, ciaddr ? 6 : 3600),
+        ...(ciaddr && renewed === 1 ? [option(59, 1)] : []), Buffer.from([255])]);
+    udp(to, router, ciaddr || 0xffffffff, 67, 68, Buffer.concat([data, options]));
+}
+
+function arp(frame) {
+    if (frame.readUInt16BE(20) !== 1) return;
+    const targetIp = frame.readUInt32BE(38);
+    if (!frame.readUInt32BE(28)) {
+        assert([address, address + 1].includes(targetIp));
+        probeCount++;
+        if (targetIp === address + 1) {
+            const p = Buffer.from(frame.subarray(14, 42));
+            p.writeUInt16BE(2, 6);
+            mac.copy(p, 8);
+            p.writeUInt32BE(targetIp, 14);
+            ethernet(frame.subarray(6, 12), 0x0806, p);
+        }
+        return;
+    }
+    assert([dns, router].includes(targetIp), "use the learned gateway for the off-subnet target");
+    const p = Buffer.from(frame.subarray(14, 42));
+    p.writeUInt16BE(2, 6);
+    frame.copy(p, 18, 22, 32);
+    mac.copy(p, 8);
+    p.writeUInt32BE(targetIp, 14);
+    ethernet(frame.subarray(6, 12), 0x0806, p);
+}
+
+function tcp(to, data) {
+    const seq = data.readUInt32BE(4), flags = data[13], from = data.readUInt16BE(0);
+    assert.equal(data.readUInt16BE(2), 9000);
+    const payload = data.subarray((data[12] >> 4) * 4);
+    let sendFlags = 0x10, replyData = Buffer.alloc(0), replySeq = 3051, window = 8192;
+    if (flags === 2) {
+        if (++syns === 1) {
+            sourcePort = from;
+            peerNext = (seq + 1) >>> 0;
+            return; // Drop the first SYN.
+        }
+        assert.equal(from, sourcePort);
+        assert.equal((seq + 1) >>> 0, peerNext);
+        sourcePort = from;
+        peerNext = (seq + 1) >>> 0;
+        sendFlags = 0x12;
+        replySeq = 3050;
+        window = 0;
+    } else {
+        assert.equal(from, sourcePort);
+        if (!payload.length && !(flags & 1)) return;
+        const ahead = (seq - peerNext) >>> 0;
+        if (ahead && ahead < 0x80000000 && payload.length) {
+            overlapInFlight = true;
+            reply(to, sendFlags, replySeq, window, replyData);
+            return;
+        }
+        const skip = payload.length ? (peerNext - seq) >>> 0 : 0;
+        assert(skip <= payload.length);
+        if (!payload.length) assert.equal(seq, peerNext);
+        if (payload.length) {
+            assert(payload.length <= 3, "guest honored advertised MSS");
+            if (!received) {
+                assert.equal(payload.toString(), "h");
+                if (++probes === 1) return; // Lost initial window update; retry the persist probe.
+                // Open the window without consuming the probe.
+                if (probes === 2) {
+                    reply(to, sendFlags, replySeq, window, replyData);
+                    return;
+                }
+            }
+            if (payload.length - skip > 1 && !mssSegments) {
+                received += payload.subarray(0, 1).toString();
+                peerNext = (peerNext + 1) >>> 0;
+                mssSegments++;
+            } else {
+                received += payload.subarray(skip).toString();
+                peerNext = (peerNext + payload.length - skip) >>> 0;
+            }
+        }
+        if (flags & 1) {
+            assert.equal(received, "hello world!");
+            peerNext = (peerNext + 1) >>> 0;
+            const first = Buffer.from("echo: "), last = Buffer.from("hello\n");
+            reply(to, 0x19, replySeq + first.length, window, last);
+            if (allowTimeout) {
+                reply(to, 0x18, replySeq, window, first);
+                reply(to, 0x19, replySeq + first.length, window, last);
+                return;
+            }
+            replyStarted = performance.now();
+            const earlierAck = (peerNext - 1) >>> 0; // Formed before the peer saw our FIN.
+            reply(to, 0x18, replySeq, window, Buffer.from("wrong!"), 9000, sourcePort, peerNext, true);
+            reply(to, 0x18, replySeq, window, first, 9000, sourcePort, earlierAck);
+            reply(to, 0x18, replySeq, window, first, 9000, sourcePort, earlierAck);
+            if (compareAdverse) backupResponse = setTimeout(() => {
+                if (!replyCompleted) reply(to, 0x18, replySeq, window, first);
+            }, 200);
+            return;
+        }
+    }
+    reply(to, sendFlags, replySeq, window, replyData);
+}
+
+function fastTcp(to, data) {
+    const seq = data.readUInt32BE(4), flags = data[13];
+    const payload = data.subarray((data[12] >> 4) * 4);
+    const send = (flags, number, bytes = Buffer.alloc(0)) =>
+        reply(to, flags, number, 8192, bytes, 9001, fastPort, fastNext);
+    if (flags === 2) {
+        fastPort = data.readUInt16BE(0);
+        fastNext = (seq + 1) >>> 0;
+        send(0x12, 4050);
+        return;
+    }
+    if (payload.length) {
+        if (seq === fastNext && fastReceived.length === 12 && !fastGapAt) {
+            fastGapAt = performance.now();
+            return;
+        }
+        if (seq === fastNext) {
+            if (fastGapAt && fastRecoveryMs === undefined) fastRecoveryMs = performance.now() - fastGapAt;
+            fastAhead.set(seq, payload);
+            while (fastAhead.has(fastNext)) {
+                const part = fastAhead.get(fastNext);
+                fastAhead.delete(fastNext);
+                fastReceived += part.toString();
+                fastNext = (fastNext + part.length) >>> 0;
+            }
+        } else if (((seq - fastNext) >>> 0) < 0x80000000) {
+            if (!fastAhead.has(seq)) fastDuplicateAcks++;
+            fastAhead.set(seq, payload);
+        }
+        send(0x10, 4051);
+    } else if (flags & 1) {
+        assert.equal(fastReceived, fastText);
+        fastNext = (fastNext + 1) >>> 0;
+        send(0x19, 4051, Buffer.from("fast recovery complete\n"));
+    }
+}
+
+function dnsTcp(to, data) {
+    const seq = data.readUInt32BE(4), flags = data[13];
+    const send = (flags, number, bytes = Buffer.alloc(0)) =>
+        reply(to, flags, number, 8192, bytes, 53, dnsPort, dnsNext, false, dns, 1460);
+    if (flags === 2) {
+        dnsPort = data.readUInt16BE(0);
+        dnsNext = (seq + 1) >>> 0;
+        send(0x12, 5050);
+        return;
+    }
+    const payload = data.subarray((data[12] >> 4) * 4);
+    if (payload.length && seq === dnsNext) {
+        dnsNext = (dnsNext + payload.length) >>> 0;
+        dnsWire = Buffer.concat([dnsWire, payload]);
+        if (dnsWire.length < 2 || dnsWire.length !== dnsWire.readUInt16BE(0) + 2) {
+            send(0x10, 5051);
+            return;
+        }
+        const answer = dnsResponse(dnsWire.subarray(2), false);
+        const length = Buffer.alloc(2);
+        length.writeUInt16BE(answer.length);
+        const wire = Buffer.concat([length, answer]);
+        send(0x10, 5051, wire.subarray(0, 1));
+        send(0x19, 5052, wire.subarray(1));
+    } else if (flags & 1) {
+        dnsTcpMs ??= performance.now() - dnsReplyAt;
+        dnsNext = (dnsNext + 1) >>> 0;
+        send(0x10, 5052 + 2 + dnsResponse(dnsWire.subarray(2), false).length);
+    }
+}
+
+function dnsResponse(payload, truncated) {
+    const response = Buffer.from(payload);
+    response.writeUInt16BE(truncated ? 0x8380 : 0x8180, 2);
+    if (truncated) return response;
+    response.writeUInt16BE(1, 6);
+    return Buffer.concat([response, Buffer.from("c00c000100010000003c0004", "hex"), u32(target)]);
+}
+
+function docsReply(flow, flags, bytes = Buffer.alloc(0)) {
+    reply(guestMac, flags, flow.seq, 8192, bytes, flow.port, 9002, flow.ack, false, target, 1460);
+    flow.seq += bytes.length + Boolean(flags & 1);
+}
+
+function docsTcp(to, ip, tcp) {
+    const flow = flows.find(f => f.port === tcp.readUInt16BE(2));
+    assert(flow);
+    const seq = tcp.readUInt32BE(4), flags = tcp[13];
+    if ((flags & 0x12) === 0x12) {
+        assert.equal(tcp.readUInt32BE(8), flow.seq + 1);
+        flow.seq++;
+        flow.ack = (seq + 1) >>> 0;
+        docsReply(flow, 0x18, getAsset);
+        return;
+    }
+    const max = flow.explicit ? 900 : 1280;
+    const body = tcp.subarray((tcp[12] >> 4) * 4);
+    if (!body.length && !(flags & 1)) return;
+    if (ip.length > max) {
+        if (!flow.firstOversize) {
+            flow.firstOversize = performance.now();
+            if (flow.explicit) {
+                const icmp = Buffer.concat([Buffer.from([3, 4, 0, 0, 0, 0, max >> 8, max & 255]), ip.subarray(0, 28)]);
+                icmp.writeUInt16BE(checksum(icmp), 2);
+                ipv4(to, router, address, 1, icmp);
+            }
+        }
+        return;
+    }
+    if (seq !== flow.ack) {
+        docsReply(flow, 0x10);
+        return;
+    }
+    if (flow.firstOversize && !flow.shrunkAt) flow.shrunkAt = performance.now();
+    flow.ack = (flow.ack + body.length + Boolean(flags & 1)) >>> 0;
+    flow.data = Buffer.concat([flow.data, body]);
+    assert(flow.data.length < 196608);
+    if (flags & 1) {
+        const head = flow.data.indexOf("\r\n\r\n");
+        assert(head > 0);
+        const fields = flow.data.subarray(0, head).toString();
+        assert.match(fields, /^HTTP\/1\.1 200/);
+        const contentLength = Number(/content-length: (\d+)/i.exec(fields)?.[1]);
+        assert(contentLength > 4096);
+        assert.equal(flow.data.length - head - 4, contentLength);
+        docsReply(flow, 0x11);
+        flow.completed = true;
+        const next = flows[1];
+        if (flow.explicit) {
+            overlappedHold = !output.includes("netprobe: UDP queue isolated");
+            docsReply(next, 2);
+        }
+    } else docsReply(flow, 0x10);
+}
+
+function reply(to, flags, seq, window, payload, port = 9000, dest = sourcePort,
+               next = peerNext, damaged = false, server = target, mss = 3) {
+    const header = flags & 2 ? 24 : 20;
+    const packet = Buffer.alloc(header + payload.length), pseudo = Buffer.alloc(12);
+    packet.writeUInt16BE(port, 0);
+    packet.writeUInt16BE(dest, 2);
+    packet.writeUInt32BE(seq, 4);
+    packet.writeUInt32BE(next, 8);
+    packet[12] = header << 2;
+    packet[13] = flags;
+    packet.writeUInt16BE(window, 14);
+    if (header === 24) { packet[20] = 2; packet[21] = 4; packet.writeUInt16BE(mss, 22); }
+    payload.copy(packet, header);
+    pseudo.writeUInt32BE(server, 0);
+    pseudo.writeUInt32BE(address, 4);
+    pseudo[9] = 6;
+    pseudo.writeUInt16BE(packet.length, 10);
+    packet.writeUInt16BE(checksum(pseudo, packet) ^ Number(damaged), 16);
+    ipv4(to, server, address, 6, packet);
+}
+
+function processFrame(frame) {
+    if (frame.length < 42) return;
+    const type = frame.readUInt16BE(12);
+    if (type === 0x0806) { arp(frame); return; }
+    if (type !== 0x0800) return;
+    const ip = frame.subarray(14, 14 + frame.readUInt16BE(16));
+    const to = frame.subarray(6, 12), source = ip.readUInt32BE(12), dest = ip.readUInt32BE(16);
+    guestMac = Buffer.from(to);
+    assert.equal(checksum(ip.subarray(0, 20)), 0);
+    const data = ip.subarray(20);
+    if (ip[9] === 17) {
+        const sport = data.readUInt16BE(0), dport = data.readUInt16BE(2);
+        const payload = data.subarray(8);
+        if (dport === 67) { dhcp(to, payload, source, dest); return; }
+        assert.equal(source, address);
+        assert.equal(dest, dns);
+        assert.equal(dport, 53);
+        assert.equal(payload.subarray(12, 26).toString("hex"), "0766697874757265047465737400");
+        dnsQueries++;
+        if (dnsQueries === 4) dnsReplyAt = performance.now();
+        if (dnsQueries === 5) {
+            heldDns = () => udp(to, dns, address, 53, sport, dnsResponse(payload, false));
+            echoAt = performance.now();
+            for (const id of [1, 2]) {
+                const echo = Buffer.concat([Buffer.from([8, 0, 0, 0, 2, 0, 0, id]), Buffer.from("ping-docs")]);
+                echo.writeUInt16BE(checksum(echo), 2);
+                ipv4(guestMac, target, address, 1, echo);
+            }
+        } else udp(to, dns, address, 53, sport, dnsResponse(payload, dnsQueries === 4));
+    } else if (ip[9] === 1) {
+        assert.equal(source, address);
+        assert.equal(dest, target);
+        assert.equal(checksum(data), 0);
+        if (!data[0] && docsStarted) {
+            assert.equal(data.readUInt16BE(4), 512);
+            assert.equal(data.readUInt16BE(6), 1);
+            assert.equal(data.subarray(8).toString(), "ping-docs");
+            echoCount++;
+            echoMs = performance.now() - echoAt;
+            assert(heldDns, "Docs must answer while DNS reply is pending");
+            heldDns();
+            heldDns = undefined;
+            return;
+        }
+        if (ip[8] === 1) {
+            traces++;
+            const reply = Buffer.concat([Buffer.from([11, 0, 0, 0, 0, 0, 0, 0]), ip.subarray(0, 28)]);
+            reply.writeUInt16BE(checksum(reply), 2);
+            ipv4(to, router, address, 1, reply);
+        } else {
+            const reply = Buffer.from(data);
+            reply[0] = 0;
+            reply.writeUInt16BE(0, 2);
+            reply.writeUInt16BE(checksum(reply), 2);
+            ipv4(to, target, address, 1, reply);
+        }
+    } else if (ip[9] === 6) {
+        assert.equal(source, address);
+        if (data.readUInt16BE(0) === 9002) {
+            assert.equal(dest, target);
+            docsTcp(to, ip, data);
+            return;
+        }
+        if (data.readUInt16BE(2) === 53) {
+            assert.equal(dest, dns);
+            dnsTcp(to, data);
+            return;
+        }
+        assert.equal(dest, target);
+        if (data.readUInt16BE(2) === 9001) fastTcp(to, data);
+        else tcp(to, data);
+    }
+}
+
+const fixture = createServer(peer => {
+    socket = peer;
+    let input = Buffer.alloc(0);
+    peer.on("data", chunk => {
+        try {
+            input = Buffer.concat([input, chunk]);
+            while (input.length >= 4) {
+                const len = input.readUInt32BE(0);
+                assert(len >= 14 && len <= 1514);
+                if (input.length < len + 4) break;
+                processFrame(input.subarray(4, len + 4));
+                input = input.subarray(len + 4);
+            }
+        } catch (error) {
+            failure = error;
+            guest.kill("SIGKILL");
+        }
+    });
+    peer.on("error", err => { failure ??= err; });
+}).listen(0, "127.0.0.1");
+await once(fixture, "listening", { signal: deadline });
+const guest = spawn(qemu, [...args, "-netdev",
+    `stream,id=gf,addr.type=inet,addr.host=127.0.0.1,addr.port=${fixture.address().port}`,
+    "-device", "virtio-net-pci,netdev=gf,disable-modern=on",
+], { stdio: ["pipe", "pipe", "inherit"], signal: deadline });
+guest.stdin.on("error", err => { failure ??= err; });
+guest.stdout.setEncoding("utf8").on("data", chunk => {
+    output += chunk.replaceAll("\r", "");
+    if (replyStarted && replyCompleted === undefined && output.includes("echo: hello\n"))
+        replyCompleted = performance.now() - replyStarted;
+    if (!docsStarted && output.includes("http://127.0.0.1:9002\n")) {
+        docsStarted = true;
+    }
+    if (!holdStarted && output.includes("netprobe: UDP endpoint stalled\n")) {
+        holdStarted = true;
+        docsReply(flows[0], 2);
+        for (let i = 0; i < 12; i++) udp(guestMac, target, address, 7000, 9002, Buffer.of(i));
+    }
+    while (command < commands.length) {
+        if (commands[command - 1] === "docs 9002 &" && !docsStarted) break;
+        const at = output.indexOf("greenfield> ", cursor);
+        if (at < 0) break;
+        cursor = at + "greenfield> ".length;
+        const index = command++;
+        if (commands[index] === "dhcp renew" && index > 5) {
+            rebindTimer = setTimeout(() => guest.stdin.write(commands[index] + "\n"),
+                                     Math.max(0, renewedAt + 1150 - performance.now()));
+        } else guest.stdin.write(commands[index] + "\n");
+    }
+});
+
+try {
+    const [exit] = await once(guest, "close");
+    if (failure) throw failure;
+    assert.equal(exit, 33);
+    assert.equal(command, commands.length);
+    assert.match(output, /dhcp show\nnetwork: no active lease; run dhcp\nexit status 1\n/);
+    const lease = "address 10.7.0.44 mask 255.255.255.0 gateway 10.7.0.1 dns 10.7.0.53";
+    assert(output.includes(`dhcp\n${lease}\ngreenfield> dhcp renew\n${lease}\ngreenfield> dhcp show\n${lease}\n`));
+    assert.match(output, /possible IPv4 address conflict; configuration unchanged/);
+    assert(output.includes(`${commands[2]}\n${lease}\ngreenfield> dhcp show\n${lease}\n`));
+    assert.match(output, /dig fixture\.test\.\nfixture\.test\. A 192\.0\.2\.80\n/);
+    assert.match(output, /ping fixture\.test\nreply from 192\.0\.2\.80 seq=1 time=\d+ us\n/);
+    assert.match(output, /traceroute fixture\.test 3\n1  10\.7\.0\.1  \d+ us\n2  192\.0\.2\.80  \d+ us\n/);
+    assert.match(output, /netcat fixture\.test 9000 'hello world!'\necho: hello\n/);
+    assert(output.includes(`netcat 192.0.2.80 9001 ${fastText}\nfast recovery complete\n`));
+    assert.match(output, /IPv4 lease expired; renew or reacquire it/);
+    assert.equal(discovered, 1);
+    assert.equal(requested, 1);
+    assert.equal(renewed, 2);
+    assert.equal(probeCount, 7);
+    assert.equal(dnsQueries, 6);
+    assert(Number.isFinite(dnsTcpMs) && dnsTcpMs < 500);
+    console.log(`DNS truncated UDP reply to TCP completion: ${dnsTcpMs.toFixed(2)} ms`);
+    assert.equal(echoCount, 1);
+    assert(overlappedHold);
+    assert.match(output, /netprobe: UDP queue isolated and drained in order\ngreenfield> wait/);
+    console.log("PASS: Docs served TCP while dig waited and while the foreground UDP queue was full");
+    assert(flows.every(flow => flow.completed && flow.shrunkAt > flow.firstOversize));
+    assert.deepEqual(flows[0].data.subarray(flows[0].data.indexOf("\r\n\r\n") + 4),
+                     flows[1].data.subarray(flows[1].data.indexOf("\r\n\r\n") + 4));
+    console.log(`ICMP Echo reply: ${echoMs.toFixed(2)} ms`);
+    console.log(`TCP path MTU adjustment: ${(flows[0].shrunkAt - flows[0].firstOversize).toFixed(2)} ms with ICMP, ` +
+                `${(flows[1].shrunkAt - flows[1].firstOversize).toFixed(2)} ms without ICMP`);
+    assert.equal(traces, 1);
+    assert.equal(received, "hello world!");
+    assert.equal(syns, 2);
+    assert.equal(probes, 3);
+    assert.equal(mssSegments, 1);
+    assert(overlapInFlight, "guest sent another segment before the earlier one was acknowledged");
+    assert(fastRecoveryMs >= 0);
+    if (!allowTimeout) {
+        assert(fastDuplicateAcks >= 3, "peer acknowledged at least three segments beyond the gap");
+        assert(fastRecoveryMs < 150, `retransmission fell back to the timer (${fastRecoveryMs} ms)`);
+        assert(Number.isFinite(replyCompleted));
+        if (!compareAdverse) assert(replyCompleted < 150, "reordered data waited for retransmission");
+        console.log(`TCP reordered reply after a bad checksum and older ACK: ${replyCompleted.toFixed(2)} ms`);
+    }
+    console.log(`TCP isolated loss recovery: ${fastRecoveryMs.toFixed(2)} ms (${fastDuplicateAcks} duplicate ACKs)`);
+    console.log("PASS: DHCP, DNS, ICMP and TCP recovery over isolated QEMU Ethernet");
+} finally {
+    clearTimeout(backupResponse);
+    clearTimeout(rebindTimer);
+    if (guest.exitCode === null && guest.signalCode === null) guest.kill("SIGKILL");
+    socket?.destroy();
+    fixture.close();
+    process.stdout.write(output);
+}

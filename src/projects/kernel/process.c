@@ -1,0 +1,179 @@
+#include "process.h"
+#include "boot_image.h"
+#include "kernel.h"
+#include "net.h"
+#include "ramfs.h"
+#include "scheduler.h"
+#include "query.h"
+
+extern _Noreturn void enter_user(usize ip, usize sp, usize args);
+
+void enter_space(Cpu *cpu, Space *space) {
+    cpu->current = space;
+    vm_activate(&space->vm);
+}
+
+_Noreturn void start_program(Cpu *cpu, Space *s) {
+    enter_space(cpu, s);
+    enter_user(s->entry, USER_STACK_TOP - sizeof(u64), s->vm.args ? USER_ARGS : 0);
+}
+
+void space_destroy(Space *s) {
+    if (s->may_query) query_close(s);
+    if (s->net_opened) net_space_destroy(s);
+    vm_destroy(&s->vm);
+    u8 *dst = (u8 *)s;
+    usize n = sizeof *s;
+    __asm__ volatile("rep stosb" : "+D"(dst), "+c"(n) : "a"(0u) : "memory");
+}
+
+static usize word_len(const char word[BOOT_WORD]) {
+    usize n = 0;
+    while (n < BOOT_WORD && word[n]) n++;
+    return n;
+}
+
+static bool name_is(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
+    if (!args->count || args->count > BOOT_ARG_MAX || !args->word[0][0] ||
+        word_len(args->output) == BOOT_WORD) return BOOT_INVALID;
+    for (u32 i = 0; i < args->count; i++)
+        if (word_len(args->word[i]) == BOOT_WORD) return BOOT_INVALID;
+
+    const BootImage *image = boot_images;
+    while (image != boot_images_end && !name_is(args->word[0], image->name)) image++;
+    if (image == boot_images_end || (image->flags & (IMAGE_INITIAL | IMAGE_QUERY_WORKER))) return BOOT_NOT_FOUND;
+    if (depth == 0) {
+        if (!(image->flags & IMAGE_INIT_CHILD) || args->count != 1 || args->output[0])
+            return BOOT_INVALID;
+    } else if (image->flags & IMAGE_INIT_CHILD) return BOOT_NOT_FOUND;
+    if ((image->flags & IMAGE_NO_ARGS) && args->count != 1)
+        return BOOT_INVALID;
+    i64 status = vm_load(&child->vm, image->start, image->end, &child->entry);
+    if (status) {
+        if (status == BOOT_INVALID) serial_text("kernel: invalid program ELF\n");
+        return status;
+    }
+    BootArgs *copy = vm_alloc_args(&child->vm);
+    if (!copy) {
+        space_destroy(child);
+        return BOOT_NO_MEMORY;
+    }
+    if (args->output[0]) {
+        i64 file = ram_open(args->output, true);
+        if (file < 0) {
+            space_destroy(child);
+            return file;
+        }
+        child->output = (u32)file;
+    }
+    copy->count = args->count;
+    for (u32 i = 0; i < args->count; i++) {
+        usize n = word_len(args->word[i]);
+        for (usize j = 0; j < n; j++) copy->word[i][j] = args->word[i][j];
+    }
+    child->may_shutdown = (image->flags & IMAGE_SHUTDOWN) != 0;
+    child->may_configure_net = (image->flags & IMAGE_NET_CONFIG) != 0;
+    child->may_net = (image->flags & IMAGE_NET) != 0;
+    child->on_ap = (image->flags & IMAGE_AP) != 0;
+    child->may_background = (image->flags & IMAGE_BACKGROUND) != 0;
+    child->may_query = (image->flags & IMAGE_QUERY_OWNER) != 0;
+    child->may_block = (image->flags & IMAGE_BLOCK) != 0;
+    if (child->on_ap && (child->may_net || child->may_shutdown || child->may_configure_net || child->may_block))
+        panic("secondary CPU program requires a boot CPU device");
+    return 0;
+}
+
+i64 prepare_query_worker(Space *space, const Space *owner) {
+    for (const BootImage *image = boot_images; image != boot_images_end; image++) {
+        if (!(image->flags & IMAGE_QUERY_WORKER)) continue;
+        i64 status = vm_load(&space->vm, image->start, image->end, &space->entry);
+        if (status) return status;
+        if (!vm_alloc_args(&space->vm) || !vm_share_snapshot(&space->vm, &owner->vm)) {
+            space_destroy(space);
+            return BOOT_NO_MEMORY;
+        }
+        space->query_worker = true;
+        return 0;
+    }
+    return BOOT_NOT_FOUND;
+}
+
+i64 prepare_init(Space *space) {
+    const BootImage *init = 0;
+    for (const BootImage *image = boot_images; image != boot_images_end; image++) {
+        if (!(image->flags & IMAGE_INITIAL)) continue;
+        if (init) panic("multiple initial boot programs");
+        init = image;
+    }
+    if (!init) panic("missing initial boot program");
+    return vm_load(&space->vm, init->start, init->end, &space->entry);
+}
+
+SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
+    Space *current = cpu->current;
+    BootChain *chain = cpu->chain;
+    u32 depth = chain ? chain->depth : BOOT_DEPTH - 1;
+    switch (frame->rax) {
+    case BOOT_RUN: {
+        if (!chain || depth >= BOOT_DEPTH - 1 || len != sizeof(BootArgs) ||
+            arg % _Alignof(BootArgs) || !user_range(&current->vm, arg, len, false))
+            break;
+        Space *child = &chain->spaces[depth + 1];
+        i64 status = prepare_child(depth, child, (const BootArgs *)arg);
+        if (status < 0) {
+            frame->rax = (u64)status;
+            return frame;
+        }
+        Cpu *target = depth == 1 && child->on_ap ? idle_secondary() : 0;
+        if (target) {
+            dispatch_to(target, child);
+            return scheduler_wait_ap(cpu, frame, target, child);
+        }
+        chain->resume[depth++] = *frame;
+        chain->depth = depth;
+        if (depth == 1) boot_mark(BOOT_SHELL_LOADED);
+        start_program(cpu, child);
+    }
+    case BOOT_EXIT:
+        if (arg > 255) break;
+        return process_exit_status(cpu, (u32)arg);
+    case BOOT_SHUTDOWN:
+        if (!chain || !current->may_shutdown || arg || len) break;
+        vm_activate_kernel();
+        scheduler_discard_job();
+        while (depth) space_destroy(&chain->spaces[depth--]);
+        space_destroy(&chain->spaces[0]);
+        if (!vm_all_pages_reclaimed()) panic("physical page leak at shutdown");
+        serial_text("kernel: shutdown complete; all allocated pages reclaimed\n");
+        stop(0x10);
+    default:
+        break;
+    }
+
+    frame->rax = (u64)BOOT_INVALID;
+    return frame;
+}
+
+SysFrame *process_exit_status(Cpu *cpu, u32 status) {
+    BootChain *chain = cpu->chain;
+    if (!chain) exit_secondary(cpu, status);
+    if (scheduler_is_job(cpu)) return scheduler_finish_job(cpu, status);
+    vm_activate_kernel();
+    space_destroy(cpu->current);
+    if (chain->depth) {
+        u32 depth = --chain->depth;
+        enter_space(cpu, &chain->spaces[depth]);
+        chain->resume[depth].rax = status;
+        return &chain->resume[depth];
+    }
+    scheduler_discard_job();
+    if (!vm_all_pages_reclaimed()) panic("physical page leak");
+    if (status) panic("init exited with failure");
+    serial_text("kernel: init exited 0; all allocated pages reclaimed\n");
+    stop(0x10);
+}

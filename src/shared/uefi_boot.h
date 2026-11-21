@@ -1,0 +1,27 @@
+#ifndef GREENFIELD_UEFI_BOOT_H
+#define GREENFIELD_UEFI_BOOT_H
+
+#include "base.h"
+
+#define UEFI_KERNEL_BASE 0x2000000
+#define UEFI_KERNEL_MAX (2u * 1024u * 1024u)
+#define UEFI_GOP_APERTURE (64u * 1024u * 1024u)
+
+enum { UEFI_CONVENTIONAL_MEMORY = 7, UEFI_ACPI_RECLAIM = 9, UEFI_ACPI_NVS = 10 };
+
+typedef struct UefiMemory {
+    u32 type, padding;
+    u64 physical, virtual_address, pages, attributes;
+} UefiMemory;
+
+typedef struct UefiBoot {
+    const u8 *map;
+    usize map_size, descriptor_size;
+    u64 rsdp;
+    u64 framebuffer, framebuffer_size;
+    u32 width, height, pitch, pixel_format;
+} UefiBoot;
+
+_Static_assert(sizeof(UefiMemory) == 40, "UEFI memory descriptor prefix");
+
+#endif

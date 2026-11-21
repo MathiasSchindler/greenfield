@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Greenfield Docs</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f4f6f9;
+    --surface: #fff;
+    --subtle: #f7f9fc;
+    --text: #182738;
+    --muted: #4d5e72;
+    --line: #dce3eb;
+    --control: #a2b1c1;
+    --accent: #2b587f;
+    --accent-hover: #214766;
+    --accent-soft: #eaf1f8;
+    --radius: .6rem;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  body { display: grid; grid-template-rows: auto 1fr auto; min-height: 100vh; min-height: 100dvh;
+    margin: 0; color: var(--text); background: var(--page); font: 1rem/1.5 system-ui, sans-serif; }
+  .shell { width: min(100% - 1.5rem, 100rem); margin-inline: auto; }
+  .app-header { background: var(--surface); border-bottom: 1px solid var(--line); }
+  .header-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: .35rem .65rem; padding-block: .35rem; }
+  .app-header h1 { margin: 0; font-size: 1rem; font-weight: 650; overflow-wrap: anywhere; }
+  .workspace { display: grid; padding-block: .4rem; }
+  .app-footer { background: var(--surface); border-top: 1px solid var(--line); }
+  .footer-row { padding-block: .2rem; color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
+  #presence { margin-inline-start: .55rem; padding-inline-start: .55rem; border-inline-start: 1px solid var(--control); }
+
+  .tools { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+  button { min-height: 2rem; padding: .25rem .6rem; border: 1px solid var(--control);
+    border-radius: .35rem; background: var(--surface); color: var(--text);
+    font: 600 .875rem/1.25 system-ui, sans-serif; cursor: pointer; }
+  button:not(:disabled):hover { background: var(--subtle); border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+  button.primary:not(:disabled):hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button:disabled { opacity: .55; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
+  .pane { display: flex; flex-direction: column; min-width: 0;
+    border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  .pane-title { display: block; margin: 0; padding: .35rem .8rem; color: var(--text);
+    background: var(--subtle); border-bottom: 1px solid var(--line);
+    border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+    font-size: .875rem; font-weight: 650; }
+  textarea, .preview { flex: 1; min-height: 14rem; padding: .65rem .8rem; }
+  textarea { display: block; width: 100%; min-width: 0; margin: 0; border: 0;
+    border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px);
+    background: var(--surface); color: var(--text); font: .95rem/1.65 var(--mono); resize: vertical; }
+  textarea:focus-visible { outline-offset: -3px; }
+  .preview { line-height: 1.65; overflow-wrap: anywhere; }
+  .preview > :first-child { margin-block-start: 0; }
+  .preview > :last-child { margin-block-end: 0; }
+  .preview :is(h1, h2, h3, h4, h5, h6) { margin-block: 1.2em .45em; line-height: 1.25; }
+  .preview h1 { font-size: 1.65rem; }
+  .preview h2 { font-size: 1.35rem; }
+  .preview h3 { font-size: 1.15rem; }
+  .preview .empty { color: var(--muted); }
+  .preview a { color: var(--accent); text-underline-offset: .15em; }
+  .preview code { padding: .1em .3em; border-radius: .25rem; background: var(--subtle); font-family: var(--mono); }
+  .preview pre { overflow: auto; padding: .75rem; border: 1px solid var(--line); border-radius: .35rem; background: var(--subtle); }
+  .preview pre code { padding: 0; }
+  .preview blockquote { margin-inline: 0; padding-inline-start: 1rem; color: var(--muted); border-inline-start: .2rem solid var(--control); }
+  .preview hr { border: 0; border-top: 1px solid var(--line); }
+  .preview .md-image::before { content: "Load image: "; }
+  .preview .md-image { cursor: pointer; }
+  .preview img { max-width: 100%; height: auto; vertical-align: middle; }
+
+  #format { gap: .25rem; padding: .2rem .55rem; background: var(--subtle);
+    border-bottom: 1px solid var(--line);
+    border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0; }
+  #format button { min-height: 1.75rem; padding: .18rem .45rem; font-size: .8rem; }
+  .visual-help { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #visual-message { margin: .5rem .8rem 0; color: var(--muted); font-size: .875rem; }
+  #visual-message:empty { margin: 0; }
+  #visual-message:not(:empty) { padding: .5rem .7rem; border-radius: .35rem; background: var(--accent-soft); }
+  .visual-line { display: block; min-height: 1.5em; border-radius: .2rem; white-space: pre-wrap; }
+  #visual[contenteditable="true"] .visual-line { cursor: text; }
+  .visual-line:empty::before { content: attr(data-placeholder); color: var(--muted); pointer-events: none; }
+  #visual:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .visual-static { border-inline-start: .2rem solid var(--control); padding-inline-start: .75rem; }
+  .visual-block-tools { margin: .25rem 0 1rem; }
+  .visual-block-tools > button + button { margin-inline-start: .35rem; }
+  .visual-edit-form { margin: .4rem 0; padding: .65rem; border: 1px solid var(--line); background: var(--subtle); }
+  .visual-edit-form label { display: block; margin-block-end: .5rem; font-size: .875rem; }
+  .visual-edit-form :is(input, textarea) { display: block; width: 100%; padding: .35rem; border: 1px solid var(--control); }
+  .visual-edit-form textarea { min-height: 5rem; }
+  .visual-edit-form p { margin: .4rem 0 0; }
+  [hidden] { display: none !important; }
+
+  @media (pointer: coarse) {
+    button, #format button { min-height: 2.125rem; }
+  }
+  @media (max-width: 52rem) {
+    .panes { grid-template-columns: minmax(0, 1fr); }
+    textarea { font-size: 1rem; }
+  }
+  @media (max-width: 32rem) {
+    .shell { width: calc(100% - 1rem); }
+    .header-row, .header-row .tools { gap: .25rem; }
+    .header-row button { padding-inline: .4rem; font-size: .8rem; }
+    #format { flex-wrap: nowrap; overflow-x: auto; padding-inline: .35rem; }
+    #format button { flex: none; padding-inline: .35rem; }
+    .pane-title, textarea, .preview { padding-inline: .65rem; }
+  }
+</style>
+</head>
+<body>
+<header class="app-header">
+  <div class="shell header-row">
+    <h1 id="document-name">shared.md</h1>
+    <div class="tools" role="group" aria-label="Document actions">
+      <button id="mode" class="primary" type="button" disabled>Switch to Source</button>
+      <button id="offline" type="button" disabled>Work offline</button>
+      <button id="download" type="button" disabled>Download .md</button>
+    </div>
+  </div>
+</header>
+<main class="shell workspace">
+  <div id="source-view" class="panes" hidden>
+    <section class="pane">
+      <label for="editor" class="pane-title">Shared Markdown</label>
+      <textarea id="editor" spellcheck="true" disabled></textarea>
+    </section>
+    <section class="pane" aria-labelledby="preview-title">
+      <h2 id="preview-title" class="pane-title">Preview</h2>
+      <div id="preview" class="preview"><p class="empty">Type <code># Heading</code> to try the preview.</p></div>
+    </section>
+  </div>
+  <section id="visual-view" class="pane visual" aria-label="Visual editor" aria-describedby="visual-help">
+    <div class="tools" id="format" role="group" aria-label="Formatting">
+      <button type="button" data-format="undo" disabled>Undo</button>
+      <button type="button" data-format="redo" disabled>Redo</button>
+      <button type="button" data-format="bold" disabled>Bold</button>
+      <button type="button" data-format="italic" disabled>Italic</button>
+      <button type="button" data-format="heading" disabled>Heading</button>
+      <button type="button" data-format="list" disabled>Bulleted list</button>
+      <button type="button" data-format="ordered" disabled>Numbered list</button>
+      <button type="button" data-format="indent" disabled>Indent</button>
+      <button type="button" data-format="outdent" disabled>Outdent</button>
+      <button type="button" data-format="link" disabled>Link</button>
+      <button type="button" data-format="autolink" disabled>Autolink</button>
+      <button type="button" data-format="image" disabled>Image</button>
+      <button type="button" data-format="append" disabled>Add paragraph</button>
+    </div>
+    <p id="visual-help" class="visual-help">Click a paragraph, heading, or list item to type. For other blocks, use Edit Markdown next to the block.</p>
+    <p id="visual-message" role="status"></p>
+    <div id="visual" class="preview" contenteditable="false" role="textbox"
+         aria-label="Document text" aria-multiline="true" aria-readonly="true"></div>
+  </section>
+</main>
+<footer class="app-footer">
+  <div class="shell footer-row">
+    <span id="status" role="status">Loading editor...</span>
+    <span id="presence" role="status" title="Counts connected tabs, including this one" hidden></span>
+    <noscript>This proof of concept requires JavaScript and WebAssembly.</noscript>
+  </div>
+</footer>
+<script src="/app.js" type="module"></script>
+</body>
+</html>

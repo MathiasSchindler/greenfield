@@ -1,0 +1,539 @@
+# Greenfield kernel
+
+An experimental x86-64 kernel tested in QEMU, not on physical hardware.
+It defaults to one CPU and supports up to four with Multiboot; UEFI still
+runs on the boot CPU only. The kernel uses freestanding C11 and reuses
+Greenfield's basic types without linking the userspace runtime.
+This project is opt-in; it does not change the default runtime build.
+
+From the repository root, with Clang, LLD, `llvm-objcopy`, `wasm-ld`, and
+`xxd` on `PATH`:
+
+```sh
+make kernel          # build/kernel/x86_64/kernel.bin (boot) and kernel.elf (symbols)
+make kernel-run      # boot into the interactive serial shell
+make kernel-check    # verify shell interaction, exit, and shutdown
+make kernel-net-check # fetch a test HTTP response through an emulated virtio NIC
+make kernel-network-check # verify the network tools against an isolated fixture
+make kernel-docs-check # check the real Docs server with two Chrome tabs
+make kernel-boot-bench # measure QEMU launch and guest boot phases
+```
+
+Running requires `qemu-system-x86_64`. The target uses QEMU's TCG emulation,
+including on an ARM64 host, with no disk or network attached by default.
+All interactive sessions use `make kernel-run`, with optional settings:
+
+| Setting | Behavior |
+| --- | --- |
+| `QEMU_DISPLAY=none` (default) | Serial console in the current terminal |
+| `QEMU_DISPLAY=curses` | Full-screen text console |
+| `QEMU_DISPLAY=cocoa` | macOS QEMU window; select the serial console in **View** if needed |
+| `KERNEL_NETWORK=off` (default) | No network device |
+| `KERNEL_NETWORK=outbound` | QEMU user networking, with no forwarded ports |
+| `KERNEL_NETWORK=docs` | Restricted networking; forward Docs on host loopback only |
+| `KERNEL_BOOT=multiboot` (default) | QEMU direct boot with serial console and optional networking and SMP |
+| `KERNEL_BOOT=uefi` | Experimental offline OVMF boot with a framebuffer console |
+| `KERNEL_CPUS=1` (default) | QEMU vCPU count (1 to 4); only Multiboot brings secondary CPUs online |
+
+Display and networking options can be combined on Multiboot. UEFI requires
+`KERNEL_NETWORK=off` and rejects `QEMU_DISPLAY=curses`. Use `cocoa` for the
+GOP framebuffer on macOS, or `none` for serial in the current terminal.
+No native graphics driver or terminal emulator runs inside the guest.
+
+### UEFI bring-up
+
+The [in-tree UEFI loader](../../system/uefi/loader.c) uses firmware protocols
+directly. It needs no UEFI SDK, external bootloader, or runtime library.
+Clang and `lld-link` build the loader; QEMU and OVMF are test tools only.
+
+```sh
+make kernel KERNEL_BOOT=uefi         # build/kernel/x86_64/uefi/esp/EFI/BOOT/BOOTX64.EFI
+make kernel-check KERNEL_BOOT=uefi   # OVMF, ACPI, framebuffer, and USB keyboard
+make kernel-check KERNEL_BOOT=uefi KERNEL_UEFI_FAULT=1  # verify a pre-paging diagnostic
+make kernel-run KERNEL_BOOT=uefi QEMU_DISPLAY=cocoa  # macOS VGA console
+```
+
+Set `EFI_DIR` if `edk2-x86_64-code.fd` and `edk2-i386-vars.fd` are not in
+QEMU's share directory. The unsigned `BOOTX64.EFI` contains the kernel ELF.
+It loads the kernel at 32 MiB, exits boot services, and passes the memory map, ACPI root,
+and graphics mode to the kernel. Once GOP is usable, the loader can report
+handoff failures directly to the framebuffer without boot services. The
+kernel starts its GOP console before checking the memory map and ACPI,
+then keeps it when switching to its own page tables. The fault test builds
+a separate image with an invalid handoff memory map and checks the rendered
+diagnostic in QEMU.
+
+The kernel reports GOP resolution and stride, the amount and bounds of
+conventional RAM eligible for its allocator, and MADT CPU and I/O APIC
+counts. The RAM bounds are an envelope, not a contiguous range or a
+count of free pages. The loader rejects modes that exceed the 64 MiB
+console aperture before leaving boot services. The kernel still needs
+its fixed load range starting at 32 MiB to be available.
+
+The kernel validates the ACPI root, MADT, and MCFG, maps one segment-zero
+PCIe ECAM range, and lists discovered PCI functions on GOP and COM1.
+Each line includes bus/device/function, vendor and device IDs, class
+including the programming interface, and revision. Enumeration reads
+configuration space only. The IVRS checksum diagnostic alone does not
+establish AMD-Vi state. Separate xHCI initialization checks the firmware
+BAR assignment, claims the controller, and validates DMA buffers before
+enabling bus mastering. Those checks do **not** isolate the device
+with an IOMMU.
+
+The supported target is QEMU q35 with OVMF, VGA, and emulated xHCI. Focus
+the VGA window (select VGA under **View** if needed), wait for the
+`GREENFIELD>` prompt, and type `echo usb`, then `shutdown`. QEMU routes
+host keystrokes to the emulated keyboard; no USB passthrough is needed.
+The guest scans connected USB 2 root ports and downstream hubs at boot
+for one HID boot keyboard. It powers switchable hub ports, resets
+connected ports, releases unused controller slots, and keeps the selected
+keyboard's parent hubs configured. Scans are bounded to five downstream
+hub tiers, 15 ports per hub, eight active slots, and 64 device probes.
+It uses MSI to wake the halted shell and supports
+US-layout ASCII, Shift, Caps Lock, Backspace, Enter, and Ctrl-D.
+Serial input remains available.
+
+The automated check compares the inventory against QEMU, including a NIC
+and an NVMe controller behind PCIe bridges. It puts a mouse before the
+keyboard on the USB root ports, verifies USB wake and typed input, and
+checks serial input and an elapsed-time interval in userland.
+`KERNEL_UEFI_USB_HUB=1 make kernel-check KERNEL_BOOT=uefi` repeats
+the check with a keyboard behind two emulated full-speed hubs; the value
+`empty` checks that an empty hub doesn't prevent a later root-port
+keyboard from being found. High-speed single-transaction-translator hubs
+have a driver path but are not covered by QEMU's full-speed hub fixture.
+The normal image does not enable physical xHCI. USB 3 hubs, multi-TT hubs,
+hotplug, and other USB device classes are not supported. ACPI topology is reported, not
+used to bring up secondary CPUs or route legacy interrupts. The QEMU
+UEFI profile provides 128 MiB of RAM. The allocator also uses eligible
+conventional memory above the low identity-mapped area.
+
+On UEFI, Greenfield measures the TSC against three roughly 10 ms PIT
+channel 2 intervals, checks their agreement, and reports the median
+frequency. Kernel software deadlines and guest `time_ns()` use the same
+nanoseconds-per-tick conversion. The clock fails explicitly if calibration
+is missing or unstable. Physical UEFI also requires an invariant TSC.
+Multiboot retains the nominal 1 GHz QEMU TCG clock. This does not
+calibrate the separate local APIC timer or verify clocks across
+physical CPUs; physical UEFI remains single-CPU.
+
+For a first physical smoke boot, copy the normal `BOOTX64.EFI` to
+`EFI/BOOT/BOOTX64.EFI` on a removable FAT32 USB drive. Use the firmware's
+one-time UEFI boot menu and an attached display. The loader is unsigned,
+so this requires firmware configured to permit it. The expected milestone
+is a visible inventory and `GREENFIELD>` prompt, not a working USB
+keyboard or network. Do not copy the image to the internal drive for
+this test. If the machine stops, record the last diagnostic on screen
+or on COM1 if it is accessible.
+
+#### Experimental Lenovo keyboard
+
+After the normal smoke boot works, build the separate optional image:
+
+```sh
+make kernel KERNEL_BOOT=uefi KERNEL_UEFI_LENOVO_XHCI=1
+```
+
+Copy `build/kernel/x86_64/uefi/lenovo-xhci/esp/EFI/BOOT/BOOTX64.EFI`
+to `EFI/BOOT/BOOTX64.EFI` on removable media. The only physical
+controller enabled by this build is AMD `1022:43ef` with Lenovo
+subsystem `17aa:3728`, the one that had the keyboard in the capture.
+The Renoir `1022:1639` controllers are not enabled. Plug just the
+keyboard into the port the old capture used if known, and keep the
+normal diagnostic image available.
+
+The experimental image verifies AMD-Vi state using IVRS and PCI
+configuration, and leaves USB disabled if remapping is active or cannot
+be verified. It does not change IOMMU settings. It also requires
+firmware ownership handoff, a valid BAR0, MSI, 4 KiB controller pages,
+and at most 32 scratchpads. A successful boot prints `USB HID boot
+keyboard ready`; otherwise record the reason printed after `USB
+keyboard unavailable`. This path is not yet validated on the Lenovo.
+
+With the same build flags, `KERNEL_UEFI_XHCI_AMDVI=inactive` runs
+the UEFI test against inactive emulated AMD-Vi, and `active` verifies
+that takeover is refused while the serial shell remains usable.
+
+The shell also has four built-in userland programs for inspecting the machine:
+
+| Command | Reports |
+| --- | --- |
+| `lspci` | PCI bus/device/function, numeric vendor/device IDs, class and revision. It uses the firmware ECAM inventory on UEFI and scans legacy PCI configuration space on first use on Multiboot. |
+| `lsusb` | Root port and any downstream hub ports, descriptor IDs, speed, and interface codes for the configured USB boot keyboard. It does not list every hub or device, and there is no hotplug. If no keyboard was configured, the command says so. |
+| `meminfo` | Total, free, and used physical memory tracked by Greenfield's allocator, and the tracked portion above 4 GiB. This is not the installed DIMM capacity. |
+| `cpuinfo` | CPUID identity and address widths, CPUs brought online by Greenfield, and the firmware CPU count when available. |
+
+These are read-only commands, not driver enablement or Linux-compatible
+reimplementations. Their sources are in [`src/userland`](../../userland).
+
+### Using the shell
+
+At the `greenfield>` prompt, use `help`, `probe` (prints a greeting and
+exits with status 7), or `shutdown` to power off the guest only. `exit`
+returns from the shell to init, which currently also ends the guest. The
+shell supports arguments, single and double quotes, and `>` to create or
+truncate a file from command output. It does not support pipelines,
+expansion, append redirection, or input redirection.
+`kernel-check` also requires Node.js and `timeout`; `KERNEL_TIMEOUT` sets its
+per-boot deadline (default 15 seconds). The interactive target has no
+deadline by default; set `KERNEL_RUN_TIMEOUT` to bound them.
+
+## Boot timing
+
+`make kernel-boot-bench` uses Node.js to measure 20 sequential QEMU
+Multiboot boots by default. It selects Multiboot even if `KERNEL_BOOT=uefi`
+is set.
+Set `KERNEL_BOOT_RUNS` to change the sample count and `KERNEL_BOOT_RESULTS`
+to a new absolute CSV filename to save the raw data. The benchmark builds
+a separate instrumented image; ordinary boots do not print timing data.
+
+Host wall time starts before launching QEMU and ends when the shell prompt
+arrives on the serial pipe. It includes QEMU startup and firmware; the guest
+markers begin later, at Multiboot entry. The final guest marker is the
+shell's first request for console input. The kernel prints the buffered
+markers only after taking that last timestamp. Guest TSC ticks under TCG
+are virtual elapsed time, not physical CPU cycles or instruction counts.
+Compare like QEMU, machine, CPU, and host configurations across runs.
+
+## RAM filesystem
+
+The guest starts with an empty, flat RAM filesystem. It never writes host
+files and all guest files disappear on shutdown. It holds up to 16 files
+of 1 KiB each. Names use ASCII letters, digits, `.`, `_` and `-`; there
+are no directories or `.`/`..` entries. `touch` creates a missing file or
+leaves an existing file unchanged (there are no timestamps yet).
+
+Try this in the guest shell:
+
+```text
+touch note
+echo "hello from Greenfield" > note
+ls
+cat note
+rm note
+ls
+```
+
+`ls`, `echo`, `cat`, `touch`, and `rm` are separate ELF programs under
+[`src/userland`](../../userland/), not shell builtins.
+
+## Source layout
+
+- [kernel.c](kernel.c) handles boot, x86-64 CPU and interrupt setup, console
+  I/O, and top-level syscall dispatch. [entry.S](entry.S) and [cpu.h](cpu.h)
+  define the entry paths and saved CPU frame layout.
+- [vm.c](vm.c) owns physical pages, page tables, and validation of user
+  mappings. [process.c](process.c) owns program launch, exit, and teardown;
+  it releases network references before destroying an address space.
+- [scheduler.c](scheduler.c) contains the boot CPU's runnable queue and
+  per-task wait state.
+- [net.c](net.c) owns network syscalls, receive routing, and endpoint
+  queues. [virtio_net.c](virtio_net.c) handles the device and DMA rings;
+  TCP remains in guest userspace.
+
+## Boot and program loading
+
+The Multiboot path starts in 32-bit protected mode and uses a temporary
+2 MiB mapping to switch to long mode; the UEFI loader hands off in long
+mode. Both paths use the firmware memory map to populate the allocator
+from usable physical addresses below 16 GiB. Memory above 64 MiB uses
+a supervisor-only direct map; holes in the firmware map are not mapped
+as RAM. Multiboot allocates after the loaded image;
+UEFI uses conventional-memory descriptors starting at or above 2 MiB.
+The final supervisor map uses 2 MiB pages for fully usable, aligned RAM and 4 KiB
+pages elsewhere. The allocator zeroes pages on allocation and reclaims
+them on exit. Each program can reserve ranges in an 8 GiB user VM window,
+then commit, decommit, or release them in 64 KiB units. Reserved space does
+not require physical backing until commit. The smoke probe
+commits 32 MiB, checks that recommitted memory is zero, and releases it.
+
+The first ring-3 program, [init](../../system/init/init.c), launches the
+[shell](../../userland/shell/shell.c). Both are built separately from the
+kernel and embedded as ELF images alongside the [probe](tests/probe.S)
+and [shutdown](../../userland/shutdown/shutdown.c).
+Parents wait for foreground children; the shell also supports
+[restricted background jobs](#experimental-multicore). Programs have
+separate page tables and private, NX stacks with unmapped guard pages.
+The Multiboot shell test runs the probe repeatedly to verify fresh stacks
+and writable data, CPU placement, exit status, and reclamation.
+If physical memory runs out while loading a command, the kernel reclaims
+the partially built address space and returns an error to the shell
+without changing the output redirection target. The shell check exercises
+this path in a low-memory guest.
+Ordinary user-mode exceptions end the process with status `128 + vector`
+and use the same resource cleanup as normal exit. Kernel faults and
+fatal hardware exceptions still stop the guest; a failed init is fatal.
+
+### Isolated query workers
+
+The boot ABI lets a catalog-authorized process seal a committed snapshot
+and send bounded query descriptors (including up to 1,536 request bytes)
+to up to three secondary CPUs. Workers return a scalar or up to 256 bytes.
+Each worker has a separate address space and maps the same snapshot
+pages read-only and non-executable. Normal requests reuse the worker's
+address space; faults and watchdog timeouts discard it. Closing the pool,
+including on owner exit or fault, waits for in-flight workers to detach
+before releasing their mappings and unsealing the snapshot.
+
+`make kernel-memory-check KERNEL_TIMEOUT=45` boots a four-vCPU guest with
+5 GiB RAM and at most 256 MiB below the 4 GiB physical boundary. It
+commits and touches over 1 GiB, tests sparse mappings and decommit, and
+exercises a built-in byte-counting worker on the high-memory portion of
+a 320 MiB shared snapshot, including byte replies, fault recovery, and owner teardown.
+This is kernel plumbing, not an AGRIS query engine. It
+does not add SSD I/O, a public listener, or a reverse proxy.
+
+The [boot ABI](../../shared/kernel_boot.h) is deliberately temporary. `rax`
+selects the operation; `rdi` and `rsi` carry arguments. Console write accepts
+at most 256 mapped user bytes. While the shell waits for a byte, it lets a
+runnable local background job run or halts until an input interrupt.
+COM1 works on both boot paths in QEMU; the UEFI profile also accepts USB
+keyboard input through xHCI. Returning to the shell stops the periodic
+network wait timer until the next network program opens the NIC.
+Foreground launch looks up the command in the embedded boot
+catalog, gives the child a read-only argument block, and synchronously
+returns its exit status. Output goes to the console or the requested RAM
+file; diagnostics still go to the console. Negative results report
+rejected operations. Exit reclaims the current program's pages; init's
+exit ends the guest. Only the `shutdown` image can request power-off;
+that call reclaims all active address spaces before exiting QEMU.
+
+[`programs.inc`](programs.inc) is the boot catalog: the build and image
+embedding both read it, and the kernel looks up the resulting entries.
+To add an ordinary command, put its source in
+`src/userland/NAME/NAME.c` and add `program NAME, tool, 0` to the catalog.
+Use `net` for programs that need the networking runtime at link time;
+privileges still require explicit catalog flags.
+
+The [loader](elf.c) accepts a bounded subset of static x86-64 ELF64:
+page-aligned, nonoverlapping `PT_LOAD` segments within a 1 MiB user image
+window. It validates file and memory ranges and the executable entry point,
+zero-fills segment tails (including BSS), and rejects writable code pages
+in the user mapping. There is no executable loading from the RAM
+filesystem, dynamic linking, relocation, or thread-local storage. FP/SIMD is
+disabled and kernel stack canaries are not yet initialized; this is not
+intended for untrusted workloads.
+
+## Networking and Docs
+
+The network profiles and checks in this section require Multiboot.
+
+### Network tools
+
+Run `make kernel-run KERNEL_NETWORK=outbound`, then acquire an IPv4 lease
+at the guest prompt:
+
+```text
+dhcp
+dhcp show
+dhcp renew
+dhcp static 10.0.2.15 255.255.255.0 10.0.2.2 10.0.2.3
+ping 10.0.2.2
+dig example.com
+traceroute example.com 6
+netcat HOST PORT [TEXT]
+```
+
+`dhcp` obtains the address, subnet mask, default gateway, and DNS server.
+`dhcp renew` renews an active lease with the original server or broadcasts
+a rebinding request once T2 has passed. Renewal is explicit: there is no
+background DHCP client. Run `dhcp` again after expiry. `dhcp static`
+installs a static IPv4 configuration; use `0.0.0.0` to omit the gateway
+or DNS server. Both initial lease acquisition and static configuration
+check for address conflicts before installing the address.
+
+On virtio devices that report link status, a link loss stops the running
+network command. Reacquire a DHCP lease after link changes; a static
+configuration is retained. An expired lease also stops a running TCP
+listener. `dig` resolves IPv4 A records using the configured DNS server
+and retries a matching truncated UDP reply over TCP. `ping`,
+`traceroute`, and `netcat` accept IPv4 addresses or hostnames. `ping` sends
+one probe by default or accepts a count up to 8. `traceroute` uses ICMP
+with a default of 8 hops (maximum 16); QEMU user-mode networking and other
+routers may hide hops or not respond. `netcat` is a bounded TCP client:
+it optionally sends one text argument, closes the write side, and prints
+the reply. It does not listen or stream terminal input.
+
+The outbound profile uses QEMU's user-mode network, so DHCP configures the
+guest's **virtual** network, not the physical LAN or the host. Normal
+shell boots remain offline, and `KERNEL_NETWORK=docs` retains restricted,
+loopback-only forwarding.
+
+### Docs
+
+`make kernel-net-check` attaches a QEMU virtio-net PCI device using the
+transitional I/O transport and split queues. The NIC is absent on normal
+boots. The test binds a forwarded TCP port to host loopback only, then
+checks that the ring-3 `netprobe` answers ARP and returns the expected HTTP
+response from the guest. The test probe polls and supports one controlled
+exchange. The kernel receives Ethernet frames once and routes TCP and UDP
+by local port, ICMP replies by Echo identifier, and quoted ICMP errors to
+the corresponding endpoint. Built-in network programs still construct
+outbound frames; only the DHCP command can set interface configuration.
+
+`make kernel-run KERNEL_NETWORK=docs` attaches the same NIC. At the guest
+prompt, type `docs`, then open `http://127.0.0.1:18443/` on the host. For another port, set
+`KERNEL_DOCS_PORT` when starting QEMU and type `docs PORT` in the guest
+with the same value. Use `Ctrl+C` in the host terminal to stop QEMU.
+`make kernel-docs-check` uses Chrome (override with `DOCS_CHROME`) and a
+temporary browser profile; it tests edit propagation both ways and replay
+into a new browser context.
+
+Use `docs &` to keep the guest shell available for network diagnostics.
+There are up to 12 receive endpoints, each with a queue of up to eight
+frames. When a queue fills, new frames for that endpoint are dropped
+without consuming another endpoint's queue. The kernel reclaims that
+storage on process exit. The isolated check drives Docs alongside `dig`
+and `ping` and verifies that Docs serves traffic while another endpoint
+is full. `KERNEL_DOCS_SHARED=1 make kernel-docs-check` verifies browser
+edits while a foreground diagnostic is pending.
+
+The actual [Docs server](../docs/) runs in ring 3 against the
+[guest I/O backend](../../shared/io_greenfield.c) and an
+[in-tree TCP implementation](../../shared/tcp_greenfield.c). It listens on
+the configured guest address; if no address has been set, the built-in
+QEMU Docs profile uses `10.0.2.15`. The QEMU forwarding and HTTP origin
+remain host-loopback-only. The virtio driver batches
+up to eight packets per syscall and uses PCI interrupts when the guest's
+PIC can route them. It publishes each descriptor batch once and honors
+the device's notification thresholds (`EVENT_IDX` when offered, split-ring
+flags otherwise). The driver arms interrupts before checking for work
+and sleeping; TX interrupts are needed only when waiting for space or a
+DMA completion. The I/O loop waits without arming a timer when there is
+no deadline. It uses a one-shot PIT timer for deadlines and falls back to
+millisecond polling if an interrupt is unavailable.
+TCP has eight payload buffer sets shared by up to 24 connection records,
+with a separate cap of eight pending handshakes. It buffers reordered data
+inside the receive window and uses duplicate ACKs to recover from loss
+before the retransmission timer where possible. This is still a small, single-listener IPv4
+implementation for QEMU, not a production or general-purpose TCP stack.
+TCP lowers its per-connection segment size on matching ICMPv4
+Fragmentation Needed messages and tries smaller segments after repeated
+timeouts when ICMP feedback is absent. It does not reassemble IPv4
+fragments or probe back up to a larger MTU. The active listener (or a
+diagnostic if there is no listener) can answer unicast ICMP Echo Requests,
+rate-limited to one reply per 250 ms.
+
+Docs sends static assets and committed journal records from their original
+buffers. The guest borrows large payloads for TCP retransmission until ACK
+or cancellation and builds scatter/gather virtio descriptors for those
+payloads. Batch submission returns without waiting for the device; a
+loaned send completes only once neither TCP nor the NIC needs its buffer.
+On a TX timeout, the driver resets the device and the network command
+exits with an error. Pages are not recycled if reset cannot be confirmed.
+`make kernel-docs-check KERNEL_NET_TX_FAULT=1` exercises reset and reopen.
+Small sends and receive buffers still copy; loans do not imply the QEMU
+host backend avoids copies.
+
+`make kernel-network-check` uses an isolated Ethernet fixture. Its TCP
+exchange drops the first SYN and first zero-window probe response, partially
+acknowledges a segment, delivers reordered and duplicate data, and drops
+a data segment to test fast retransmission. It also checks that a
+damaged segment is discarded and that a valid reordered segment carrying
+an older ACK still delivers its data without changing the send window.
+The test checks the exact bytes received by both peers. TCP respects the peer's MSS,
+backs off retransmissions, probes a closed receive window when data is
+pending, and expires inbound connections that the listener hasn't accepted
+after five seconds. This is not a LAN-readiness or full TCP conformance test.
+The same fixture verifies a non-default Docs address, DHCP renewal and
+lease expiry, static-address conflict detection, DNS TCP fallback, ICMP
+Echo, and MTU recovery with and without ICMP feedback.
+Run `KERNEL_NET_LINK_CHECK=1 make kernel-docs-check` for the separate
+QEMU link-down and link-up test.
+
+To compare two guest images with mixed asset fetches, edits, a paused
+reader, and journal replay:
+
+```sh
+node src/projects/kernel/tests/docs-network-bench.mjs BASELINE.bin CANDIDATE.bin 5
+```
+
+`KERNEL_NETWORK_BENCH_SCALE` increases the number of asset requests and
+edits per boot. Setting `KERNEL_NETWORK_ADVERSE=1` adds QEMU link
+buffering (4 ms flush interval) and four concurrent asset readers
+alongside the editors and the paused reader. The test checks exact
+asset and edit bytes and reports connection resets separately for that
+profile. It is not a bandwidth-cap or flood test. Results include
+mixed-load throughput, edit-to-peer p99, replay time, and guest DMA/interrupt
+counters when available. The guest-only `/net-health` endpoint also reports
+TCP pool usage, loss recovery, timer arms, queue publications, and device
+kicks. `/net-load` reports TCP checksum drops, admission limits,
+TX deferrals, and older ACKs. Set `KERNEL_NET_EVENT_IDX=0` when running the benchmark or
+`make kernel-docs-check` to exercise the flags-only fallback. The
+benchmark measures CPU time with two quiet subscribers, then verifies
+that they still exchange edits. Run with guest-appropriate timeouts on
+an otherwise quiet host.
+
+Set `KERNEL_NETWORK_TURNOVER=1` to exercise HTTP keep-alive turnover
+without editors. It reports graceful closes and the request stage of
+each connection reset. For one trial per image, `KERNEL_NETWORK_TRACE`
+can name a file prefix for guest NIC packet captures. These captures
+cover the guest side of QEMU forwarding, not the host socket.
+
+**Use disposable documents only.** Guest Docs is HTTP/WS-only, has no
+authentication, and sync only orders writes to a process-local RAM journal.
+Edits do not survive a server exit or guest restart. Do not expose this port
+to other hosts. Use a fresh browser profile or port after restarting if an
+old tab still has an offline outbox for the same origin.
+
+## Read-only GND guest
+
+`make kernel-gnd-run` builds a separate Multiboot image with GND in place
+of Docs and forwards GND only on host loopback. The profile includes a
+legacy virtio block driver that accepts only one device advertising
+read-only media. It exposes bounded 64-bit offset reads only to the
+GND program. DMA targets belong to the kernel; failed transfers stop
+the driver and leave those buffers reserved. This is a QEMU path, not
+an NVMe or physical SSD driver. The optional `gnd PORT --ap` mode uses
+isolated workers for index search only; the boot CPU handles HTTP, disk
+I/O, and response rendering. The compact GND snapshot also supports
+`gnd PORT --ram`, which loads all record bodies before listening and
+serves without request-time block I/O.
+
+See the [GND guest instructions](../gnd/README.md#run-in-greenfield) for
+launch commands, sample and full-snapshot checks, and benchmark limits.
+
+## Experimental multicore
+
+`make kernel-run KERNEL_CPUS=2` enables secondary CPU bring-up in the default
+Multiboot QEMU q35/xAPIC profile. The default remains one CPU; up to four are
+supported. On UEFI, `KERNEL_CPUS` changes the topology reported by ACPI but
+does not bring secondary CPUs online.
+`make kernel-check KERNEL_CPUS=2` verifies startup followed by normal shell
+operation. The kernel reports success only after every secondary CPU boots
+on its own guarded stacks and completes two interrupt-driven kernel jobs.
+Each CPU has its own GDT, TSS, IDT, and GS-based CPU state. Secondary CPUs
+halt between jobs.
+
+With secondary CPUs online, `probe` and the file tools run to completion
+on secondary CPUs in round-robin order. The shell waits without spinning.
+`probe` prints the CPU ID from its own syscall, so running it repeatedly
+shows the placement. Init, the shell, networking (including Docs), and
+shutdown stay on the boot CPU. The catalog's `IMAGE_AP` flag opts a command
+into secondary placement. With one CPU, all commands run locally.
+
+The shell keeps one synchronous foreground command and up to eight
+background jobs. `cpuburn 3000 &` or `docs &` starts a job and prints its
+ID. `jobs` lists outstanding jobs in launch order. `wait` collects the
+oldest; `wait ID` collects a particular job. Completed jobs release
+their address spaces but keep a record until collected. `cpuburn` takes
+milliseconds on the guest TSC (up to 5000) and exits with `10 + CPU ID`.
+
+The boot CPU takes runnable tasks from a FIFO queue. A one-shot local
+timer rotates runnable userspace tasks and checks blocked tasks while
+another task is running. Console, network, and job waits block only
+the caller. When no task is runnable, the kernel waits for an interrupt
+or the next deadline. Kernel code is not preempted.
+
+When an AP is available, `cpuburn` can run pinned there; otherwise it
+shares the boot CPU. Its syscalls are restricted to CPU ID and exit.
+An exiting AP switches to the kernel page tables before publishing
+completion, and waiting for an AP does not stop runnable tasks on the
+boot CPU. Docs and network diagnostics stay on the boot CPU. There is
+no migration, general AP run queue, or shared-address-space scheduling.
+
+`make kernel-docs-check KERNEL_DOCS_LOAD=1` also exercises two browser
+edits while a background load runs. Run it with `KERNEL_CPUS=1` to exercise
+preemption and with `KERNEL_CPUS=2` to exercise pinned concurrency.
+Combine `KERNEL_DOCS_SHARED=1` with `KERNEL_DOCS_LOAD=1` to run background
+Docs alongside two CPU jobs and a foreground ping.

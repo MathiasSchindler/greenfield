@@ -1,0 +1,150 @@
+#include "acpi.h"
+
+const UefiMemory *uefi_memory_at(const UefiBoot *boot, usize offset) {
+    return (const UefiMemory *)(boot->map + offset);
+}
+
+static const u8 *acpi_range(const UefiBoot *boot, u64 address, usize size) {
+    if (!address || address >= (1ull << 47) || !size) return 0;
+    for (usize i = 0; i < boot->map_size; i += boot->descriptor_size) {
+        const UefiMemory *m = uefi_memory_at(boot, i);
+        if (m->type != UEFI_ACPI_RECLAIM && m->type != UEFI_ACPI_NVS) continue;
+        if (address < m->physical || m->pages > ((u64)-1 >> 12)) continue;
+        u64 offset = address - m->physical, bytes = m->pages << 12;
+        if (offset <= bytes && size <= bytes - offset) return (const u8 *)(usize)address;
+    }
+    return 0;
+}
+
+static u32 le32(const u8 *p) {
+    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+
+static u64 le64(const u8 *p) { return le32(p) | (u64)le32(p + 4) << 32; }
+
+static bool sig(const u8 *p, const char *name, usize n) {
+    for (usize i = 0; i < n; i++) if (p[i] != (u8)name[i]) return false;
+    return true;
+}
+
+static bool checksum(const u8 *p, usize size) {
+    u8 sum = 0;
+    for (usize i = 0; i < size; i++) sum = (u8)(sum + p[i]);
+    return sum == 0;
+}
+
+static const u8 *sdt(const UefiBoot *boot, u64 address, usize *size) {
+    const u8 *p = acpi_range(boot, address, 36);
+    if (!p) return 0;
+    *size = le32(p + 4);
+    if (*size < 36 || *size > 1024 * 1024) return 0;
+    p = acpi_range(boot, address, *size);
+    return p && checksum(p, *size) ? p : 0;
+}
+
+static bool madt(const u8 *p, usize len, AcpiInfo *info) {
+    if (len < 44) return false;
+    for (usize at = 44; at < len;) {
+        if (len - at < 2) return false;
+        usize entry = p[at + 1];
+        if (entry < 2 || entry > len - at) return false;
+        switch (p[at]) {
+        case 0:
+            if (entry != 8) return false;
+            if (le32(p + at + 4) & 1) info->cpus++;
+            break;
+        case 1:
+            if (entry != 12) return false;
+            info->io_apics++;
+            break;
+        case 9:
+            if (entry != 16) return false;
+            if (le32(p + at + 8) & 1) info->cpus++;
+            break;
+        }
+        at += entry;
+    }
+    return info->cpus != 0;
+}
+
+static bool mcfg(const u8 *p, usize len, AcpiInfo *info) {
+    if (len < 60 || (len - 44) % 16) return false;
+    for (usize at = 44; at < len; at += 16) {
+        u64 base = le64(p + at);
+        u32 segment = (u32)p[at + 8] | (u32)p[at + 9] << 8;
+        u32 first = p[at + 10], last = p[at + 11];
+        if (!base || base % (1024 * 1024) || first > last ||
+            base > (1ull << 52) - ((u64)last + 1) * 1024 * 1024) return false;
+        if (segment) continue;
+        if (info->ecam.base) return false;
+        info->ecam = (PciEcam){base, first, last};
+    }
+    return info->ecam.base != 0;
+}
+
+static bool ivrs_units(const u8 *p, usize len, AcpiInfo *info) {
+    for (usize at = 48; at < len;) {
+        const u8 *block = p + at;
+        if (len - at < 4) return false;
+        usize length = (usize)block[2] | (usize)block[3] << 8;
+        if (length < 4 || length > len - at) return false;
+        at += length;
+        u8 type = block[0];
+        if (type >= 0x20 && type <= 0x22) {
+            if (length < 32) return false;
+            continue;
+        }
+        if (type != 0x10 && type != 0x11 && type != 0x40) return false;
+        if (length < (type == 0x10 ? 24u : 40u) || block[16] || block[17]) return false;
+        AmdIommu unit = {
+            .base = le64(block + 8),
+            .requester = (u16)(block[4] | (u16)block[5] << 8),
+            .capability = (u16)(block[6] | (u16)block[7] << 8),
+        };
+        if (!unit.base || unit.base % 16384 || unit.capability < 0x40 ||
+            unit.capability > 0xf4 || unit.capability % 4) return false;
+        u32 i = 0;
+        for (; i < info->iommu_count; i++) {
+            if (info->iommu[i].requester == unit.requester) {
+                if (info->iommu[i].base != unit.base || info->iommu[i].capability != unit.capability)
+                    return false;
+                break;
+            }
+            if (info->iommu[i].base == unit.base) return false;
+        }
+        if (i == info->iommu_count) {
+            if (i == sizeof info->iommu / sizeof info->iommu[0]) return false;
+            info->iommu[info->iommu_count++] = unit;
+        }
+    }
+    return info->iommu_count != 0;
+}
+
+bool acpi_discover(const UefiBoot *boot, AcpiInfo *info) {
+    const u8 *p = acpi_range(boot, boot->rsdp, 36);
+    if (!p || !sig(p, "RSD PTR ", 8) || p[15] < 2 || !checksum(p, 20)) return false;
+    usize len = le32(p + 20);
+    if (len < 36 || len > 4096) return false;
+    p = acpi_range(boot, boot->rsdp, len);
+    if (!p || !checksum(p, len)) return false;
+    p = sdt(boot, le64(p + 24), &len);
+    if (!p || !sig(p, "XSDT", 4) || (len - 36) % 8) return false;
+    for (usize i = 36; i < len; i += 8) {
+        u64 addr = le64(p + i);
+        const u8 *head = acpi_range(boot, addr, 36);
+        if (!head) continue;
+        bool is_madt = sig(head, "APIC", 4), is_mcfg = sig(head, "MCFG", 4);
+        bool is_ivrs = sig(head, "IVRS", 4);
+        if (!is_madt && !is_mcfg && !is_ivrs) continue;
+        usize size;
+        const u8 *table = sdt(boot, addr, &size);
+        if (is_ivrs) {
+            info->ivrs_valid = !info->ivrs_present && table && size >= 48;
+            info->ivrs_units_valid = info->ivrs_valid && ivrs_units(table, size, info);
+            info->ivrs_present = true;
+            continue;
+        }
+        if (!table || !(is_madt ? madt(table, size, info) : mcfg(table, size, info))) return false;
+    }
+    return info->cpus != 0 && info->ecam.base;
+}
