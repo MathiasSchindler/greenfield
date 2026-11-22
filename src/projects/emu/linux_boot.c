@@ -40,7 +40,7 @@ static void acpi_header(u8 *table, const char *signature, u32 length, u8 revisio
     memcpy(table + 28, "GRNF", 4);
 }
 
-void linux_apic_tables(X86 *x) {
+void linux_apic_tables(X86 *x, u8 cpus) {
     enum {
         TABLES = 0x9e000, ROOT = TABLES + 0x40, MADT = TABLES + 0x80,
         FADT = TABLES + 0x100, DSDT = TABLES + 0x240,
@@ -60,15 +60,22 @@ void linux_apic_tables(X86 *x) {
     little_put(root + 36, 8, MADT);
     little_put(root + 44, 8, FADT);
     acpi_checksum(root, 52, 9);
-    acpi_header(madt, "APIC", 64, 1);
+    u32 madt_length = 56u + 8u * cpus;
+    acpi_header(madt, "APIC", madt_length, 1);
     little_put(madt + 36, 4, 0xfee00000);
     little_put(madt + 40, 4, 1); // PC/AT-compatible dual PIC.
-    madt[45] = 8;
-    little_put(madt + 48, 4, 1); // Processor and local APIC ID zero, enabled.
-    madt[52] = 1;
-    madt[53] = 12;
-    little_put(madt + 56, 4, X86_IOAPIC_BASE);
-    acpi_checksum(madt, 64, 9);
+    for (u8 id = 0; id < cpus; id++) {
+        u8 *entry = madt + 44 + 8 * id;
+        entry[1] = 8;
+        entry[2] = entry[3] = id;
+        little_put(entry + 4, 4, 1);
+    }
+    u8 *router = madt + 44 + 8 * cpus;
+    router[0] = 1;
+    router[1] = 12;
+    router[2] = (u8)(cpus == 1 ? 0 : cpus);
+    little_put(router + 4, 4, X86_IOAPIC_BASE);
+    acpi_checksum(madt, madt_length, 9);
     acpi_header(fadt, "FACP", 276, 5);
     little_put(fadt + 40, 4, DSDT);
     little_put(fadt + 46, 2, 9); // SCI; the minimal board generates no ACPI runtime events.

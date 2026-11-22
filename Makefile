@@ -504,6 +504,7 @@ clean:
 	rm -f $(EMU_DIFF_IMAGE) $(BUILD)/emu_differential_guest.o $(EMU_BENCH_PAGES) $(BUILD)/emu_bench_pages.o
 	rm -f $(EMU_BENCH_REP) $(BUILD)/emu_bench_rep.o
 	rm -f $(EMU_SMALL_INITRD) $(BUILD)/emu_alpine_init $(BUILD)/emu_alpine_init.o
+	rm -f $(EMU_SMP_INITRD) $(BUILD)/emu_alpine_smp_bench $(BUILD)/emu_alpine_smp_bench.o
 	rm -f $(DOCS_SMOKE) $(DOCS_OBJECTS) $(DOCS_OBJECTS:.o=.d)
 	rm -f $(DOCS_SERVER) $(DOCS_SERVER_OBJECTS) $(DOCS_SERVER_OBJECTS:.o=.d) $(DOCS_WASM) $(DOCS_ASSETS)
 	rm -f $(DOCS_TEST) $(DOCS_TEST_WASM) $(DOCS_TEST_OBJECT) $(DOCS_TEST_OBJECT:.o=.d)

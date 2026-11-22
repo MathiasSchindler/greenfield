@@ -547,7 +547,7 @@ static void set_reg(X86 *x, u32 reg, u32 size, u64 value) {
 static bool cpuid(X86 *x) {
     u32 a = 0, b = 0, c = 0, d = 0;
     switch ((u32)x->gpr[X86_AX]) {
-    case 0: a = 7; b = 0x65657247; d = 0x6569666e; c = 0x4d56646c; break; // GreenfieldVM
+    case 0: a = x->cpu_count > 1 ? 0x0b : 7; b = 0x65657247; d = 0x6569666e; c = 0x4d56646c; break; // GreenfieldVM
     case 1:
         a = 0x600;
         c = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
@@ -560,6 +560,19 @@ static bool cpuid(X86 *x) {
         }
         break;
     case 7: if (!(u32)x->gpr[X86_CX]) b = 1; break; // FSGSBASE.
+    case 0x0b:
+        if (x->cpu_count > 1) {
+            u32 level = (u32)x->gpr[X86_CX];
+            c = (u8)level;
+            d = x->apic_id;
+            if (level == 0) { b = 1; c |= 1u << 8; }
+            if (level == 1) {
+                a = 32u - (u32)__builtin_clz((u32)x->cpu_count - 1);
+                b = x->cpu_count;
+                c |= 2u << 8;
+            }
+        }
+        break;
     case 0x80000000: a = 0x80000001; break;
     case 0x80000001:
         c = 1; // LAHF/SAHF in long mode.
@@ -878,8 +891,13 @@ static bool jump(Decode *d, u64 target) {
 }
 
 static bool relative(Decode *d, u32 size, bool taken) {
-    if (d->op16 && size != 1) return unsupported(d->x, "16-bit branch");
+    if (!d->x->bootstrap16 && d->op16 && size != 1) return unsupported(d->x, "16-bit branch");
     u64 displacement = sign_extend(take(d, size), size);
+    if (d->x->bootstrap16 && size != 4 && taken && d->x->stop == X86_RUNNING) {
+        u32 base = (u32)d->x->seg[X86_CS] << 4;
+        d->next = base + (u16)(d->next + displacement - base);
+        return true;
+    }
     return d->x->stop == X86_RUNNING && (!taken || jump(d, d->next + displacement));
 }
 
@@ -2644,7 +2662,7 @@ static bool two_byte(Decode *d, u32 size) {
         if (condition(x, op & 15)) write_reg(d, m.reg, size, value);
         return true;
     }
-    if (op >= 0x80 && op <= 0x8f) return relative(d, 4, condition(x, op & 15));
+    if (op >= 0x80 && op <= 0x8f) return relative(d, x->bootstrap16 ? size : 4, condition(x, op & 15));
     if (op >= 0x90 && op <= 0x9f) {
         ModRM m = modrm(d);
         return operand_write(d, m.operand, 1, condition(x, op & 15));
@@ -2657,6 +2675,7 @@ static bool two_byte(Decode *d, u32 size) {
         return true;
     }
     switch (op) {
+    case 0x09: return privileged(x); // WBINVD: guest RAM has no write-back data cache.
     case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x17: case 0x28: case 0x29: case 0x2b:
     case 0x54: case 0x55: case 0x56: case 0x57: case 0x6f: case 0x7f: case 0xdb: case 0xdf:
     case 0xe7: case 0xeb: case 0xef: case 0xf0:
@@ -2830,6 +2849,22 @@ static bool two_byte(Decode *d, u32 size) {
     case 0x0b: return ud(x, "UD2");
     default: return unsupported(x, "two-byte opcode");
     }
+}
+
+static u64 ap_stack_base(const X86 *x) { return (u32)x->seg[X86_SS] << 4; }
+
+static bool ap_push(X86 *x, u32 size, u64 value) {
+    u16 sp = (u16)(x->gpr[X86_SP] - size);
+    if (!mem_write(x, ap_stack_base(x) + sp, size, value)) return false;
+    set_reg(x, X86_SP, 2, sp);
+    return true;
+}
+
+static bool ap_pop(X86 *x, u32 size, u64 *value) {
+    u16 sp = (u16)x->gpr[X86_SP];
+    if (!mem_read(x, ap_stack_base(x) + sp, size, READ, value)) return false;
+    set_reg(x, X86_SP, 2, sp + size);
+    return true;
 }
 
 static bool push(X86 *x, u64 value) {
@@ -3020,10 +3055,17 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
         return true;
     }
     if (op >= 0x50 && op <= 0x57) {
+        if (x->bootstrap16) return ap_push(x, size, x->gpr[op - 0x50u]);
         if (d->op16) return unsupported(x, "16-bit push");
         return push(x, x->gpr[op - 0x50u + ext]);
     }
     if (op >= 0x58 && op <= 0x5f) {
+        if (x->bootstrap16) {
+            u64 value;
+            if (!ap_pop(x, size, &value)) return false;
+            set_reg(x, op - 0x58u, size, value);
+            return true;
+        }
         if (d->op16) return unsupported(x, "16-bit pop");
         u32 width = x->mode64 ? 8u : 4u;
         u64 value;
@@ -3081,6 +3123,14 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
             (((x->flags & (SF | ZF | AF | PF | CF)) | 2) << 8);
         return true;
     case 0x9c: case 0x9d: {
+        if (x->bootstrap16) {
+            if (op == 0x9c) return ap_push(x, size, x->flags & ~(RF | VM));
+            u64 flags;
+            if (!ap_pop(x, size, &flags)) return false;
+            u64 mask = mask_for(size) & (RFLAGS_MASK & ~(RF | VM));
+            x->flags = (x->flags & ~mask) | (flags & mask) | 2;
+            return true;
+        }
         if (d->op16) return unsupported(x, "16-bit PUSHF/POPF");
         if (op == 0x9c) return push(x, x->flags & ~(RF | VM));
         u32 width = x->mode64 ? 8u : 4u;
@@ -3117,6 +3167,11 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
         return true;
     }
     case 0x68: case 0x6a: {
+        if (x->bootstrap16) {
+            u32 n = op == 0x68 ? size : 1;
+            u64 value = sign_extend(take(d, n), n);
+            return x->stop == X86_RUNNING && ap_push(x, size, value);
+        }
         if (d->op16) return unsupported(x, "16-bit push");
         u32 n = op == 0x6a ? 1u : 4u;
         u64 value = sign_extend(take(d, n), n);
@@ -3236,7 +3291,7 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
                 if (m.group == X86_SS) x->irq_shadow = -2;
                 return true;
             }
-            if (m.group >= X86_FS) return unsupported(x, "non-null FS or GS selector");
+            if (x->mode64 && m.group >= X86_FS) return unsupported(x, "non-null FS or GS selector");
             if (!descriptor(x, (u16)a, x->cpl, &desc)) return false;
             if ((desc & (0x0aull << 40)) != (0x02ull << 40))
                 return fault(x, "segment must be writable data", a);
@@ -3253,6 +3308,12 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
         return true;
     }
     case 0xc3: {
+        if (x->bootstrap16) {
+            u64 target;
+            if (!ap_pop(x, size, &target)) return false;
+            d->next = ((u32)x->seg[X86_CS] << 4) + target;
+            return true;
+        }
         if (d->op16) return unsupported(x, "16-bit return");
         u32 width = x->mode64 ? 8u : 4u;
         u64 target;
@@ -3285,16 +3346,27 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
     }
     case 0xe3: return relative(d, 1, !read_reg(d, X86_CX, address_size(d)));
     case 0xe8: {
+        if (x->bootstrap16) {
+            u32 base = (u32)x->seg[X86_CS] << 4;
+            u64 start = d->next + size;
+            return relative(d, size, true) && ap_push(x, size, start - base);
+        }
         u64 start = d->next;
         return relative(d, 4, true) && push(x, start + 4);
     }
-    case 0xe9: case 0xeb: return relative(d, op == 0xe9 ? 4u : 1u, true);
+    case 0xe9: case 0xeb: return relative(d, op == 0xe9 ? (x->bootstrap16 ? size : 4u) : 1u, true);
     case 0xea: {
-        if (x->mode64 || (x->bootstrap16 && !(x->cr0 & PE))) return unsupported(x, "far jump encoding");
+        if (x->mode64) return unsupported(x, "far jump encoding");
         u64 target = take(d, size);
         u16 selector = (u16)take(d, 2);
         u64 desc;
-        if (x->stop != X86_RUNNING || !descriptor(x, selector, 0, &desc)) return false;
+        if (x->stop != X86_RUNNING) return false;
+        if (x->bootstrap16 && !(x->cr0 & PE)) {
+            x->seg[X86_CS] = selector;
+            d->next = ((u32)selector << 4) + target;
+            return true;
+        }
+        if (!descriptor(x, selector, 0, &desc)) return false;
         if (x->bootstrap16 && !(x->efer & LMA) && ((desc >> 53) & 3) == 2 && (desc & (8ull << 40)) &&
             !(desc & 0xff0000ffffff0000ull) && (desc & 0x008f00000000ffffull) == 0x008f00000000ffffull) {
             x->bootstrap16 = false;
@@ -3393,6 +3465,58 @@ static u8 decode_head(Decode *d) {
     }
     return op;
 }
+
+#ifdef __APPLE__
+static bool register_form(const X86 *x, u8 *rex, u8 *op, u32 *head) {
+    const X86PageMemo *code = &x->code_page;
+    u32 offset = (u32)(x->rip & PAGE_MASK);
+    if (!code->watch_end || code->linear != (x->rip & ~PAGE_MASK) || offset > 4096 - 15) return false;
+    const u8 *p = x->ram + code->physical + offset;
+    u8 prefix = p[0] >= 0x40 && p[0] <= 0x4f ? p[0] : 0;
+    u32 n = 1u + (prefix != 0);
+    u8 opcode = p[n - 1], modrm_byte = p[n];
+    bool branch = (opcode >= 0x70 && opcode <= 0x7f) || opcode == 0xeb || opcode == 0xe9;
+    bool valid = branch || (opcode >= 0xb0 && opcode <= 0xbf) || opcode == 0x90;
+    if (opcode <= 0x3d && (opcode & 7) <= 5) valid = (opcode & 7) >= 4 || modrm_byte >= 0xc0;
+    if (opcode == 0x80 || opcode == 0x81 || opcode == 0x83 ||
+        (opcode >= 0x88 && opcode <= 0x8b) || opcode == 0x84 || opcode == 0x85) valid = modrm_byte >= 0xc0;
+    if (opcode == 0xfe || opcode == 0xff) valid = modrm_byte >= 0xc0 && modrm_byte < 0xd0;
+    if (!valid) return false;
+    if (branch) {
+        u32 size = opcode == 0xe9 ? 4u : 1u;
+        if (!canonical(x->rip + n + size + sign_extend(little_get(p + n, size), size))) return false;
+    }
+    *rex = prefix;
+    *op = opcode;
+    *head = n;
+    return true;
+}
+
+bool x86_register_candidate(const X86 *x) {
+    u8 rex, op;
+    u32 head;
+    return x->mode64 && x->cpl == 3 && x->stop == X86_RUNNING && !x->wait_sipi &&
+        !x->irq_shadow && !x->in_repeat && !(x->flags & (RF | TF)) && !(x->dr[7] & 0xff) &&
+        register_form(x, &rex, &op, &head);
+}
+
+u32 x86_run_registers(X86 *x, u32 quota) {
+    for (u32 count = 0; count < quota; count++) {
+        u8 rex, op;
+        u32 head;
+        if (!register_form(x, &rex, &op, &head)) return count;
+        u32 offset = (u32)(x->rip & PAGE_MASK) + head;
+        Decode d = {.x = x, .next = x->rip + head, .length = head, .rex = rex,
+            .fetch_physical = x->code_page.physical + offset, .fetch_left = 4096 - offset};
+        x->opcode = op;
+        if (!execute(&d, op, 1)) die("emu: register worker violated its instruction contract");
+        x->rip = d.next;
+        x->ticks++;
+        x->retired++;
+    }
+    return quota;
+}
+#endif
 
 X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
     if (x->stop != X86_RUNNING) return x->stop;

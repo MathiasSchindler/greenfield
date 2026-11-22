@@ -147,7 +147,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]"
         " [--ram-mib COUNT] [--initrd FILE] [--cmdline TEXT] [--until-serial TEXT]"
         " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE] [--apic] [--rtc-host]"
-        " [--net-local PORT --net-peer PORT] [--cpus COUNT]");
+        " [--net-local PORT --net-peer PORT] [--cpus COUNT] [--host-workers]");
     u64 target, budget = 1000000;
     u64 trace = 0, handoff = 0, handoff_ns = 0;
     const u64 *until = 0;
@@ -155,10 +155,15 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     usize ram_mib = 0;
     u16 net_local = 0, net_peer = 0;
     u8 cpu_count = 1;
-    bool have_cpu_count = false;
+    bool have_cpu_count = false, host_workers = false;
     u64 pit_goal = 0;
     bool have_budget = false, stdin_mode = false, vga = false, timed = false, apic = false, rtc_host = false;
     for (int i = 2; i < argc; i++) {
+        if (text_equal(argv[i], "--host-workers")) {
+            if (host_workers) die("emu: duplicate --host-workers");
+            host_workers = true;
+            continue;
+        }
         if (text_equal(argv[i], "--stdin")) {
             if (stdin_mode || input) die("emu: duplicate --stdin or --serial-input");
             stdin_mode = true;
@@ -226,6 +231,10 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if (!serial_mark_size || serial_mark_size > SERIAL_MARK_MAX) die("emu: serial marker must be 1..128 bytes");
     }
     if (timed && until) die("emu: --time-handoff requires a serial checkpoint or a full run");
+    if (host_workers && cpu_count != 2) die("emu: --host-workers requires --cpus 2");
+#ifndef __APPLE__
+    if (host_workers) die("emu: --host-workers is currently available only on macOS");
+#endif
     if ((net_local == 0) != (net_peer == 0) || (net_local && net_local == net_peer))
         die("emu: --net-local and --net-peer require two distinct UDP ports");
     u64 load_started = timed ? time_ns() : 0;
@@ -234,9 +243,9 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     Io *io = io_create(files, 1);
     Image image = read_image(files, io, argv[1], IMAGE_MAX), initrd = {0}, disk = {0};
     bool is_linux = linux_bzimage(image.data, image.size);
-    if (is_linux && cpu_count > 1) die("emu: SMP boot is currently supported only with Multiboot guests");
+    if (is_linux && cpu_count > 1 && !apic) die("emu: Linux SMP requires --apic");
     if (!have_budget) {
-        if (is_linux) budget = 1500000000;
+        if (is_linux) budget = cpu_count > 1 ? 12000000000ull : 1500000000;
         else if (cpu_count > 1) budget = 100000000;
     }
     if (!is_linux && (initrd_path || command || apic)) die("emu: --initrd, --cmdline and --apic require a Linux bzImage");
@@ -261,11 +270,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         elf ? multiboot2_load(cpus, ram, ram_size, image.data, image.size) :
         multiboot_load(cpus, ram, ram_size, image.data, image.size);
     if (error) die(error);
-    if (apic) linux_apic_tables(cpus);
+    if (apic) linux_apic_tables(cpus, cpu_count);
     arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
     Pc pc;
     pc_init_cpus(&pc, cpus, cpu_count);
+#ifdef __APPLE__
+    if (host_workers) pc_start_workers(&pc, ctx);
+#endif
     i64 net_socket = -1;
     if (net_local) pc_attach_udp(&pc, net_local, net_peer, &net_socket);
     pc.acpi_power = apic;
@@ -368,6 +380,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     bool ok = completed && (!timed || handed_off) && (state == X86_REACHED || (!until && !serial_mark &&
         ((state == X86_HALTED && !is_linux && !input && !stdin_mode) || (state == X86_EXITED && pc.exit_code == 0x10))));
     const X86 *report = pc.last;
+#ifdef __APPLE__
+    if (host_workers) {
+        Out stats = {0};
+        out_text(&stats, "host-worker rounds="); out_u64(&stats, pc.worker_rounds);
+        out_text(&stats, " steps="); out_u64(&stats, pc.worker_steps);
+        out_char(&stats, '\n'); out_flush(&stats, 2);
+    }
+#endif
     if (trace) trace_cpu(report, &pc, steps);
     if (timed) {
         if (handed_off) timing("kernel-after-handoff", time_ns() - handoff_ns);

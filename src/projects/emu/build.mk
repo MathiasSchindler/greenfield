@@ -1,6 +1,6 @@
 .PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-	emu-alpine-platform-check emu-net-check emu-differential-check emu-smp-check
+	emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-differential-check emu-smp-check emu-smp-bench
 
 ifeq ($(LTO),0)
 EMU_DIR := src/projects/emu
@@ -13,6 +13,7 @@ EMU_BENCH_PAGES := $(BUILD)/emu_bench_pages.bin
 EMU_BENCH_REP := $(BUILD)/emu_bench_rep.bin
 EMU_DIFF_IMAGE := $(BUILD)/emu_differential_guest.bin
 EMU_SMALL_INITRD := $(BUILD)/emu_alpine_init.cpio
+EMU_SMP_INITRD := $(BUILD)/emu_alpine_smp_bench.cpio
 
 $(BUILD)/emu_%.o: $(EMU_DIR)/%.c $(EMU_DIR)/x86.h $(EMU_DIR)/pc.h $(HEADERS) $(EMU_DIR)/build.mk Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -30,6 +31,15 @@ $(BUILD)/emu_alpine_init: $(BUILD)/emu_alpine_init.o
 	$(LD) -m elf_x86_64 -static --no-undefined -z noexecstack -e _start $< -o $@
 
 $(EMU_SMALL_INITRD): $(BUILD)/emu_alpine_init $(EMU_DIR)/tests/make-initramfs.mjs
+	node $(EMU_DIR)/tests/make-initramfs.mjs "$<" "$@"
+
+$(BUILD)/emu_alpine_smp_bench.o: $(EMU_DIR)/tests/alpine-smp-bench.S | $(BUILD)
+	$(CC) --target=x86_64-unknown-linux-gnu -c $< -o $@
+
+$(BUILD)/emu_alpine_smp_bench: $(BUILD)/emu_alpine_smp_bench.o
+	$(LD) -m elf_x86_64 -static --no-undefined -z noexecstack -e _start $< -o $@
+
+$(EMU_SMP_INITRD): $(BUILD)/emu_alpine_smp_bench $(EMU_DIR)/tests/make-initramfs.mjs
 	node $(EMU_DIR)/tests/make-initramfs.mjs "$<" "$@"
 
 $(BUILD)/emu_mini_guest.o: $(EMU_DIR)/tests/mini-guest.S | $(BUILD)
@@ -111,12 +121,19 @@ emu-alpine-login-check: emu
 	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" --login
 emu-alpine-platform-check: emu
 	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" --platform
+emu-alpine-smp-check: emu
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" --platform 4
+EMU_SMP_RUNS ?= 3
+EMU_SMP_HOST_WORKERS ?= 0
+emu-smp-bench: emu $(EMU_SMP_INITRD)
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
+		--smp-bench "$(EMU_SMP_INITRD)" "$(EMU_SMP_RUNS)" "$(EMU_SMP_HOST_WORKERS)"
 emu-alpine-bench: emu
 	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
 		--bench "$(EMU_ALPINE_RUNS)" $(if $(EMU_BASELINE),"$(EMU_BASELINE)")
 else
 emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-emu-alpine-platform-check emu-net-check emu-differential-check emu-smp-check:
+emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-differential-check emu-smp-check emu-smp-bench:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif

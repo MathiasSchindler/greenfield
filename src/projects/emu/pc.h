@@ -59,6 +59,10 @@ typedef struct Pc {
     X86 *cpu, *running, *last;
     u64 ticks;
     u8 cpu_count, next_cpu;
+#ifdef __APPLE__
+    Ctx *worker_context;
+    u64 worker_rounds, worker_steps, worker_retry_at;
+#endif
     Uart uart;
     Pic pic[2];
     Pit pit;
@@ -87,6 +91,9 @@ u64 pc_now(const Pc *pc);
 void pc_advance(Pc *pc, u64 ticks);
 u64 pc_apic_wake(const Pc *pc);
 bool pc_cpu_wake_pending(const Pc *pc);
+#ifdef __APPLE__
+void pc_start_workers(Pc *pc, Ctx *ctx);
+#endif
 bool pc_irq_unmasked(const Pc *pc, u32 irq);
 void pc_raise(Pc *pc, u32 irq);
 void pc_irq_line(Pc *pc, u32 irq, bool asserted);

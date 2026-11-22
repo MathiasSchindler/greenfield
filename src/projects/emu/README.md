@@ -14,6 +14,8 @@ From the repository root, with the usual Greenfield build tools:
 make emu           # build and audit the interpreter
 make emu-check     # CPU and loader checks, real shell commands, and a standalone guest
 make emu-smp-check # unmodified Greenfield boots with two, three and four vCPUs
+make emu-alpine-smp-check # stock Alpine brings 4 vCPUs online and shuts down
+make emu-smp-bench # fixed Linux userspace work on 1, 2 and 4 guest CPUs
 make emu-fixture   # build and copy the standalone guest to data/emu/mini-guest.bin
 make emu-bench     # host launch-to-prompt and sustained guest execution
 make emu-differential-check  # run the same CPU probe in the emulator and QEMU
@@ -150,17 +152,19 @@ Nested fault escalation, compatibility-mode `SYSRET` and firmware are not
 implemented.
 This is a development tool, not an isolation boundary for untrusted guests.
 
-### Multiboot SMP
+### Guest SMP
 
 Pass `--cpus COUNT` to select 1 to 4 virtual CPUs (default 1). The
 unmodified Greenfield Multiboot kernel discovers the count through
 fw_cfg, starts the secondary CPUs with xAPIC INIT/SIPI, and runs its
 16-bit to 32-bit to 64-bit trampoline. Multiboot SMP gets a default
 100-million-step machine budget; set `--max-steps` for longer workloads.
-For example:
+Linux SMP requires `--apic` to publish the processor IDs in the MADT and
+gets a 12-billion-step default budget. For example:
 
 ```sh
 build/macos/aarch64/release/emu build/kernel/x86_64/kernel.bin --cpus 4 --stdin
+make emu-alpine-smp-check
 ```
 
 `make emu-smp-check` requires Greenfield's SMP self-check, ring-3 `probe`
@@ -168,14 +172,52 @@ jobs on the expected secondary CPUs, clean exit, delayed serial input,
 and shell progress while a background CPU job runs.
 The CPU unit tests separately verify a fixed IPI waking a halted peer
 and page-table changes becoming visible after a peer store or DMA write.
+`make emu-alpine-smp-check` verifies all four CPUs in the kernel log and
+the guest's online CPU list, plus the interactive platform and S5 tests.
 
 The vCPUs share RAM, devices and a deterministic clock. One host thread
 rotates through runnable CPUs in slices of up to 256 guest steps and
 checks device and APIC deadlines at boundaries. Each CPU has its own
 registers, LAPIC and translation caches. Peer writes invalidate watched
 page-table entries; REP strings use the scalar path in SMP mode. This
-models stronger memory ordering than hardware and does not provide host
-parallelism, general real-mode execution, or Linux SMP.
+models stronger memory ordering than hardware and does not provide
+general real-mode execution.
+
+The virtual TSC is shared by every vCPU. Linux's generic CPU path does
+not use the topology leaf for the custom `GreenfieldVM` vendor, so it can
+classify the vCPUs as separate packages and distrust the TSC. The Linux
+SMP checks and benchmark explicitly pass `tsc=reliable`; the emulator
+does not rewrite the command line or claim to be a hardware vendor.
+
+`make emu-smp-bench` boots the same Alpine kernel and runs a fixed-size
+userspace workload with one worker pinned to each online guest CPU. It
+checks the affinity and results for both register arithmetic and writes
+to private tables. Boot and work timings are reported separately, with
+three rotated samples by default (`EMU_SMP_RUNS` overrides the count).
+
+#### Experimental host workers
+
+On macOS ARM64, `--cpus 2 --host-workers` uses the existing `par_for`
+executor to run independent, register-only ring-3 instruction sequences
+concurrently. `WORKERS=2` limits the executor to two host threads,
+including the machine owner. The owner still executes memory operations,
+DMA, MMIO, syscalls, and privileged code serially. Workers fetch
+instructions only from already-validated RAM pages. Both chunks finish
+before the owner services devices or timers and accounts for their steps
+in the shared virtual clock. This mode is off by default and is not a
+general concurrent implementation of x86 shared memory.
+
+Use `make emu-smp-bench EMU_SMP_HOST_WORKERS=1` to include the worker
+configuration in the benchmark. The harness requires both verified
+worker results and a nonzero count of host-worker steps.
+
+In a three-round macOS ARM64 comparison, the fixed work took 1.27 s,
+1.33 s, and 1.47 s with one, two, and four guest CPUs on one host thread.
+With two guest CPUs, a separate three-pair run of the same release binary
+measured 1.338 s without host workers and 0.961 s with them (28% less
+time). Median host launch-to-result changed from 19.83 s to 19.32 s.
+This is a synthetic workload, not a general speedup for boot or
+memory-heavy applications.
 
 ### PIT and keyboard scripts
 

@@ -1,4 +1,7 @@
 #include "pc.h"
+#ifdef __APPLE__
+#include "threading.h"
+#endif
 
 enum { COM1 = 0x3f8, FW_SELECT = 0x510, FW_DATA = 0x511, DEBUG_EXIT = 0xf4 };
 enum { PCI_ADDRESS = 0xcf8, PCI_DATA = 0xcfc };
@@ -575,6 +578,7 @@ static void bind_cpu(Pc *pc, X86 *cpu, u8 id) {
     cpu->mmio = pc->cpu->mmio;
     cpu->mmio_base = pc->cpu->mmio_base;
     cpu->mmio_size = pc->cpu->mmio_size;
+    cpu->apic.advertised = pc->cpu->apic.advertised;
     cpu->cpu_count = pc->cpu_count;
     cpu->apic_id = id;
     if (pc->cpu_count > 1) {
@@ -627,6 +631,7 @@ void pc_init_cpus(Pc *pc, X86 *cpu, u8 count) {
         .rtc.bytes = {[RTC_A] = 0x26, [RTC_B] = 2, [0x15] = 0x7f, [0x16] = 2},
         .vga = {.palette_mask = 0xff, .misc = 0x67}};
     bind_cpu(pc, cpu, 0);
+    if (cpu->apic.advertised && count > 1) pc->io_id = (u32)count << 24;
     for (u8 id = 1; id < count; id++) reset_ap(pc, id);
     for (u32 irq = 0; irq < IOAPIC_PINS; irq++) pc->redirection[irq] = 0x10000;
 }
@@ -658,8 +663,59 @@ bool pc_cpu_wake_pending(const Pc *pc) {
     return false;
 }
 
+#ifdef __APPLE__
+enum { WORKER_QUOTA = 16384, WORKER_MIN_QUOTA = 512 };
+
+typedef struct RegisterJob {
+    X86 *cpus;
+    u32 quota, used[2], worker[2];
+} RegisterJob;
+
+static bool run_register_pair(void *arg, usize begin, usize end, Ctx *ctx) {
+    RegisterJob *job = arg;
+    for (usize i = begin; i < end; i++) {
+        job->used[i] = x86_run_registers(&job->cpus[i], job->quota);
+        job->worker[i] = ctx->worker;
+    }
+    return true;
+}
+
+void pc_start_workers(Pc *pc, Ctx *ctx) {
+    if (pc->cpu_count != 2 || pc->worker_context) die("emu: host workers require exactly two vCPUs");
+    executor_start();
+    if (executor_width() < 2) die("emu: --host-workers requires at least two executor threads");
+    pc->worker_context = ctx;
+}
+
+static bool register_epoch(Pc *pc, u64 budget) {
+    if (!pc->worker_context || pc->ticks < pc->worker_retry_at || budget < 2 * WORKER_MIN_QUOTA ||
+        !x86_register_candidate(&pc->cpu[0]) || !x86_register_candidate(&pc->cpu[1]) ||
+        pc_cpu_wake_pending(pc)) return false;
+    u64 deadline = min_size(pc->cpu[0].event_at, pc->cpu[1].event_at);
+    if (deadline <= pc->ticks) return false;
+    u32 quota = (u32)min_size(min_size(budget, deadline - pc->ticks) / 2, WORKER_QUOTA);
+    if (quota < WORKER_MIN_QUOTA) return false;
+    // Reserve both workers' ticks before publishing; neither can read the clock or change RAM.
+    RegisterJob job = {.cpus = pc->cpu, .quota = quota};
+    if (!par_for(pc->worker_context, 2, 1, run_register_pair, &job))
+        die("emu: register workers failed");
+    u32 used = job.used[0] + job.used[1];
+    if (job.worker[0] != job.worker[1]) {
+        pc->worker_rounds++;
+        pc->worker_steps += used;
+    }
+    pc_advance(pc, pc->ticks + used);
+    if (job.used[0] < WORKER_MIN_QUOTA || job.used[1] < WORKER_MIN_QUOTA)
+        pc->worker_retry_at = pc->ticks + 8 * PC_CPU_SLICE;
+    return true;
+}
+#endif
+
 X86Stop pc_run_cpus(Pc *pc, u64 budget, const u64 *until) {
     pc_tick(pc);
+#ifdef __APPLE__
+    if (!until && register_epoch(pc, budget)) return X86_LIMIT;
+#endif
     // A pending interrupt wakes its target even when all CPUs are halted.
     for (u8 offset = 0; offset < pc->cpu_count; offset++) {
         u8 id = (u8)((pc->next_cpu + offset) % pc->cpu_count);

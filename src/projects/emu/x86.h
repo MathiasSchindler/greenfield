@@ -100,6 +100,11 @@ typedef struct X86 {
 void x86_init(X86 *x, u8 *ram, usize size, u32 entry);
 // Once execution starts, use x86_dma_write for host-side guest RAM updates.
 X86Stop x86_run(X86 *x, u64 budget, const u64 *until);
+#ifdef __APPLE__
+// Only the owning worker may touch x, and no guest RAM may be written during the epoch.
+bool x86_register_candidate(const X86 *x);
+u32 x86_run_registers(X86 *x, u32 quota);
+#endif
 bool x86_irq_ready(const X86 *x);
 bool x86_deliver_irq(X86 *x, u8 vector);
 void x86_set_bus_deadline(X86 *x, u64 when);
@@ -113,7 +118,7 @@ const char *multiboot2_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, us
 bool linux_bzimage(const u8 *image, usize bytes);
 const char *linux_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize bytes,
                       const u8 *initrd, usize initrd_bytes, const char *command);
-void linux_apic_tables(X86 *x);
+void linux_apic_tables(X86 *x, u8 cpus);
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "emulator hosts are little endian");
 

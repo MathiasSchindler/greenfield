@@ -756,6 +756,102 @@ static void smp_shared_memory(Arena *a) {
     CHECK(little_get(ram + 0x6ed8, 8) == 0x400021);
 }
 
+static void ap_bootstrap_stack(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    static const u8 entry[] = {0x0f, 0x09, 0xea, 0x30, 0, 0, 6}; // wbinvd; ljmp 0x600:0x30
+    static const u8 code[] = {
+        0xb8, 0, 7,          // mov ax, 0x700
+        0x8e, 0xd0,          // mov ss, ax
+        0xbc, 0, 1,          // mov sp, 0x100
+        0xe8, 2, 0,          // call near
+        0xf4, 0x90,          // hlt; nop
+        0x9c, 0x5b,          // pushf; pop bx
+        0x66, 0x50,          // push eax
+        0x66, 0x5a,          // pop edx
+        0xc3,                // ret
+    };
+    memcpy(ram + 0x5000, entry, sizeof entry);
+    memcpy(ram + 0x6030, code, sizeof code);
+    X86 x;
+    x86_init(&x, ram, 0x8000, 0x5000);
+    x.bootstrap16 = true;
+    x.cr0 = 16;
+    x.seg[X86_CS] = 0x500;
+    x.gpr[X86_AX] = 0xbeef0000;
+    CHECK(x86_run(&x, 16, 0) == X86_HALTED);
+    CHECK(x.rip == 0x603c && x.seg[X86_CS] == 0x600 && x.seg[X86_SS] == 0x700);
+    CHECK(x.gpr[X86_SP] == 0x100 && x.gpr[X86_BX] == 2 && x.gpr[X86_DX] == 0xbeef0700);
+    CHECK(little_get(ram + 0x70fe, 2) == 0x3b);
+}
+
+static void smp_clock(Arena *a) {
+    u8 *ram = new_array(a, u8, 4096);
+    X86 *cpus = new_array(a, X86, 4);
+    static const u8 code[] = {0x0f, 0xa2, 0x0f, 0x31}; // cpuid; rdtsc
+    memcpy(ram, code, sizeof code);
+    x86_init(cpus, ram, 4096, 0);
+    Pc pc;
+    pc_init_cpus(&pc, cpus, 4);
+    for (u32 i = 0; i < 4; i++) {
+        X86 *cpu = &cpus[i];
+        cpu->wait_sipi = cpu->bootstrap16 = false;
+        cpu->gpr[X86_AX] = 0xb;
+        cpu->gpr[X86_CX] = 1;
+        CHECK(pc_run_cpus(&pc, 1, 0) == X86_LIMIT && pc.last == cpu);
+        CHECK(cpu->gpr[X86_AX] == 2 && cpu->gpr[X86_BX] == 4 &&
+            cpu->gpr[X86_CX] == 0x201 && cpu->gpr[X86_DX] == i);
+    }
+    for (u32 i = 0; i < 4; i++) {
+        CHECK(pc_run_cpus(&pc, 1, 0) == X86_LIMIT && pc.last == &cpus[i]);
+        CHECK(cpus[i].gpr[X86_AX] == 4 + i);
+    }
+}
+
+static void smp_locked_counter(Arena *a) {
+    u8 *ram = new_array(a, u8, 4096);
+    X86 *cpus = new_array(a, X86, 2);
+    static const u8 code[] = {0xf0, 0xff, 0x03, 0xff, 0xc9, 0x75, 0xf9, 0xf4}; // lock inc [ebx]; dec ecx; jnz; hlt
+    memcpy(ram, code, sizeof code);
+    x86_init(cpus, ram, 4096, 0);
+    Pc pc;
+    pc_init_cpus(&pc, cpus, 2);
+    cpus[1].wait_sipi = cpus[1].bootstrap16 = false;
+    cpus[1].cr0 = cpus[0].cr0;
+    for (u32 i = 0; i < 2; i++) {
+        cpus[i].gpr[X86_BX] = 0x200;
+        cpus[i].gpr[X86_CX] = 512;
+    }
+    X86Stop state = X86_LIMIT;
+    for (u32 i = 0; state == X86_LIMIT && i < 20; i++) state = pc_run_cpus(&pc, PC_CPU_SLICE, 0);
+    CHECK(state == X86_HALTED && little_get(ram + 0x200, 4) == 1024);
+    CHECK(cpus[0].retired == 1537 && cpus[1].retired == 1537 && pc_now(&pc) == 3074);
+}
+
+#ifdef __APPLE__
+static void worker_register_boundary(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    static const u8 code[] = {
+        0x90,                    // nop, to warm the validated execute mapping
+        0x83, 0xc0, 0x03,        // add eax, 3
+        0x89, 0x03,              // mov [rbx], eax
+        0x0f, 0x31,              // rdtsc
+    };
+    memcpy(ram + 0x5000, code, sizeof code);
+    X86 x;
+    paged(&x, ram);
+    const u32 tables[] = {0x1000, 0x2000, 0x3010, 0x4000, 0x4008};
+    for (u32 i = 0; i < sizeof tables / sizeof *tables; i++) ram[tables[i]] |= 4;
+    x.cpl = 3;
+    x.gpr[X86_BX] = 0x401000;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x86_register_candidate(&x));
+    CHECK(x86_run_registers(&x, 4) == 1 && x.ticks == 2 && x.retired == 2 && x.rip == 0x400004);
+    CHECK(!little_get(ram + 0x6000, 4) && !x86_register_candidate(&x));
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && little_get(ram + 0x6000, 4) == 3);
+    CHECK(!x86_register_candidate(&x));
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.gpr[X86_AX] == 3);
+}
+#endif
+
 static void divide(Arena *a) {
     u8 *ram = new_array(a, u8, 0x8000);
     X86 x;
@@ -1244,7 +1340,11 @@ static void (*const tests[])(Arena *) = {
     execution, arithmetic, paging, address_override, xmm_integer, xmm_scalar_double, simd_environment, x87_binary80,
     debug_exceptions, atomic_pair_faults,
     task_register, user_entry, repeat_bounds, repeat_bulk, string_compare,
-    interrupt_wake, timer_pic, apic_interrupts, smp_shared_memory, divide, atomics, segment_base,
+    interrupt_wake, timer_pic, apic_interrupts, smp_shared_memory, ap_bootstrap_stack, smp_clock, smp_locked_counter,
+#ifdef __APPLE__
+    worker_register_boundary,
+#endif
+    divide, atomics, segment_base,
     decoder_bounds, fetch_boundary, page_memo, decoded_coherence, large_page_bits, loader, elf_loader,
     linux_loader, legacy_ports, rtc_vga, readonly_disk, virtio_net_bounds,
 };
