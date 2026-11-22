@@ -9,6 +9,8 @@
 #define NE (1ull << 5)
 #define WP (1ull << 16)
 #define AM (1ull << 18)
+#define TSD (1ull << 2)
+#define DEBUG_EXT (1ull << 3)
 #define PSE (1ull << 4)
 #define PAE (1ull << 5)
 #define PGE (1ull << 7)
@@ -39,7 +41,8 @@
 #define RFLAGS_MASK 0x3f7fd5ull
 
 enum { READ, WRITE, FETCH };
-enum { DE = 0, UD = 6, NM = 7, GP = 13, PF_VECTOR = 14, ALIGN_CHECK = 17 };
+enum { DE = 0, DB = 1, UD = 6, NM = 7, GP = 13, PF_VECTOR = 14, ALIGN_CHECK = 17, XM = 19 };
+enum { DR_BD = 1u << 13, DR_BS = 1u << 14, DR_GD = 1u << 13 };
 
 static bool stop(X86 *x, X86Stop status, const char *why, u64 address) {
     if (x->stop == X86_RUNNING) {
@@ -154,9 +157,29 @@ static bool on_device(const X86 *x, u64 p) {
     return x->mmio_size && p >= x->mmio_base && p - x->mmio_base < x->mmio_size;
 }
 
+static bool on_ioapic(const X86 *x, u64 p) {
+    return x->ioapic_mmio && p >= X86_IOAPIC_BASE && p < X86_IOAPIC_BASE + 4096;
+}
+
 static bool ram_span(X86 *x, u64 p, u32 size, u64 address) {
     if (phys(x, p, size)) return true;
     return fault(x, "physical address outside RAM", address + (p < x->ram_size ? x->ram_size - p : 0));
+}
+
+static __attribute__((cold, noinline)) void record_watchpoint(X86 *x, u64 address, u32 size, u32 access) {
+    u64 control = x->dr[7];
+    for (u32 i = 0; i < 4; i++) {
+        u32 type = (u32)(control >> (16 + 4 * i)) & 3;
+        if (!(control & (3ull << (2 * i))) || (type != 3 && (type != 1 || access != WRITE))) continue;
+        static const u8 lengths[] = {1, 2, 8, 4};
+        u32 width = lengths[(control >> (18 + 4 * i)) & 3];
+        u64 base = x->dr[i] & ~(u64)(width - 1);
+        if (address >= base ? address - base < width : base - address < size) x->debug_hits |= (u8)(1u << i);
+    }
+}
+
+static inline __attribute__((always_inline)) void watch_data(X86 *x, u64 address, u32 size, u32 access) {
+    if (x->debug_data && access != FETCH) record_watchpoint(x, address, size, access);
 }
 
 static bool memory(X86 *x, u64 address, u32 size, u32 access, Memory *m) {
@@ -167,14 +190,17 @@ static bool memory(X86 *x, u64 address, u32 size, u32 access, Memory *m) {
     if (m->first < size && !translate(x, address + m->first, access, &m->tail)) return false;
     if (access != FETCH && x->cpl == 3 && (x->flags & AC) && (x->cr0 & AM) && address % size)
         return exception(x, ALIGN_CHECK, 0, "unaligned access with alignment checking enabled", address);
+    watch_data(x, address, size, access);
     if (on_apic(x, m->p)) {
         if (access == FETCH || size != 4 || m->first != size || (m->p & 15))
             return fault(x, "invalid xAPIC memory access width or alignment", address);
         m->mmio = true;
         return true;
     }
-    if (on_device(x, m->p)) {
-        if (access == FETCH || m->first != size || size > x->mmio_size - (m->p - x->mmio_base))
+    if (on_device(x, m->p) || on_ioapic(x, m->p)) {
+        u64 base = on_ioapic(x, m->p) ? X86_IOAPIC_BASE : x->mmio_base;
+        u32 span = on_ioapic(x, m->p) ? 4096 : x->mmio_size;
+        if (access == FETCH || m->first != size || size > span - (m->p - base))
             return fault(x, "invalid device memory access", address);
         m->mmio = true;
         return true;
@@ -183,29 +209,169 @@ static bool memory(X86 *x, u64 address, u32 size, u32 access, Memory *m) {
         (m->first == size || ram_span(x, m->tail, size - m->first, address + m->first));
 }
 
+static u32 apic_highest(const u32 bits[8]) {
+    for (u32 i = 8; i--;) if (bits[i]) return i * 32 + 31u - (u32)__builtin_clz(bits[i]);
+    return 0;
+}
+
+static bool apic_enabled(const X86Apic *a) { return (a->base_msr & LAPIC_ENABLE) && (a->spurious & 0x100); }
+static u32 apic_priority(const X86Apic *a) {
+    u32 active = apic_highest(a->isr) & 0xf0;
+    return (a->priority & 0xf0) >= active ? a->priority : active;
+}
+static void apic_refresh(X86Apic *a) {
+    a->ready = apic_enabled(a) && (apic_highest(a->irr) >> 4) > (apic_priority(a) >> 4);
+}
+
+void x86_apic_raise(X86 *x, u8 vector, bool level) {
+    X86Apic *a = &x->apic;
+    if (!apic_enabled(a) || vector < 16) return;
+    u32 bit = 1u << (vector & 31);
+    a->irr[vector >> 5] |= bit;
+    if (level) a->tmr[vector >> 5] |= bit;
+    else a->tmr[vector >> 5] &= ~bit;
+    apic_refresh(a);
+}
+
+bool x86_apic_deliver(X86 *x) {
+    X86Apic *a = &x->apic;
+    if (!a->ready) return false;
+    u32 vector = apic_highest(a->irr), bit = 1u << (vector & 31);
+    if (!x86_deliver_irq(x, (u8)vector)) return false;
+    a->irr[vector >> 5] &= ~bit;
+    a->isr[vector >> 5] |= bit;
+    a->delivered++;
+    apic_refresh(a);
+    return true;
+}
+
+static u32 apic_divisor(const X86Apic *a) {
+    u32 code = (a->timer_divide & 3) | ((a->timer_divide & 8) >> 1);
+    return 1u << ((code + 1) & 7);
+}
+
+static u64 apic_after(u64 now, u64 delta) { return delta < USIZE_MAX - now ? now + delta : USIZE_MAX; }
+static u32 apic_timer_mode(const X86Apic *a) { return (a->timer_lvt >> 17) & 3; }
+
+void x86_set_bus_deadline(X86 *x, u64 when) {
+    x->bus_deadline = when;
+    x->event_at = min_size(when, x->apic.timer_at);
+}
+
+static void apic_schedule(X86 *x, u64 when) {
+    x->apic.timer_at = when;
+    x->event_at = min_size(when, x->bus_deadline);
+}
+
+bool x86_apic_timer_unmasked(const X86 *x) {
+    return apic_enabled(&x->apic) && !(x->apic.timer_lvt & 0x10000) && (x->apic.timer_lvt & 0xff) >= 16 &&
+        ((x->apic.timer_lvt & 0xf0) > (apic_priority(&x->apic) & 0xf0));
+}
+
+void x86_apic_tick(X86 *x) {
+    X86Apic *a = &x->apic;
+    if (a->timer_at == USIZE_MAX || x->ticks < a->timer_at) return;
+    if (apic_timer_mode(a) == 1 && a->timer_initial) {
+        u64 period = (u64)a->timer_initial * apic_divisor(a);
+        apic_schedule(x, apic_after(x->ticks, period - (x->ticks - a->timer_at) % period));
+    } else {
+        apic_schedule(x, USIZE_MAX);
+        if (apic_timer_mode(a) == 2) a->tsc_deadline = 0;
+    }
+    if (!(a->timer_lvt & 0x10000) && apic_enabled(a) && (u8)a->timer_lvt >= 16) {
+        if (apic_timer_mode(a) == 2) a->deadline_raised++;
+        x86_apic_raise(x, (u8)a->timer_lvt, false);
+    }
+}
+
 static bool apic_access(X86 *x, u64 p, bool write, u64 *value) {
+    X86Apic *a = &x->apic;
+    u32 offset = (u32)(p - LAPIC_BASE), data = write ? (u32)*value : 0;
     u32 *reg, mask;
-    switch (p - LAPIC_BASE) {
-    case 0x20: // The only processor is the BSP, with APIC ID zero.
-    case 0x390: // Current count when the timer is stopped.
-        if (write) return stop(x, X86_UNSUPPORTED, "write to read-only xAPIC register", p);
-        *value = 0;
+    if (offset >= 0x100 && offset < 0x280 && !write) {
+        u32 word = (offset >> 4) & 7;
+        *value = offset < 0x180 ? a->isr[word] : offset < 0x200 ? a->tmr[word] : a->irr[word];
         return true;
-    case 0x80: reg = &x->apic.priority; mask = 0xff; break;
-    case 0xf0: reg = &x->apic.spurious; mask = 0x1ff; break;
-    case 0x320: reg = &x->apic.timer_lvt; mask = 0x100ff; break;
-    case 0x3e0: reg = &x->apic.timer_divide; mask = 0x0b; break;
+    }
+    switch (offset) {
+    case 0x20: // The only processor is the BSP, with APIC ID zero.
+    case 0x30: case 0xa0:
+        if (write) return stop(x, X86_UNSUPPORTED, "write to read-only xAPIC register", p);
+        *value = offset == 0x30 ? 0x00050014u : offset == 0xa0 ? apic_priority(a) : 0;
+        return true;
+    case 0x80: reg = &a->priority; mask = 0xff; break;
+    case 0xb0: {
+        if (!write) return stop(x, X86_UNSUPPORTED, "read from xAPIC EOI", p);
+        u32 vector = apic_highest(a->isr);
+        if (vector) {
+            u32 bit = 1u << (vector & 31);
+            a->isr[vector >> 5] &= ~bit;
+            if (a->tmr[vector >> 5] & bit) {
+                a->tmr[vector >> 5] &= ~bit;
+                if (x->apic_eoi) x->apic_eoi(x->bus, (u8)vector);
+            }
+        }
+        apic_refresh(a);
+        return true;
+    }
+    case 0xd0: reg = &a->logical; mask = 0xff000000u; break;
+    case 0xe0:
+        if (write) a->destination = data | 0x0fffffff;
+        else *value = a->destination;
+        return true;
+    case 0xf0: reg = &a->spurious; mask = 0x1ff; break;
+    case 0x280: if (!write) *value = 0; return true;
+    case 0x300:
+        if (!write) { *value = 0; return true; }
+        if ((data & 0x700) || (data & 0x800))
+            return stop(x, X86_UNSUPPORTED, "non-fixed or logical xAPIC IPI", p);
+        if (((data >> 18) & 3) != 3 && (((data >> 18) & 3) || a->icr_high == 0))
+            x86_apic_raise(x, (u8)data, false);
+        return true;
+    case 0x310: reg = &a->icr_high; mask = 0xff000000u; break;
+    case 0x320: {
+        if (!write) { *value = a->timer_lvt; return true; }
+        if ((data & ~0x700ffu) || ((data >> 17) & 3) == 3)
+            return stop(x, X86_UNSUPPORTED, "invalid local APIC timer mode", p);
+        u32 old_mode = apic_timer_mode(a);
+        a->timer_lvt = data & ~0x1000u;
+        if (old_mode != apic_timer_mode(a) && (old_mode == 2 || apic_timer_mode(a) == 2))
+            apic_schedule(x, apic_timer_mode(a) == 2 && a->tsc_deadline ? a->tsc_deadline : USIZE_MAX);
+        return true;
+    }
+    case 0x330: case 0x340: case 0x350: case 0x360: case 0x370:
+        reg = &a->lvt[(offset - 0x330) >> 4]; mask = 0x1a7ff; break;
+    case 0x3e0: reg = &a->timer_divide; mask = 0x0b; break;
     case 0x380:
-        if (write && *value) return stop(x, X86_UNSUPPORTED, "xAPIC timer is not implemented", p);
-        *value = 0;
+        if (apic_timer_mode(a) == 2) { if (!write) *value = 0; return true; }
+        if (write) {
+            a->timer_initial = data;
+            apic_schedule(x, data ? apic_after(x->ticks, (u64)data * apic_divisor(a)) : USIZE_MAX);
+        } else *value = a->timer_initial;
+        return true;
+    case 0x390:
+        if (write) return stop(x, X86_UNSUPPORTED, "write to xAPIC current count", p);
+        *value = a->timer_at == USIZE_MAX || a->timer_at <= x->ticks || apic_timer_mode(a) == 2 ? 0 :
+            (a->timer_at - x->ticks - 1) / apic_divisor(a) + 1;
         return true;
     default: return stop(x, X86_UNSUPPORTED, "unimplemented xAPIC register", p);
     }
     if (write) {
         if (*value & ~((u64)mask)) return stop(x, X86_UNSUPPORTED, "unimplemented xAPIC register bits", p);
         *reg = (u32)*value;
+        apic_refresh(a);
     } else *value = *reg;
     return true;
+}
+
+static bool mmio_access(X86 *x, u64 p, u32 size, bool write, u64 *value) {
+    if (on_ioapic(x, p)) {
+        if (x->ioapic_mmio(x->bus, (u32)(p - X86_IOAPIC_BASE), size, write, value)) return true;
+    } else if (on_device(x, p)) {
+        if (x->mmio(x->bus, (u32)(p - x->mmio_base), size, write, value)) return true;
+    } else return apic_access(x, p, write, value);
+    return stop(x, X86_UNSUPPORTED, write ? "unimplemented or invalid device MMIO write" :
+        "unimplemented or invalid device MMIO read", p);
 }
 
 static u64 cached_ram(X86 *x, u64 address, u32 size, bool write) {
@@ -225,17 +391,14 @@ static bool mem_read(X86 *x, u64 address, u32 size, u32 access, u64 *value) {
     if (access != FETCH) {
         u64 p = cached_ram(x, address, size, access == WRITE);
         if (p != USIZE_MAX) {
+            watch_data(x, address, size, access);
             *value = little_get(x->ram + p, size);
             return true;
         }
     }
     Memory m;
     if (!memory(x, address, size, access, &m)) return false;
-    if (m.mmio) {
-        if (!on_device(x, m.p)) return apic_access(x, m.p, false, value);
-        return x->mmio(x->bus, (u32)(m.p - x->mmio_base), size, false, value) ||
-            stop(x, X86_UNSUPPORTED, "unimplemented or invalid device MMIO read", m.p);
-    }
+    if (m.mmio) return mmio_access(x, m.p, size, false, value);
     *value = little_get(x->ram + m.p, m.first);
     if (m.first < size) *value |= little_get(x->ram + m.tail, size - m.first) << (m.first * 8);
     return true;
@@ -271,14 +434,10 @@ static void write_ram(X86 *x, Memory m, u32 size, u64 value) {
 
 static bool mem_write(X86 *x, u64 address, u32 size, u64 value) {
     u64 p = cached_ram(x, address, size, true);
-    if (p != USIZE_MAX) { ram_put(x, p, size, value); return true; }
+    if (p != USIZE_MAX) { watch_data(x, address, size, WRITE); ram_put(x, p, size, value); return true; }
     Memory m;
     if (!memory(x, address, size, WRITE, &m)) return false;
-    if (m.mmio) {
-        if (!on_device(x, m.p)) return apic_access(x, m.p, true, &value);
-        return x->mmio(x->bus, (u32)(m.p - x->mmio_base), size, true, &value) ||
-            stop(x, X86_UNSUPPORTED, "unimplemented or invalid device MMIO write", m.p);
-    }
+    if (m.mmio) return mmio_access(x, m.p, size, true, &value);
     write_ram(x, m, size, value);
     return true;
 }
@@ -289,7 +448,7 @@ typedef struct Decode {
     u64 next, fetch_physical;
     u32 length, fetch_left, extra_steps;
     u8 rex, segment, rep;
-    bool op16, addr32, lock, repeat;
+    bool op16, addr32, lock, repeat, suppress_debug;
 } Decode;
 
 static u32 address_size(const Decode *d) { return d->x->mode64 && !d->addr32 ? 8u : 4u; }
@@ -305,7 +464,7 @@ static bool fetch(Decode *d, u32 size, u64 *value) {
     }
     u64 p;
     if (!translate(x, at, FETCH, &p)) return false;
-    if (on_apic(x, p)) return fault(x, "instruction fetch from xAPIC", at);
+    if (on_apic(x, p) || on_ioapic(x, p) || on_device(x, p)) return fault(x, "instruction fetch from MMIO", at);
     if (!ram_span(x, p, size, at)) return false;
     // This translation is valid only during this instruction's decode.
     d->fetch_physical = p;
@@ -363,12 +522,17 @@ static bool cpuid(X86 *x) {
     case 0: a = 7; b = 0x65657247; d = 0x6569666e; c = 0x4d56646c; break; // GreenfieldVM
     case 1:
         a = 0x600;
+        c = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
         d = (1u << 0) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 15) |
             (1u << 24) | (1u << 25) | (1u << 26);
+        if (x->apic.advertised) { d |= 1u << 9; c |= 1u << 24; }
         break;
     case 7: if (!(u32)x->gpr[X86_CX]) b = 1; break; // FSGSBASE.
     case 0x80000000: a = 0x80000001; break;
-    case 0x80000001: d = (1u << 11) | (1u << 20) | (1u << 29); break; // SYSCALL, NX, long mode.
+    case 0x80000001:
+        c = 1; // LAHF/SAHF in long mode.
+        d = (1u << 11) | (1u << 20) | (1u << 27) | (1u << 29); // SYSCALL, NX, RDTSCP, long mode.
+        break;
     default: break;
     }
     set_reg(x, X86_AX, 4, a); set_reg(x, X86_BX, 4, b);
@@ -558,11 +722,26 @@ static bool exchange(Decode *d, ModRM m, u32 size, u8 op) {
     return true;
 }
 
-static bool cmpxchg8b(Decode *d) {
+static bool cmpxchg_pair(Decode *d) {
     X86 *x = d->x;
     ModRM m = modrm(d);
     if (x->stop != X86_RUNNING) return false;
-    if (m.group != 1 || m.operand.is_reg || (d->rex & 8)) return unsupported(x, "CMPXCHG8B encoding");
+    if (m.group != 1 || m.operand.is_reg) return unsupported(x, "CMPXCHG8B/16B encoding");
+    if (d->rex & 8) {
+        u64 address = linear(d, m.operand);
+        if (address & 15) return gp(x, "unaligned CMPXCHG16B", address);
+        Memory mem;
+        if (!memory(x, address, 16, WRITE, &mem)) return false;
+        if (mem.mmio) return fault(x, "CMPXCHG16B needs RAM", address);
+        u64 low = little_get(x->ram + mem.p, 8), high = little_get(x->ram + mem.p + 8, 8);
+        bool equal = low == x->gpr[X86_AX] && high == x->gpr[X86_DX];
+        ram_written(x, mem.p, 16);
+        little_put(x->ram + mem.p, 8, equal ? x->gpr[X86_BX] : low);
+        little_put(x->ram + mem.p + 8, 8, equal ? x->gpr[X86_CX] : high);
+        x->flags = (x->flags & ~ZF) | (equal ? ZF : 0);
+        if (!equal) { x->gpr[X86_AX] = low; x->gpr[X86_DX] = high; }
+        return true;
+    }
     u64 value, expected = (u32)x->gpr[X86_AX] | (u64)(u32)x->gpr[X86_DX] << 32;
     u64 replacement = (u32)x->gpr[X86_BX] | (u64)(u32)x->gpr[X86_CX] << 32;
     if (!operand_read_access(d, m.operand, 8, WRITE, &value) ||
@@ -669,7 +848,7 @@ bool x86_irq_ready(const X86 *x) {
     return (x->stop == X86_RUNNING || x->stop == X86_HALTED) && !x->irq_shadow && (x->flags & IF) != 0;
 }
 
-typedef enum X86Event { HARDWARE, SOFTWARE, EXCEPTION } X86Event;
+typedef enum X86Event { HARDWARE, SOFTWARE, EXCEPTION, DEBUG_TRAP } X86Event;
 
 static bool event_entry(X86 *x, u8 vector, u8 from, X86Event kind, u32 error) {
     u32 offset = (u32)vector * 16;
@@ -721,6 +900,7 @@ static bool event_entry(X86 *x, u8 vector, u8 from, X86Event kind, u32 error) {
 }
 
 static bool deliver_event(X86 *x, u8 vector, X86Event kind, u32 error) {
+    x->debug_data = false;
     x->stop = X86_RUNNING;
     x->why = 0;
     x->fault_pending = false;
@@ -755,6 +935,52 @@ static bool deliver_exception(X86 *x) {
     return false;
 }
 
+static bool debug_event(X86 *x, u32 status, bool trap) {
+    x->dr[6] |= status;
+    x->dr[7] &= ~(u64)DR_GD;
+    x->debug_data = false;
+    if (trap && x->mode64 && x->idt_limit >= 31) return deliver_event(x, DB, DEBUG_TRAP, 0);
+    (void)exception(x, DB, 0, trap ? "debug trap" : "debug fault", x->rip);
+    return !trap && deliver_exception(x);
+}
+
+static u32 instruction_breakpoints(const X86 *x) {
+    u64 control = x->dr[7];
+    u32 hits = 0;
+    for (u32 i = 0; i < 4; i++)
+        if ((control & (3ull << (2 * i))) && !(control & (3ull << (16 + 4 * i))) && x->dr[i] == x->rip)
+            hits |= 1u << i;
+    return hits;
+}
+
+enum { DEBUG_STEP = 1, DEBUG_WATCH = 2, DEBUG_DELIVERED = 4, DEBUG_STOP = 8 };
+
+static __attribute__((cold, noinline)) u32 debug_before(X86 *x) {
+    u64 flags = x->flags, control = x->dr[7];
+    x->flags &= ~RF;
+    u32 mode = flags & TF ? DEBUG_STEP : 0;
+    if (!(control & 0xff)) return mode;
+    if (!(flags & RF) && x->irq_shadow >= 0) {
+        u32 hits = instruction_breakpoints(x);
+        if (hits) return debug_event(x, hits, false) ? DEBUG_DELIVERED : DEBUG_STOP;
+    }
+    if (control & 0x55550000u) {
+        x->debug_data = true;
+        x->debug_hits = 0;
+        mode |= DEBUG_WATCH;
+    }
+    return mode;
+}
+
+static __attribute__((cold, noinline)) bool debug_after(X86 *x, u32 mode, bool suppress) {
+    u32 hits = mode & DEBUG_WATCH ? x->debug_hits : 0;
+    x->debug_data = false;
+    if (!(mode & DEBUG_STEP) && !hits) return true;
+    if (x->irq_shadow < 0 || suppress || (x->stop != X86_RUNNING && x->stop != X86_HALTED)) return true;
+    if (x->stop == X86_HALTED) x->stop = X86_RUNNING;
+    return debug_event(x, hits | (mode & DEBUG_STEP ? DR_BS : 0u), true);
+}
+
 static bool syscall_entry(Decode *d) {
     X86 *x = d->x;
     if (!x->mode64 || !(x->efer & 1)) return ud(x, "SYSCALL not enabled in long mode");
@@ -779,7 +1005,7 @@ static bool syscall_return(Decode *d) {
     u32 base = (u16)(x->star >> 48) & 0xfffcu;
     if (base > 0xffec) return gp(x, "invalid SYSRET segment fields", base);
     u64 flags = x->gpr[11];
-    if (flags & (IOPL | NT | TF)) return unsupported(x, "SYSRET flags");
+    if (flags & (IOPL | NT)) return unsupported(x, "SYSRET flags");
     if (!jump(d, x->gpr[X86_CX])) return false;
     x->seg[X86_CS] = (u16)(base + 16 + 3);
     x->seg[X86_SS] = (u16)(base + 8 + 3);
@@ -799,7 +1025,7 @@ static bool iret(Decode *d) {
     u16 cs = (u16)frame[1], ss = (u16)frame[4];
     u8 level = cs & 3;
     if (level != 0 && level != 3) return unsupported(x, "IRET to intermediate privilege");
-    if (frame[2] & (IOPL | NT | VM | TF)) return unsupported(x, "IRET flags");
+    if (frame[2] & (IOPL | NT | VM)) return unsupported(x, "IRET flags");
     u64 code, stack;
     if (!descriptor(x, cs, level, &code)) return false;
     if (!code64(code))
@@ -848,6 +1074,7 @@ static bool msr(X86 *x, bool write) {
     u64 *reg;
     switch (index) {
     case 0x1b: reg = &x->apic.base_msr; break;
+    case 0x6e0: reg = &x->apic.tsc_deadline; break;
     case 0x174: reg = &x->sysenter_cs; break;
     case 0x175: reg = &x->sysenter_sp; break;
     case 0x176: reg = &x->sysenter_ip; break;
@@ -859,6 +1086,7 @@ static bool msr(X86 *x, bool write) {
     case 0xc0000100: reg = &x->fs_base; break;
     case 0xc0000101: reg = &x->gs_base; break;
     case 0xc0000102: reg = &x->kernel_gs_base; break;
+    case 0xc0000103: reg = &x->tsc_aux; break;
     default: return gp(x, "unimplemented MSR index", index);
     }
     if (!write) {
@@ -867,6 +1095,7 @@ static bool msr(X86 *x, bool write) {
         return true;
     }
     u64 value = (u32)x->gpr[X86_AX] | ((u64)(u32)x->gpr[X86_DX] << 32);
+    if (reg == &x->tsc_aux && value >> 32) return gp(x, "reserved TSC_AUX bits", value);
     if (reg == &x->efer) {
         if (value & ~(1ull | LME | LMA | NXE)) return unsupported(x, "EFER bits");
         if ((x->cr0 & PG) && ((x->efer ^ value) & LME)) return gp(x, "EFER.LME changed with paging enabled", x->rip);
@@ -880,6 +1109,9 @@ static bool msr(X86 *x, bool write) {
         return gp(x, "noncanonical MSR address", value);
     }
     *reg = value;
+    if (reg == &x->apic.base_msr) apic_refresh(&x->apic);
+    if (reg == &x->apic.tsc_deadline && apic_timer_mode(&x->apic) == 2)
+        apic_schedule(x, value ? value : USIZE_MAX);
     return true;
 }
 
@@ -906,11 +1138,16 @@ static bool set_control(X86 *x, u32 reg, u64 value) {
         invalidate_pages(x);
         return true;
     case 4:
-        if (value & ~(PSE | PAE | PGE | OSFXSR | OSXMMEXCPT | FSGSBASE))
+        if (value & ~(TSD | DEBUG_EXT | PSE | PAE | PGE | OSFXSR | OSXMMEXCPT | FSGSBASE))
             return unsupported(x, "unimplemented CR4 control bits");
         if ((x->efer & LMA) && !(value & PAE)) return gp(x, "PAE disabled in long mode", x->rip);
         x->cr4 = value;
         invalidate_pages(x);
+        return true;
+    case 8:
+        if (value > 15) return gp(x, "reserved CR8 bits", value);
+        x->apic.priority = (u32)value << 4;
+        apic_refresh(&x->apic);
         return true;
     default: return unsupported(x, "control register");
     }
@@ -976,6 +1213,12 @@ static bool debug_register(Decode *d, bool write) {
     if (x->stop != X86_RUNNING || !privileged(x)) return false;
     if (!m.operand.is_reg) return unsupported(x, "non-register debug operand");
     if (m.reg >= 8) return ud(x, "invalid debug register");
+    if ((m.reg == 4 || m.reg == 5) && (x->cr4 & DEBUG_EXT)) return ud(x, "DR4/DR5 disabled by CR4.DE");
+    if (x->dr[7] & DR_GD) {
+        x->dr[7] &= ~(u64)DR_GD;
+        x->dr[6] |= DR_BD;
+        return exception(x, DB, 0, "debug register general detect", x->rip);
+    }
     u32 reg = m.reg == 4 || m.reg == 5 ? m.reg + 2 : m.reg;
     u32 width = x->mode64 ? 8u : 4u;
     if (!write) {
@@ -985,8 +1228,10 @@ static bool debug_register(Decode *d, bool write) {
     u64 value = x->gpr[m.operand.reg] & mask_for(width);
     if (reg >= 6 && value >> 32) return gp(x, "high bits in debug control register", value);
     if (reg == 7) {
-        if (value & 0x28ff) return unsupported(x, "enabled debug breakpoints");
-        value = (value & 0xffff0300u) | 0x400;
+        for (u32 i = 0; i < 4; i++)
+            if ((value & (3ull << (2 * i))) && ((value >> (16 + 4 * i)) & 3) == 2)
+                return unsupported(x, "I/O debug breakpoints");
+        value = (value & 0xffff23ffu) | 0x400;
     } else if (reg == 6) value = (value & 0xe00f) | 0xffff0ff0u;
     else if (!canonical(value)) return gp(x, "noncanonical debug address", value);
     x->dr[reg] = value;
@@ -1437,24 +1682,44 @@ static bool xmm_op(Decode *d, u8 op) {
     X86 *x = d->x;
     ModRM m = modrm(d);
     if (x->stop != X86_RUNNING || !fpu_access(x, true)) return false;
-    if (((op == 0x10 || op == 0x11) && d->rep) || op == 0x12 || op == 0x13 || op == 0x16 || op == 0x17)
+    if (((op == 0x10 || op == 0x11) && d->rep) || op == 0x13 || op == 0x17 ||
+        ((op == 0x12 || op == 0x16) && !d->rep))
         return xmm_move_lane(d, m, op);
     u64 addr = linear(d, m.operand), value[2];
     if ((op == 0x6f || op == 0x7f) && !d->op16 && d->rep != 0xf3) return unsupported(x, "MMX move");
-    if ((op == 0xef || op == 0xdb || op == 0xeb) && !d->op16) return unsupported(x, "MMX logical operation");
-    if (!m.operand.is_reg && (op == 0x28 || op == 0x29 ||
+    if ((op == 0xef || op == 0xdb || op == 0xdf || op == 0xeb || op == 0xe7) && !d->op16)
+        return unsupported(x, "MMX logical operation");
+    if (op == 0xf0 && (d->rep != 0xf2 || d->op16 || m.operand.is_reg))
+        return ud(x, "invalid LDDQU encoding");
+    if ((op == 0x12 || op == 0x16) && (d->op16 || (op == 0x16 && d->rep != 0xf3)))
+        return ud(x, "invalid SSE3 duplicate move");
+    if ((op == 0x2b || op == 0xe7) && m.operand.is_reg) return ud(x, "non-temporal store requires memory");
+    if (!m.operand.is_reg && (op == 0x28 || op == 0x29 || op == 0x2b || op == 0xe7 ||
+        (op >= 0x54 && op <= 0x57) || op == 0xdb || op == 0xdf || op == 0xeb || op == 0xef ||
         ((op == 0x6f || op == 0x7f) && d->op16)) && (addr & 15)) return gp(x, "unaligned XMM operand", addr);
     u64 *dest = x->fpu.xmm[m.reg];
-    if (op == 0x11 || op == 0x29 || op == 0x7f) {
+    if (op == 0x11 || op == 0x29 || op == 0x2b || op == 0x7f || op == 0xe7) {
         if (!m.operand.is_reg) return memory_bytes(x, addr, (u8 *)dest, 16, true);
         memcpy(x->fpu.xmm[m.operand.reg], dest, 16);
         return true;
     }
     if (m.operand.is_reg) memcpy(value, x->fpu.xmm[m.operand.reg], 16);
-    else if (!memory_bytes(x, addr, (u8 *)value, 16, false)) return false;
+    else if (op == 0x12 && d->rep == 0xf2) {
+        if (!operand_read(d, m.operand, 8, value)) return false;
+    } else if (!memory_bytes(x, addr, (u8 *)value, 16, false)) return false;
+    if (op == 0x12 || op == 0x16) {
+        if (d->rep == 0xf2) dest[0] = dest[1] = value[0];
+        else {
+            u32 shift = op == 0x16 ? 32 : 0;
+            for (u32 i = 0; i < 2; i++) dest[i] = (u32)(value[i] >> shift) * 0x100000001ull;
+        }
+        return true;
+    }
     for (u32 i = 0; i < 2; i++)
-        dest[i] = op == 0xef || op == 0x57 ? dest[i] ^ value[i] : op == 0xdb ? dest[i] & value[i] :
-            op == 0xeb ? dest[i] | value[i] : value[i];
+        dest[i] = op == 0xef || op == 0x57 ? dest[i] ^ value[i] :
+            op == 0xdb || op == 0x54 ? dest[i] & value[i] :
+            op == 0xdf || op == 0x55 ? ~dest[i] & value[i] :
+            op == 0xeb || op == 0x56 ? dest[i] | value[i] : value[i];
     return true;
 }
 
@@ -1473,10 +1738,11 @@ static bool xmm_unpack(Decode *d, u8 op) {
     X86 *x = d->x;
     ModRM m = modrm(d);
     if (x->stop != X86_RUNNING) return false;
-    if (!d->op16) return unsupported(x, "MMX unpack");
+    bool floating = op == 0x14 || op == 0x15;
+    if (!floating && !d->op16) return unsupported(x, "MMX unpack");
     if (!fpu_access(x, true)) return false;
-    u32 lane = op >= 0x6c ? 8 : 1u << (op & 3);
-    u32 half = op == 0x6d || (op >= 0x68 && op <= 0x6a) ? 8 : 0;
+    u32 lane = floating ? (d->op16 ? 8u : 4u) : op >= 0x6c ? 8 : 1u << (op & 3);
+    u32 half = op == 0x15 || op == 0x6d || (op >= 0x68 && op <= 0x6a) ? 8 : 0;
     u8 *dest = (u8 *)x->fpu.xmm[m.reg], source[16], result[16];
     if (!xmm_aligned_source(d, m.operand, source)) return false;
     for (u32 i = 0; i < 8; i += lane) {
@@ -1568,21 +1834,27 @@ static bool xmm_packed_integer(Decode *d, u8 op) {
     return true;
 }
 
-static bool xmm_move_mask(Decode *d) {
+static bool xmm_move_mask(Decode *d, u8 op) {
     X86 *x = d->x;
     ModRM m = modrm(d);
     if (x->stop != X86_RUNNING) return false;
-    if (!d->op16) return unsupported(x, "MMX mask");
-    if (!m.operand.is_reg) return ud(x, "PMOVMSKB requires register");
+    if (!d->op16 && op == 0xd7) return unsupported(x, "MMX mask");
+    if (!m.operand.is_reg) return ud(x, "XMM mask requires register");
     if (!fpu_access(x, true)) return false;
     const u8 *source = (const u8 *)x->fpu.xmm[m.operand.reg];
     u32 mask = 0;
-    for (u32 i = 0; i < 16; i++) mask |= (u32)(source[i] >> 7) << i;
+    u32 width = op == 0xd7 ? 1 : d->op16 ? 8 : 4;
+    for (u32 i = 0; i < 16 / width; i++) mask |= (u32)(source[(i + 1) * width - 1] >> 7) << i;
     set_reg(x, m.reg, 4, mask);
     return true;
 }
 
-static u64 scalar_from_integer(u64 value, u32 width, u32 fraction, u32 *status) {
+static bool fp_round_up(u64 kept, u64 rest, u64 half, bool negative, u32 rounding) {
+    return rounding == 0 ? rest > half || (rest == half && (kept & 1)) :
+        rest && ((rounding == 1 && negative) || (rounding == 2 && !negative));
+}
+
+static u64 scalar_from_integer(u64 value, u32 width, u32 fraction, u32 rounding, u32 *status) {
     u64 sign = value >> (width * 8 - 1);
     u64 magnitude = sign ? (0 - value) & mask_for(width) : value;
     if (!magnitude) return 0;
@@ -1594,39 +1866,81 @@ static u64 scalar_from_integer(u64 value, u32 width, u32 fraction, u32 *status) 
         u64 discarded = magnitude & ((1ull << shift) - 1), half = 1ull << (shift - 1);
         digits = magnitude >> shift;
         if (discarded) *status |= 32;
-        digits += discarded > half || (discarded == half && (digits & 1));
+        digits += fp_round_up(digits, discarded, half, sign != 0, rounding);
     }
     u32 bias = fraction == 52 ? 1023 : 127;
     return (sign << (fraction == 52 ? 63 : 31)) | (((u64)(bias - 1 + exponent) << fraction) + digits);
 }
 
-static u64 scalar_to_integer(u64 bits, u32 width, u32 fraction, u32 *status) {
+static u64 scalar_to_integer(u64 bits, u32 width, u32 fraction, u32 rounding, u32 *status) {
     u64 sign_bit = 1ull << (fraction == 52 ? 63 : 31), end = 1ull << (width * 8 - 1);
     u64 digits = bits & ((1ull << fraction) - 1);
     i32 bias = fraction == 52 ? 1023 : 127;
     i32 exponent = (i32)((bits >> fraction) & (u32)(2 * bias + 1)) - bias;
     bool negative = (bits & sign_bit) != 0;
     if (exponent < 0) {
-        if (bits & (sign_bit - 1)) *status |= 32;
-        return 0;
+        u64 magnitude = bits & (sign_bit - 1), half = (u64)(bias - 1) << fraction;
+        if (magnitude) *status |= 32;
+        return fp_round_up(0, magnitude, half, negative, rounding) ? (negative ? USIZE_MAX : 1) : 0;
     }
-    if (exponent >= (i32)(width * 8 - 1)) {
-        if (negative && exponent == (i32)(width * 8 - 1) &&
-            (!digits || ((u32)exponent < fraction && digits < (1ull << (fraction - (u32)exponent))))) {
-            if (digits) *status |= 32;
-        } else *status |= 1;
-        return end;
-    }
+    if (exponent >= 64) { *status |= 1; return end; }
     u64 value = (1ull << fraction) | digits;
+    u64 remainder = 0;
     if ((u32)exponent < fraction) {
         u32 shift = fraction - (u32)exponent;
-        if (value & ((1ull << shift) - 1)) *status |= 32;
+        remainder = value & ((1ull << shift) - 1);
         value >>= shift;
+        value += fp_round_up(value, remainder, 1ull << (shift - 1), negative, rounding);
     } else value <<= (u32)exponent - fraction;
+    if (value > end || (value == end && !negative)) { *status |= 1; return end; }
+    if (remainder) *status |= 32;
     return negative ? 0 - value : value;
 }
 
-static u64 scalar_arithmetic(u64 left, u64 right, u8 op, bool single, u32 *status) {
+static u64 fp_sign(bool single) { return 1ull << (single ? 31 : 63); }
+static u64 fp_infinity(bool single) { return single ? 0x7f800000u : 0x7ff0000000000000ull; }
+static u64 fp_quiet(bool single) { return 1ull << (single ? 22 : 51); }
+
+static u64 fp_daz(u64 bits, bool single, u32 mxcsr, bool denormal_flag, u32 *status) {
+    u64 sign = fp_sign(single), magnitude = bits & (sign - 1);
+    if (!magnitude || magnitude >= (fp_quiet(single) << 1)) return bits;
+    if (mxcsr & 0x40) return bits & sign;
+    if (denormal_flag) *status |= 2;
+    return bits;
+}
+
+static bool fp_commit(X86 *x, u32 status) {
+    u32 unmasked = status & ~(x->fpu.mxcsr >> 7) & 63;
+    // Invalid and denormal operands precede result exceptions.
+    if (unmasked & 3) status &= (unmasked & 1) ? 1u : 3u;
+    x->fpu.mxcsr |= status;
+    if (!unmasked) return true;
+    return exception(x, (x->cr4 & OSXMMEXCPT) ? XM : UD, 0, "unmasked SIMD floating-point exception", x->rip);
+}
+
+static i32 fp_order(u64 a, u64 b, bool single) {
+    u64 sign = fp_sign(single), aa = a & (sign - 1), bb = b & (sign - 1);
+    if (!(aa | bb)) return 0;
+    bool negative = (a & sign) != 0, b_negative = (b & sign) != 0;
+    if (negative != b_negative) return negative ? -1 : 1;
+    return aa == bb ? 0 : ((aa < bb) != negative ? -1 : 1);
+}
+
+static u64 scalar_arithmetic(u64 left, u64 right, u8 op, bool single, u32 guest, u32 *status) {
+    u64 sign = fp_sign(single), infinity = fp_infinity(single), quiet = fp_quiet(single);
+    u64 a_mag = left & (sign - 1), b_mag = right & (sign - 1);
+    bool unary = op == 0x5a || op == 0x51, a_nan = !unary && a_mag > infinity, b_nan = b_mag > infinity;
+    if (a_nan || b_nan) {
+        if ((a_nan && !(left & quiet)) || (b_nan && !(right & quiet)) || op == 0x5d || op == 0x5f) *status |= 1;
+        if (op == 0x5d || op == 0x5f) return right;
+        if (op != 0x5a) return (a_nan ? left : right) | quiet;
+    }
+    if (!unary) left = fp_daz(left, single, guest, true, status);
+    right = fp_daz(right, single, guest, !b_nan, status);
+    if (op == 0x5d || op == 0x5f) {
+        i32 compare = fp_order(left, right, single);
+        return (op == 0x5d ? compare < 0 : compare > 0) ? left : right;
+    }
     double a, b;
     float af, bf;
     memcpy(&a, &left, sizeof a);
@@ -1634,14 +1948,15 @@ static u64 scalar_arithmetic(u64 left, u64 right, u8 op, bool single, u32 *statu
     memcpy(&af, &left, sizeof af);
     memcpy(&bf, &right, sizeof bf);
 #if defined(__aarch64__)
-    u64 fpcr, fpsr, raised;
-    __asm__ volatile("mrs %0, fpcr; mrs %1, fpsr; msr fpcr, xzr; msr fpsr, xzr"
-        : "=r"(fpcr), "=r"(fpsr) :: "memory");
+    u64 fpcr, fpsr, raised, rounding = (guest >> 13) & 3;
+    u64 control = ((rounding >> 1) | ((rounding & 1) << 1)) << 22;
+    __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr\n\tmsr fpcr, %2\n\tmsr fpsr, xzr"
+        : "=&r"(fpcr), "=&r"(fpsr) : "r"(control) : "memory");
 #define OP64(arm, x86) __asm__ volatile(arm " %d0, %d0, %d1" : "+w"(a) : "w"(b))
 #define OP32(arm, x86) __asm__ volatile(arm " %s0, %s0, %s1" : "+w"(af) : "w"(bf))
 #elif defined(__x86_64__)
-    u32 mxcsr, standard = 0x1f80, raised;
-    __asm__ volatile("stmxcsr %0; ldmxcsr %1" : "=m"(mxcsr) : "m"(standard) : "memory");
+    u32 mxcsr, standard = 0x1f80 | (guest & 0x6000), raised;
+    __asm__ volatile("stmxcsr %0\n\tldmxcsr %1" : "=m"(mxcsr) : "m"(standard) : "memory");
 #define OP64(arm, x86) __asm__ volatile(x86 "sd %1, %0" : "+x"(a) : "x"(b))
 #define OP32(arm, x86) __asm__ volatile(x86 "ss %1, %0" : "+x"(af) : "x"(bf))
 #else
@@ -1649,6 +1964,15 @@ static u64 scalar_arithmetic(u64 left, u64 right, u8 op, bool single, u32 *statu
 #endif
 #define SCALAR_OP(arm, x86) do { if (single) OP32(arm, x86); else OP64(arm, x86); } while (0)
     switch (op) {
+    case 0x51:
+#if defined(__aarch64__)
+        if (single) __asm__ volatile("fsqrt %s0, %s1" : "=w"(af) : "w"(bf));
+        else __asm__ volatile("fsqrt %d0, %d1" : "=w"(a) : "w"(b));
+#else
+        if (single) __asm__ volatile("sqrtss %1, %0" : "=x"(af) : "x"(bf));
+        else __asm__ volatile("sqrtsd %1, %0" : "=x"(a) : "x"(b));
+#endif
+        break;
     case 0x5a:
 #if defined(__aarch64__)
         if (single) __asm__ volatile("fcvt %d0, %s1" : "=w"(a) : "w"(bf));
@@ -1667,61 +1991,175 @@ static u64 scalar_arithmetic(u64 left, u64 right, u8 op, bool single, u32 *statu
 #undef OP32
 #undef OP64
 #if defined(__aarch64__)
-    __asm__ volatile("mrs %0, fpsr; msr fpcr, %1; msr fpsr, %2"
+    __asm__ volatile("mrs %0, fpsr\n\tmsr fpcr, %1\n\tmsr fpsr, %2"
         : "=&r"(raised) : "r"(fpcr), "r"(fpsr) : "memory");
     *status |= (u32)((raised & 1) | ((raised & 0x1e) << 1) | ((raised & 0x80) >> 6));
-    u64 normal = 1ull << (single ? 23 : 52), mask = (1ull << (single ? 31 : 63)) - 1;
-    if ((op != 0x5a && (left & mask) && (left & mask) < normal) ||
-        ((right & mask) && (right & mask) < normal)) *status |= 2;
 #else
-    __asm__ volatile("stmxcsr %0; ldmxcsr %1" : "=m"(raised) : "m"(mxcsr) : "memory");
+    __asm__ volatile("stmxcsr %0\n\tldmxcsr %1" : "=m"(raised) : "m"(mxcsr) : "memory");
     *status |= raised & 63;
 #endif
-    if (single != (op == 0x5a)) memcpy(&left, &af, sizeof af);
-    else memcpy(&left, &a, sizeof a);
-    return left;
+    bool out_single = single != (op == 0x5a);
+    u64 result = 0;
+    if (out_single) memcpy(&result, &af, sizeof af);
+    else memcpy(&result, &a, sizeof a);
+    u64 magnitude = result & (fp_sign(out_single) - 1);
+    if ((*status & 1) && !b_nan && magnitude > fp_infinity(out_single))
+        return fp_sign(out_single) | fp_infinity(out_single) | fp_quiet(out_single);
+    if ((guest & 0x8800) == 0x8800 && magnitude && magnitude < (fp_quiet(out_single) << 1)) {
+        *status |= 0x30;
+        return result & fp_sign(out_single);
+    }
+    return result;
 }
 
-static bool xmm_scalar(Decode *d, u8 op) {
+static bool fp_predicate(u64 a, u64 b, bool single, u32 guest, u8 predicate, u32 *status) {
+    u64 magnitude = fp_sign(single) - 1, infinity = fp_infinity(single), quiet = fp_quiet(single);
+    bool a_nan = (a & magnitude) > infinity, b_nan = (b & magnitude) > infinity;
+    bool unordered = a_nan || b_nan, signaling = predicate == 1 || predicate == 2 || predicate == 5 || predicate == 6;
+    if (unordered && (signaling || (a_nan && !(a & quiet)) || (b_nan && !(b & quiet)))) *status |= 1;
+    i32 order = 0;
+    if (!unordered) {
+        a = fp_daz(a, single, guest, true, status);
+        b = fp_daz(b, single, guest, true, status);
+        order = fp_order(a, b, single);
+    }
+    switch (predicate) {
+    case 0: return !unordered && order == 0;
+    case 1: return !unordered && order < 0;
+    case 2: return !unordered && order <= 0;
+    case 3: return unordered;
+    case 4: return unordered || order != 0;
+    case 5: return unordered || order >= 0;
+    case 6: return unordered || order > 0;
+    default: return !unordered;
+    }
+}
+
+static u64 fp_estimate(u64 bits, bool square_root) {
+    u64 sign = bits & 0x80000000u, magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000) return (u32)bits | 0x00400000u;
+    if (magnitude < 0x00800000) return sign | 0x7f800000;
+    if (square_root && sign) return 0xffc00000u;
+    if (magnitude == 0x7f800000) return sign;
+    u32 ignored = 0;
+    if (square_root) bits = scalar_arithmetic(0, bits, 0x51, true, 0x1f80, &ignored);
+    u64 result = scalar_arithmetic(0x3f800000, bits, 0x5e, true, 0x1f80, &ignored);
+    return (result & 0x7fffffffu) < 0x00800000 ? sign : result;
+}
+
+static bool xmm_float(Decode *d, u8 op) {
     X86 *x = d->x;
     ModRM m = modrm(d);
+    u8 predicate = op == 0xc2 ? take_byte(d) & 7 : 0;
     if (x->stop != X86_RUNNING) return false;
     bool compare = op == 0x2e || op == 0x2f;
-    bool single = compare ? !d->op16 : d->rep == 0xf3;
-    if (!compare && (!d->rep || d->op16))
-        return unsupported(x, "unsupported scalar floating-point form");
+    bool scalar = d->rep && op != 0x7c && op != 0x7d && op != 0xd0 && op != 0x5b;
+    bool single = scalar ? d->rep == 0xf3 : !d->op16;
+    if ((d->rep && d->op16) || (op == 0x5b && d->rep == 0xf2) ||
+        ((op == 0x52 || op == 0x53) && !single) ||
+        ((op == 0x2a || op == 0x2c || op == 0x2d) && !scalar))
+        return unsupported(x, "unsupported floating-point encoding");
     if (!fpu_access(x, true)) return false;
     X86Fpu *f = &x->fpu;
-    if ((f->mxcsr & ~63u) != 0x1f80) return unsupported(x, "non-default scalar floating-point environment");
+    u32 guest = f->mxcsr, status = 0, rounding = (guest >> 13) & 3;
     u64 *dest = f->xmm[m.reg], source;
     u32 size = d->rex & 8 ? 8 : 4;
     u32 fraction = single ? 23 : 52;
     if (op == 0x2a) {
         if (!operand_read(d, m.operand, size, &source)) return false;
-        u64 converted = scalar_from_integer(source, size, fraction, &f->mxcsr);
+        u64 converted = scalar_from_integer(source, size, fraction, rounding, &status);
+        if (!fp_commit(x, status)) return false;
         dest[0] = single ? (dest[0] & ~0xffffffffull) | converted : converted;
         return true;
     }
-    if (m.operand.is_reg) source = f->xmm[m.operand.reg][0];
-    else if (!operand_read(d, m.operand, single ? 4 : 8, &source)) return false;
-    if (op == 0x2c) set_reg(x, m.reg, size, scalar_to_integer(source, size, fraction, &f->mxcsr));
-    else if (compare) {
+    u64 input[2] = {0}, result[2] = {dest[0], dest[1]};
+    u32 lane = single ? 4 : 8;
+    if (scalar || compare || (op == 0x5a && single)) {
+        u32 bytes = !scalar && !compare ? 8 : lane;
+        if (m.operand.is_reg) input[0] = f->xmm[m.operand.reg][0];
+        else if (!operand_read(d, m.operand, bytes, input)) return false;
+    } else if (!xmm_aligned_source(d, m.operand, (u8 *)input)) return false;
+    source = input[0];
+    if (op == 0x2c || op == 0x2d) {
+        source = fp_daz(source, single, guest, false, &status);
+        u64 value = scalar_to_integer(source, size, fraction, op == 0x2c ? 3 : rounding, &status);
+        if (!fp_commit(x, status)) return false;
+        set_reg(x, m.reg, size, value);
+        return true;
+    }
+    if (compare) {
         u64 sign = 1ull << (single ? 31 : 63);
         u64 a = dest[0], aa = a & (sign - 1), bb = source & (sign - 1), infinity = single ? 0x7f800000u : 0x7ff0000000000000ull;
         bool a_nan = aa > infinity, b_nan = bb > infinity;
         u64 flags = 0;
         if (a_nan || b_nan) {
             u64 quiet = 1ull << (fraction - 1);
-            if (op == 0x2f || (a_nan && !(aa & quiet)) || (b_nan && !(bb & quiet))) f->mxcsr |= 1;
+            if (op == 0x2f || (a_nan && !(aa & quiet)) || (b_nan && !(bb & quiet))) status |= 1;
             flags = ZF | PF | CF;
         } else {
-            if ((aa && aa < (1ull << fraction)) || (bb && bb < (1ull << fraction))) f->mxcsr |= 2;
-            bool negative = (a & sign) != 0, b_negative = (source & sign) != 0;
-            if ((negative == b_negative && aa == bb) || !(aa | bb)) flags = ZF;
-            else if (negative != b_negative ? negative : negative ? aa > bb : aa < bb) flags = CF;
+            a = fp_daz(a, single, guest, true, &status);
+            source = fp_daz(source, single, guest, true, &status);
+            i32 order = fp_order(a, source, single);
+            flags = order < 0 ? CF : !order ? ZF : 0;
         }
+        if (!fp_commit(x, status)) return false;
         x->flags = (x->flags & ~(OF | SF | AF | ZF | PF | CF)) | flags;
-    } else dest[0] = scalar_arithmetic(dest[0], source, op, single, &f->mxcsr);
+        return true;
+    }
+    u8 *out = (u8 *)result;
+    u32 lanes = scalar ? 1 : op == 0x5a ? 2 : 16 / lane;
+    u32 out_lane = op == 0x5a ? 12 - lane : lane;
+    if (op == 0x5b) { lane = out_lane = 4; lanes = 4; }
+    if (!scalar && op == 0x5a && !single) result[1] = 0;
+    for (u32 i = 0; i < lanes; i++) {
+        u64 a = little_get((u8 *)dest + i * lane, lane), b = little_get((u8 *)input + i * lane, lane), r;
+        u32 raised = 0;
+        u8 operation = op;
+        if (op == 0x7c || op == 0x7d) {
+            const u8 *vec = i < lanes / 2 ? (u8 *)dest : (u8 *)input;
+            u32 j = 2 * (i % (lanes / 2)) * lane;
+            a = little_get(vec + j, lane); b = little_get(vec + j + lane, lane);
+            operation = op == 0x7c ? 0x58 : 0x5c;
+        } else if (op == 0xd0) operation = i & 1 ? 0x58 : 0x5c;
+        if (op == 0xc2) r = fp_predicate(a, b, single, guest, predicate, &raised) ? USIZE_MAX : 0;
+        else if (op == 0x52 || op == 0x53) r = fp_estimate(b, op == 0x52);
+        else if (op == 0x5b) {
+            if (d->op16 || d->rep)
+                r = scalar_to_integer(fp_daz(b, true, guest, false, &raised), 4, 23, d->rep ? 3 : rounding, &raised);
+            else r = scalar_from_integer(b, 4, 23, rounding, &raised);
+        } else r = scalar_arithmetic(a, b, operation, single, guest, &raised);
+        status |= raised;
+        little_put(out + i * out_lane, out_lane, r);
+    }
+    if (!fp_commit(x, status)) return false;
+    memcpy(dest, result, sizeof result);
+    return true;
+}
+
+static bool xmm_convert_dwords(Decode *d) {
+    X86 *x = d->x;
+    ModRM m = modrm(d);
+    if (x->stop != X86_RUNNING) return false;
+    if ((!d->rep && !d->op16) || (d->rep && d->op16)) return ud(x, "invalid packed conversion prefix");
+    if (!fpu_access(x, true)) return false;
+    u64 result[2] = {0}, input[2] = {0};
+    u32 guest = x->fpu.mxcsr, status = 0;
+    if (d->rep == 0xf3) {
+        if (m.operand.is_reg) input[0] = x->fpu.xmm[m.operand.reg][0];
+        else if (!operand_read(d, m.operand, 8, input)) return false;
+        for (u32 i = 0; i < 2; i++)
+            result[i] = scalar_from_integer((u32)(input[0] >> (i * 32)), 4, 52, 0, &status);
+    } else {
+        if (!xmm_aligned_source(d, m.operand, (u8 *)input)) return false;
+        u32 rounding = d->rep == 0xf2 ? (guest >> 13) & 3 : 3;
+        for (u32 i = 0; i < 2; i++) {
+            u64 bits = fp_daz(input[i], false, guest, false, &status);
+            u32 value = (u32)scalar_to_integer(bits, 4, 52, rounding, &status);
+            result[0] |= (u64)value << (i * 32);
+        }
+    }
+    if (!fp_commit(x, status)) return false;
+    memcpy(x->fpu.xmm[m.reg], result, sizeof result);
     return true;
 }
 
@@ -1750,6 +2188,384 @@ static bool xmm_move_integer(Decode *d, u8 op) {
     return true;
 }
 
+static u64 saturate(i64 value, u32 width, bool signed_result) {
+    i64 top = (i64)(mask_for(width) >> (signed_result ? 1 : 0));
+    i64 bottom = signed_result ? -top - 1 : 0;
+    return (u64)(value > top ? top : value < bottom ? bottom : value);
+}
+
+static bool xmm_packed_extra(Decode *d, u8 op) {
+    X86 *x = d->x;
+    ModRM m = modrm(d);
+    if (x->stop != X86_RUNNING) return false;
+    if (!d->op16) return unsupported(x, "MMX packed operation");
+    if (!fpu_access(x, true)) return false;
+    u8 *dest = (u8 *)x->fpu.xmm[m.reg], input[16], result[16];
+    if (!xmm_aligned_source(d, m.operand, input)) return false;
+    if (op == 0x63 || op == 0x67 || op == 0x6b) {
+        u32 width = op == 0x6b ? 2 : 1, n = 8 / width;
+        for (u32 i = 0; i < 2 * n; i++) {
+            const u8 *v = i < n ? dest : input;
+            u64 a = little_get(v + (i % n) * 2 * width, width * 2);
+            little_put(result + i * width, width, saturate((i64)sign_extend(a, width * 2), width, op != 0x67));
+        }
+    } else if (op == 0xf4 || op == 0xf5 || op == 0xf6) {
+        for (u32 i = 0; i < 16; i += op == 0xf5 ? 4 : 8) {
+            u64 value = 0;
+            if (op == 0xf4) value = little_get(dest + i, 4) * little_get(input + i, 4);
+            else if (op == 0xf5) {
+                for (u32 j = i; j < i + 4; j += 2)
+                    value += sign_extend(little_get(dest + j, 2), 2) * sign_extend(little_get(input + j, 2), 2);
+            } else for (u32 j = i; j < i + 8; j++)
+                value += dest[j] > input[j] ? (u32)(dest[j] - input[j]) : (u32)(input[j] - dest[j]);
+            little_put(result + i, op == 0xf5 ? 4 : 8, value);
+        }
+    } else if ((op >= 0xd1 && op <= 0xd3) || (op >= 0xe1 && op <= 0xe2) || (op >= 0xf1 && op <= 0xf3)) {
+        u32 width = 1u << (op & 3), bits = width * 8;
+        u64 count = little_get(input, 8);
+        for (u32 i = 0; i < 16; i += width) {
+            u64 value = little_get(dest + i, width), r;
+            if (op >= 0xe1 && op <= 0xe2) r = (u64)((i64)sign_extend(value, width) >> min_size(count, bits - 1));
+            else if (count >= bits) r = 0;
+            else r = op < 0xe0 ? value >> count : value << count;
+            little_put(result + i, width, r);
+        }
+    } else {
+        u32 width = op == 0xe0 || op == 0xda || op == 0xde ? 1 :
+            op == 0xd8 || op == 0xdc || op == 0xe8 || op == 0xec ? 1 : 2;
+        for (u32 i = 0; i < 16; i += width) {
+            u64 a = little_get(dest + i, width), b = little_get(input + i, width), r;
+            i64 as = (i64)sign_extend(a, width), bs = (i64)sign_extend(b, width);
+            switch (op) {
+            case 0xda: r = min_size(a, b); break;
+            case 0xde: r = max_size(a, b); break;
+            case 0xea: r = as < bs ? a : b; break;
+            case 0xee: r = as > bs ? a : b; break;
+            case 0xe0: case 0xe3: r = (a + b + 1) >> 1; break;
+            case 0xe4: r = a * b >> 16; break;
+            case 0xe5: r = (u64)(as * bs >> 16); break;
+            case 0xd8: case 0xd9: r = saturate((i64)a - (i64)b, width, false); break;
+            case 0xdc: case 0xdd: r = saturate((i64)(a + b), width, false); break;
+            case 0xe8: case 0xe9: r = saturate(as - bs, width, true); break;
+            case 0xec: case 0xed: r = saturate(as + bs, width, true); break;
+            default: r = a * b; break; // PMULLW.
+            }
+            little_put(result + i, width, r);
+        }
+    }
+    memcpy(dest, result, sizeof result);
+    return true;
+}
+
+static bool crc32c(Decode *d, ModRM m, u8 op) {
+    u32 size = op == 0xf0 ? 1 : (d->rex & 8) ? 8 : d->op16 ? 2 : 4;
+    u64 value;
+    if (!operand_read(d, m.operand, size, &value)) return false;
+    u32 crc = (u32)d->x->gpr[m.reg];
+    for (u32 i = 0; i < size; i++, value >>= 8) {
+        crc ^= (u8)value;
+        for (u32 bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ ((0u - (crc & 1)) & 0x82f63b78u);
+    }
+    set_reg(d->x, m.reg, 4, crc);
+    return true;
+}
+
+static u64 fp_integral(u64 bits, bool single, u8 imm, u32 guest, u32 *status) {
+    u32 fraction = single ? 23 : 52, bias = single ? 127 : 1023;
+    u64 sign = fp_sign(single), infinity = fp_infinity(single), quiet = fp_quiet(single);
+    bits = fp_daz(bits, single, guest, false, status);
+    u64 mag = bits & (sign - 1);
+    if (mag >= infinity) {
+        if (mag > infinity && !(mag & quiet)) { *status |= 1; return bits | quiet; }
+        return bits;
+    }
+    if (!mag) return bits;
+    u32 rounding = imm & 4 ? (guest >> 13) & 3 : imm & 3;
+    i32 exp = (i32)(mag >> fraction) - (i32)bias;
+    if (exp >= (i32)fraction) return bits;
+    bool neg = (bits & sign) != 0;
+    if (exp < 0) {
+        if (!(imm & 8)) *status |= 32;
+        return (bits & sign) | (fp_round_up(0, mag, (u64)(bias - 1) << fraction, neg, rounding) ?
+            (u64)bias << fraction : 0);
+    }
+    u64 unit = 1ull << (fraction - (u32)exp), rest = mag & (unit - 1);
+    if (rest && !(imm & 8)) *status |= 32;
+    return (bits & ~(unit - 1)) + (fp_round_up(mag / unit, rest, unit / 2, neg, rounding) ? unit : 0);
+}
+
+static u32 string_length(u64 reg, u32 size, u32 limit) {
+    reg = sign_extend(reg & mask_for(size), size);
+    if (reg >> 63) reg = 0 - reg;
+    return (u32)min_size(reg, limit);
+}
+
+static void xmm_string_compare(Decode *d, const u8 a[16], const u8 b[16], u8 op, u8 imm) {
+    X86 *x = d->x;
+    u32 width = 1u << (imm & 1), n = 16 / width, al = n, bl = n;
+    if (op < 0x62) {
+        u32 size = d->rex & 8 ? 8 : 4;
+        al = string_length(x->gpr[X86_AX], size, n);
+        bl = string_length(x->gpr[X86_DX], size, n);
+    } else {
+        for (u32 i = 0; i < n; i++) {
+            if (al == n && !little_get(a + i * width, width)) al = i;
+            if (bl == n && !little_get(b + i * width, width)) bl = i;
+        }
+    }
+    u32 bits = 0, method = (imm >> 2) & 3;
+    for (u32 j = 0; j < n; j++) {
+        bool match = false;
+        u64 bj = little_get(b + j * width, width);
+        if (method == 0 || method == 1) {
+            if (j < bl) for (u32 i = 0; i + method < al; i += method + 1) {
+                u64 ai = little_get(a + i * width, width);
+                if (!method) match |= ai == bj;
+                else {
+                    u64 hi = little_get(a + (i + 1) * width, width);
+                    u64 sign = imm & 2 ? 1ull << (width * 8 - 1) : 0;
+                    match |= (ai ^ sign) <= (bj ^ sign) && (bj ^ sign) <= (hi ^ sign);
+                }
+            }
+        } else if (method == 2)
+            match = j >= al ? j >= bl : j < bl && little_get(a + j * width, width) == bj;
+        else {
+            match = true;
+            for (u32 i = 0; i < al && i + j < n; i++)
+                match &= i + j < bl && little_get(a + i * width, width) == little_get(b + (i + j) * width, width);
+        }
+        if (match) bits |= 1u << j;
+    }
+    if (imm & 0x10) bits ^= (1u << (imm & 0x20 ? bl : n)) - 1;
+    x->flags = (x->flags & ~(OF | SF | AF | ZF | PF | CF)) | (bits ? CF : 0) | (bits & 1 ? OF : 0) |
+        (al < n ? SF : 0) | (bl < n ? ZF : 0);
+    if (op & 1) {
+        u32 index = !bits ? n : imm & 0x40 ? 31u - (u32)__builtin_clz(bits) : (u32)__builtin_ctz(bits);
+        set_reg(x, X86_CX, 4, index);
+    } else {
+        u8 *out = (u8 *)x->fpu.xmm[0];
+        memset(out, 0, 16);
+        if (imm & 0x40)
+            for (u32 i = 0; i < n; i++) little_put(out + i * width, width, bits & (1u << i) ? USIZE_MAX : 0);
+        else little_put(out, 2, bits);
+    }
+}
+
+static bool xmm_insert_extract(Decode *d, ModRM m, u8 op, u8 imm) {
+    X86 *x = d->x;
+    u8 *vec = (u8 *)x->fpu.xmm[m.reg];
+    u32 width = op == 0x14 || op == 0x20 ? 1 : op == 0x15 ? 2 :
+        ((op == 0x16 || op == 0x22) && (d->rex & 8)) ? 8 : 4;
+    if (op < 0x20) {
+        u64 value = little_get(vec + width * (imm & (16 / width - 1)), width);
+        if (m.operand.is_reg) set_reg(x, m.operand.reg, width == 8 ? 8 : 4, value);
+        else if (!operand_write(d, m.operand, width, value)) return false;
+        return true;
+    }
+    u64 value;
+    if (op == 0x21 && m.operand.is_reg)
+        value = little_get((u8 *)x->fpu.xmm[m.operand.reg] + 4 * (imm >> 6), 4);
+    else if (m.operand.is_reg) value = x->gpr[m.operand.reg] & mask_for(width);
+    else if (!operand_read(d, m.operand, width, &value)) return false;
+    u32 lane = op == 0x21 ? (imm >> 4) & 3 : imm & (16 / width - 1);
+    little_put(vec + width * lane, width, value);
+    if (op == 0x21)
+        for (u32 i = 0; i < 4; i++) if (imm & (1u << i)) little_put(vec + 4 * i, 4, 0);
+    return true;
+}
+
+static bool xmm_word_lane(Decode *d, u8 op) {
+    X86 *x = d->x;
+    ModRM m = modrm(d);
+    u32 offset = (take_byte(d) & 7u) * 2;
+    if (x->stop != X86_RUNNING) return false;
+    if (!d->op16) return unsupported(x, "MMX word lane operation");
+    if (!fpu_access(x, true)) return false;
+    if (op == 0xc5) {
+        if (!m.operand.is_reg) return ud(x, "PEXTRW requires XMM register source");
+        u64 value = little_get((u8 *)x->fpu.xmm[m.operand.reg] + offset, 2);
+        set_reg(x, m.reg, 4, value);
+    } else {
+        u64 value;
+        if (!operand_read(d, m.operand, 2, &value)) return false;
+        little_put((u8 *)x->fpu.xmm[m.reg] + offset, 2, value);
+    }
+    return true;
+}
+
+static bool xmm_map(Decode *d, u8 map) {
+    X86 *x = d->x;
+    u8 op = take_byte(d);
+    x->opcode = (u16)((u32)map << 8 | op);
+    ModRM m = modrm(d);
+    u8 imm = map == 0x3a ? take_byte(d) : 0;
+    if (x->stop != X86_RUNNING) return false;
+    if (map == 0x38 && d->rep == 0xf2 && (op == 0xf0 || op == 0xf1)) return crc32c(d, m, op);
+    if (!d->op16 || d->rep) return unsupported(x, "unsupported vector-map prefix");
+    if (!fpu_access(x, true)) return false;
+    u8 *dest = (u8 *)x->fpu.xmm[m.reg], input[16], result[16] = {0};
+    if (map == 0x3a && ((op >= 0x14 && op <= 0x17) || (op >= 0x20 && op <= 0x22)))
+        return xmm_insert_extract(d, m, op, imm);
+    if (map == 0x38 && ((op >= 0x20 && op <= 0x25) || (op >= 0x30 && op <= 0x35))) {
+        static const u8 widths[] = {1, 1, 1, 2, 2, 4}, out_widths[] = {2, 4, 8, 4, 8, 8};
+        u32 width = widths[op & 7], out_width = out_widths[op & 7], n = 16 / out_width;
+        u64 source;
+        if (m.operand.is_reg) source = x->fpu.xmm[m.operand.reg][0];
+        else if (!operand_read(d, m.operand, n * width, &source)) return false;
+        for (u32 i = 0; i < n; i++, source >>= width * 8) {
+            u64 lane = source & mask_for(width);
+            little_put(result + i * out_width, out_width, op < 0x30 ? sign_extend(lane, width) : lane);
+        }
+    } else if (map == 0x3a && op >= 8 && op <= 11) {
+        bool single = !(op & 1), scalar = (op & 2) != 0;
+        u32 width = single ? 4 : 8, status = 0;
+        memcpy(result, dest, 16);
+        if (scalar && !m.operand.is_reg) {
+            u64 value;
+            if (!operand_read(d, m.operand, width, &value)) return false;
+            little_put(input, width, value);
+        } else if (!xmm_aligned_source(d, m.operand, input)) return false;
+        for (u32 i = 0; i < (scalar ? width : 16); i += width)
+            little_put(result + i, width, fp_integral(little_get(input + i, width), single, imm, x->fpu.mxcsr, &status));
+        if (!fp_commit(x, status)) return false;
+    } else {
+        if (map == 0x3a && op >= 0x60 && op <= 0x63) {
+            if (m.operand.is_reg) memcpy(input, x->fpu.xmm[m.operand.reg], 16);
+            else if (!memory_bytes(x, linear(d, m.operand), input, 16, false)) return false;
+            xmm_string_compare(d, dest, input, op, imm);
+            return true;
+        }
+        if (!xmm_aligned_source(d, m.operand, input)) return false;
+        if (map == 0x3a) {
+            if (op == 0x0f) {
+                for (u32 i = 0; i < 16; i++) {
+                    u32 p = i + imm;
+                    result[i] = p < 16 ? input[p] : p < 32 ? dest[p - 16] : 0;
+                }
+            } else if (op >= 0x0c && op <= 0x0e) {
+                u32 width = op == 0x0c ? 4 : op == 0x0d ? 8 : 2;
+                for (u32 i = 0; i < 16; i += width)
+                    memcpy(result + i, ((imm >> (i / width)) & 1 ? input : dest) + i, width);
+            } else if (op == 0x40 || op == 0x41) {
+                bool single = op == 0x40;
+                u32 width = single ? 4 : 8, n = 16 / width, status = 0, guest = x->fpu.mxcsr;
+                u64 products[4] = {0};
+                for (u32 i = 0; i < n; i++) if (imm & (0x10u << i)) {
+                    u32 raised = 0;
+                    products[i] = scalar_arithmetic(little_get(dest + i * width, width),
+                        little_get(input + i * width, width), 0x59, single, guest, &raised);
+                    status |= raised;
+                }
+                u32 raised = 0;
+                u64 sum = scalar_arithmetic(products[0], products[1], 0x58, single, guest, &raised);
+                status |= raised;
+                if (single) {
+                    raised = 0;
+                    u64 tail = scalar_arithmetic(products[2], products[3], 0x58, true, guest, &raised);
+                    status |= raised;
+                    raised = 0;
+                    sum = scalar_arithmetic(sum, tail, 0x58, true, guest, &raised);
+                    status |= raised;
+                }
+                if (!fp_commit(x, status)) return false;
+                for (u32 i = 0; i < n; i++) if (imm & (1u << i)) little_put(result + i * width, width, sum);
+            } else if (op == 0x42) {
+                u32 from = (imm & 3) * 4, base = imm & 4;
+                for (u32 i = 0; i < 8; i++) {
+                    u32 sum = 0;
+                    for (u32 j = 0; j < 4; j++) {
+                        u32 a = dest[base + i + j], b = input[from + j];
+                        sum += a >= b ? a - b : b - a;
+                    }
+                    little_put(result + 2 * i, 2, sum);
+                }
+            } else return unsupported(x, "unimplemented 0F 3A opcode");
+        } else if (op == 0x2a) {
+            if (m.operand.is_reg) return ud(x, "MOVNTDQA requires memory");
+            memcpy(result, input, 16);
+        } else if (op == 0x41) {
+            u32 index = 0, value = 65536;
+            for (u32 i = 0; i < 8; i++) {
+                u32 item = (u32)little_get(input + i * 2, 2);
+                if (item < value) { value = item; index = i; }
+            }
+            little_put(result, 2, value);
+            little_put(result + 2, 2, index);
+        } else if (op == 0x28) {
+            for (u32 i = 0; i < 16; i += 8)
+                little_put(result + i, 8, sign_extend(little_get(dest + i, 4), 4) * sign_extend(little_get(input + i, 4), 4));
+        } else if (op == 0x2b) {
+            for (u32 i = 0; i < 8; i++) {
+                const u8 *vec = i < 4 ? dest : input;
+                little_put(result + i * 2, 2, saturate((i64)sign_extend(little_get(vec + (i & 3) * 4, 4), 4), 2, false));
+            }
+        } else if (op == 0x10 || op == 0x14 || op == 0x15) {
+            u32 width = op == 0x10 ? 1 : op == 0x14 ? 4 : 8;
+            const u8 *mask = (const u8 *)x->fpu.xmm[0];
+            for (u32 i = 0; i < 16; i += width)
+                memcpy(result + i, (mask[i + width - 1] & 128 ? input : dest) + i, width);
+        } else if (op == 0x00) {
+            for (u32 i = 0; i < 16; i++) result[i] = input[i] & 128 ? 0 : dest[input[i] & 15];
+        } else if (op == 0x17) {
+            u64 intersection = 0, outside = 0;
+            for (u32 i = 0; i < 16; i++) { intersection |= dest[i] & input[i]; outside |= ~dest[i] & input[i]; }
+            x->flags = (x->flags & ~(OF | SF | AF | ZF | PF | CF)) |
+                (intersection ? 0 : ZF) | (outside ? 0 : CF);
+            return true;
+        } else if ((op >= 1 && op <= 3) || (op >= 5 && op <= 7)) {
+            u32 width = op == 2 || op == 6 ? 4 : 2;
+            for (u32 i = 0; i < 16; i += width) {
+                const u8 *vec = i < 8 ? dest : input;
+                u32 j = 2 * (i & 7);
+                u64 a = little_get(vec + j, width), b = little_get(vec + j + width, width);
+                u64 r = op >= 5 ? a - b : a + b;
+                if (op == 3 || op == 7)
+                    r = saturate((i64)sign_extend(a, width) + (op == 3 ? 1 : -1) * (i64)sign_extend(b, width), width, true);
+                little_put(result + i, width, r);
+            }
+        } else if (op == 4) {
+            for (u32 i = 0; i < 16; i += 2) {
+                i64 n = (i64)dest[i] * (i64)sign_extend(input[i], 1) +
+                    (i64)dest[i + 1] * (i64)sign_extend(input[i + 1], 1);
+                little_put(result + i, 2, saturate(n, 2, true));
+            }
+        } else if (op == 0x0b) {
+            for (u32 i = 0; i < 16; i += 2) {
+                i64 a = (i64)sign_extend(little_get(dest + i, 2), 2);
+                i64 b = (i64)sign_extend(little_get(input + i, 2), 2);
+                little_put(result + i, 2, (u64)((a * b + 0x4000) >> 15));
+            }
+        } else if ((op >= 8 && op <= 10) || (op >= 0x1c && op <= 0x1e) || op == 0x29 || op == 0x37 ||
+                   (op >= 0x38 && op <= 0x40)) {
+            u32 width = op == 0x29 || op == 0x37 ? 8 : op == 0x40 ? 4 :
+                op >= 0x38 ? ((op & 3) < 2 ? 1u << (op & 3 ? 2 : 0) : 1u << ((op & 3) - 1)) : 1u << (op & 3);
+            for (u32 i = 0; i < 16; i += width) {
+                u64 a = little_get(dest + i, width), b = little_get(input + i, width), r;
+                i64 as = (i64)sign_extend(a, width), bs = (i64)sign_extend(b, width);
+                if (op <= 10) r = bs < 0 ? 0 - a : bs ? a : 0;
+                else if (op <= 0x1e) r = bs < 0 ? 0 - b : b;
+                else if (op == 0x29 || op == 0x37) r = (op == 0x29 ? a == b : as > bs) ? USIZE_MAX : 0;
+                else if (op == 0x40) r = a * b;
+                else {
+                    bool smaller = (op & 3) < 2 ? as < bs : a < b;
+                    r = smaller == (op < 0x3c) ? a : b;
+                }
+                little_put(result + i, width, r);
+            }
+        } else return unsupported(x, "unimplemented 0F 38 opcode");
+    }
+    memcpy(dest, result, 16);
+    return true;
+}
+
+static bool read_timestamp(X86 *x, bool auxiliary) {
+    if (x->cpl && (x->cr4 & TSD)) return gp(x, "timestamp counter disabled in user mode", x->rip);
+    set_reg(x, X86_AX, 4, x->ticks);
+    set_reg(x, X86_DX, 4, x->ticks >> 32);
+    if (auxiliary) set_reg(x, X86_CX, 4, x->tsc_aux);
+    return true;
+}
+
 static bool two_byte(Decode *d, u32 size) {
     X86 *x = d->x;
     u8 op = take_byte(d);
@@ -1757,9 +2573,11 @@ static bool two_byte(Decode *d, u32 size) {
     x->opcode = (u16)(0x0f00 | op);
     if (d->lock && op != 0xb0 && op != 0xb1 && op != 0xc0 && op != 0xc1 && op != 0xc7 &&
         op != 0xab && op != 0xb3 && op != 0xbb && op != 0xba) return ud(x, "LOCK prefix for opcode");
-    if (d->rep && op != 0x10 && op != 0x11 && op != 0x2a && op != 0x2c && op != 0x70 &&
-        op != 0x58 && op != 0x59 && op != 0x5a && op != 0x5c && op != 0x5e &&
-        !(d->rep == 0xf3 && (op == 0x1e || op == 0xae || op == 0xbc || op == 0xbd ||
+    if (d->rep && op != 0x10 && op != 0x11 && op != 0x12 && op != 0x16 &&
+        op != 0x2a && op != 0x2c && op != 0x2d && op != 0x38 && op != 0x51 && op != 0x52 && op != 0x53 &&
+        !(op >= 0x58 && op <= 0x5f) && op != 0x70 && op != 0x7c && op != 0x7d &&
+        op != 0xc2 && op != 0xd0 && op != 0xe6 && op != 0xf0 &&
+        !(d->rep == 0xf3 && (op == 0x1e || op == 0xae || op == 0xb8 || op == 0xbc || op == 0xbd ||
         op == 0x6f || op == 0x7e || op == 0x7f)))
         return unsupported(x, "REP prefix for opcode");
     if (op >= 0x40 && op <= 0x4f) {
@@ -1783,21 +2601,48 @@ static bool two_byte(Decode *d, u32 size) {
         return true;
     }
     switch (op) {
-    case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x17: case 0x28: case 0x29:
-    case 0x57: case 0x6f: case 0x7f: case 0xdb: case 0xeb: case 0xef:
+    case 0x10: case 0x11: case 0x12: case 0x13: case 0x16: case 0x17: case 0x28: case 0x29: case 0x2b:
+    case 0x54: case 0x55: case 0x56: case 0x57: case 0x6f: case 0x7f: case 0xdb: case 0xdf:
+    case 0xe7: case 0xeb: case 0xef: case 0xf0:
         return xmm_op(d, op);
-    case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6a: case 0x6c: case 0x6d:
+    case 0x38: case 0x3a: return xmm_map(d, op);
+    case 0x14: case 0x15: case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6a: case 0x6c: case 0x6d:
         return xmm_unpack(d, op);
     case 0x70: case 0xc6: return xmm_shuffle(d, op);
     case 0x71: case 0x72: case 0x73: return xmm_shift(d, op);
     case 0x64: case 0x65: case 0x66: case 0x74: case 0x75: case 0x76:
     case 0xd4: case 0xf8: case 0xf9: case 0xfa: case 0xfb: case 0xfc: case 0xfd: case 0xfe:
         return xmm_packed_integer(d, op);
-    case 0xd7: return xmm_move_mask(d);
-    case 0x2a: case 0x2c: case 0x2e: case 0x2f: case 0x58: case 0x59: case 0x5a: case 0x5c: case 0x5e:
-        return xmm_scalar(d, op);
+    case 0x50: case 0xd7: return xmm_move_mask(d, op);
+    case 0x2a: case 0x2c: case 0x2d: case 0x2e: case 0x2f: case 0x51: case 0x52: case 0x53:
+    case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
+    case 0xc2: return xmm_float(d, op);
+    case 0xe6: return xmm_convert_dwords(d);
+    case 0xc4: case 0xc5: return xmm_word_lane(d, op);
+    case 0xc3: {
+        ModRM m = modrm(d);
+        if (m.operand.is_reg || d->op16) return ud(x, "invalid MOVNTI encoding");
+        return operand_write(d, m.operand, size, read_reg(d, m.reg, size));
+    }
+    case 0x7c: case 0x7d: case 0xd0:
+        if (!(d->op16 || d->rep == 0xf2)) return ud(x, "invalid SSE3 arithmetic prefix");
+        return xmm_float(d, op);
+    case 0x63: case 0x67: case 0x6b: case 0xd1: case 0xd2: case 0xd3: case 0xd5:
+    case 0xd8: case 0xd9: case 0xda: case 0xdc: case 0xdd: case 0xde: case 0xe0:
+    case 0xe1: case 0xe2: case 0xe3: case 0xe4: case 0xe5: case 0xe8: case 0xe9:
+    case 0xea: case 0xec: case 0xed: case 0xee: case 0xf1: case 0xf2: case 0xf3: case 0xf4: case 0xf5: case 0xf6:
+        return xmm_packed_extra(d, op);
     case 0x6e: case 0x7e: case 0xd6: return xmm_move_integer(d, op);
-    case 0xc7: return cmpxchg8b(d);
+    case 0xc7: return cmpxchg_pair(d);
+    case 0xb8: {
+        if (d->rep != 0xf3) return ud(x, "POPCNT requires F3 prefix");
+        ModRM m = modrm(d);
+        u64 value;
+        if (!operand_read(d, m.operand, size, &value)) return false;
+        write_reg(d, m.reg, size, (u32)__builtin_popcountll(value));
+        x->flags = (x->flags & ~(CF | PF | AF | ZF | SF | OF)) | (value ? 0 : ZF);
+        return true;
+    }
     case 0x05: return syscall_entry(d);
     case 0x07: return syscall_return(d);
     case 0x00: {
@@ -1878,6 +2723,8 @@ static bool two_byte(Decode *d, u32 size) {
     case 0x01: {
         ModRM m = modrm(d);
         if (x->stop != X86_RUNNING) return false;
+        if (m.operand.is_reg && m.group == 7 && m.operand.reg == 1 && !d->rex)
+            return read_timestamp(x, true);
         if (!m.operand.is_reg && m.group < 2) return store_table(d, m);
         if (!privileged(x)) return false;
         if (m.operand.is_reg && m.group == 7 && m.operand.reg == 0 && !d->rex && x->mode64) {
@@ -1905,19 +2752,16 @@ static bool two_byte(Decode *d, u32 size) {
         ModRM m = modrm(d);
         if (x->stop != X86_RUNNING) return false;
         if (!privileged(x)) return false;
-        if (!m.operand.is_reg || (m.reg != 0 && m.reg != 2 && m.reg != 3 && m.reg != 4))
+        if (!m.operand.is_reg || (m.reg != 0 && m.reg != 2 && m.reg != 3 && m.reg != 4 && m.reg != 8))
             return unsupported(x, "control register operand");
         u32 width = x->mode64 ? 8u : 4u;
         if (op == 0x22) return set_control(x, m.reg, x->gpr[m.operand.reg] & mask_for(width));
         set_reg(x, m.operand.reg, width, m.reg == 0 ? x->cr0 :
-            m.reg == 2 ? x->cr2 : m.reg == 3 ? x->cr3 : x->cr4);
+            m.reg == 2 ? x->cr2 : m.reg == 3 ? x->cr3 : m.reg == 4 ? x->cr4 : x->apic.priority >> 4);
         return true;
     }
     case 0x30: case 0x32: return privileged(x) && msr(x, op == 0x30);
-    case 0x31:
-        set_reg(x, X86_AX, 4, x->ticks);
-        set_reg(x, X86_DX, 4, x->ticks >> 32);
-        return true;
+    case 0x31: return read_timestamp(x, false);
     case 0xae: {
         if (d->rep) return fsgsbase(d);
         ModRM m = modrm(d);
@@ -2013,7 +2857,7 @@ static u32 string_bulk(Decode *d, u32 width, bool copy, u64 src, u64 dst, u64 co
     X86 *x = d->x;
     const X86PageMemo *code = &x->code_page;
     u64 page = x->rip & ~PAGE_MASK, offset = x->rip & PAGE_MASK;
-    if (!x->mode64 || d->addr32 || (x->flags & DF) || x->irq_shadow || count < 2 ||
+    if (!x->mode64 || d->addr32 || (x->flags & (DF | TF)) || x->debug_data || x->irq_shadow || count < 2 ||
         (copy && (d->segment == 0x64 || d->segment == 0x65)) ||
         !code->watch_end || code->linear != page || offset + d->length > 4096) return 0;
     count = min_size(count, (4096 - (dst & PAGE_MASK)) / width);
@@ -2053,7 +2897,8 @@ static bool string_op(Decode *d, u32 width, u8 op, u64 budget) {
     u64 src = x->gpr[X86_SI] & mask, dst = x->gpr[X86_DI] & mask;
     u32 n = 0;
     if (d->rep && !compare && count > 1)
-        n = string_bulk(d, width, source, src, dst, min_size(count, min_size(budget, x->event_at - x->ticks)));
+        n = string_bulk(d, width, source, src, dst,
+            min_size(count, min_size(budget, x->event_at - x->ticks)));
     if (n) {
         d->extra_steps = n - 1;
 #ifdef RT_DIAGNOSTICS
@@ -2141,6 +2986,7 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
         x->rip = d->next;
         if (!deliver_event(x, vector, SOFTWARE, 0)) { x->rip = rip; return false; }
         d->next = x->rip;
+        d->suppress_debug = true;
         return true;
     }
     case 0xf5: x->flags ^= CF; return true;
@@ -2171,13 +3017,20 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
         return true;
     case 0x9b:
         return (x->cr0 & (MP | TS)) != (MP | TS) || exception(x, NM, 0, "FWAIT unavailable", x->rip);
+    case 0x9e:
+        x->flags = (x->flags & ~(SF | ZF | AF | PF | CF)) | ((x->gpr[X86_AX] >> 8) & (SF | ZF | AF | PF | CF));
+        return true;
+    case 0x9f:
+        x->gpr[X86_AX] = (x->gpr[X86_AX] & ~0xff00ull) |
+            (((x->flags & (SF | ZF | AF | PF | CF)) | 2) << 8);
+        return true;
     case 0x9c: case 0x9d: {
         if (d->op16) return unsupported(x, "16-bit PUSHF/POPF");
         if (op == 0x9c) return push(x, x->flags & ~(RF | VM));
         u32 width = x->mode64 ? 8u : 4u;
         u64 flags;
         if (!stack_read(x, width, &flags)) return false;
-        if (flags & (IOPL | NT | TF)) return unsupported(x, "POPF flags");
+        if (flags & (IOPL | NT)) return unsupported(x, "POPF flags");
         set_reg(x, X86_SP, width, x->gpr[X86_SP] + width);
         u64 change = RFLAGS_MASK & ~(RF | VM | (x->cpl ? IF : 0));
         x->flags = (x->flags & ~(change | RF)) | (flags & change) | 2;
@@ -2319,6 +3172,7 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
                 x->seg[m.group] = (u16)a;
                 if (m.group == X86_FS) x->fs_base = 0;
                 if (m.group == X86_GS) x->gs_base = 0;
+                if (m.group == X86_SS) x->irq_shadow = -2;
                 return true;
             }
             if (m.group >= X86_FS) return unsupported(x, "non-null FS or GS selector");
@@ -2330,6 +3184,7 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
                 (m.group == X86_SS && !(desc & (1ull << 54)))))
                 return unsupported(x, "non-flat protected-mode data segment");
             x->seg[m.group] = (u16)a;
+            if (m.group == X86_SS) x->irq_shadow = -2;
             return true;
         }
         if (!operand_read(d, m.operand, width, &a)) return false;
@@ -2407,11 +3262,14 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
 }
 
 void x86_init(X86 *x, u8 *ram, usize size, u32 entry) {
-    *x = (X86){.ram = ram, .ram_size = size, .rip = entry, .flags = 2, .cr0 = PE | 16, .event_at = USIZE_MAX,
+    *x = (X86){.ram = ram, .ram_size = size, .rip = entry, .flags = 2, .cr0 = PE | 16,
+               .event_at = USIZE_MAX, .bus_deadline = USIZE_MAX,
                .watch_low = USIZE_MAX,
                .dr = {[6] = 0xffff0ff0u, [7] = 0x400},
                .seg = {0x10, 8, 0x10, 0x10}, .apic = {
                    .base_msr = LAPIC_BASE | LAPIC_ENABLE | (1ull << 8), .spurious = 0xff, .timer_lvt = 1u << 16,
+                   .timer_at = USIZE_MAX, .destination = 0xffffffffu,
+                   .lvt = {0x10000, 0x10000, 0x10000, 0x10000, 0x10000},
                }};
     fpu_reset(&x->fpu);
     x->fpu.mxcsr = 0x1f80;
@@ -2476,9 +3334,18 @@ X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
     for (;;) {
         if (until && x->rip == *until) return X86_REACHED;
         if (!budget) return X86_LIMIT;
-        if (x->ticks >= x->event_at || (x->irq_pending && x86_irq_ready(x))) return X86_EVENT;
+        if (x->ticks >= x->event_at ||
+            ((x->irq_pending || x->apic.ready) && x86_irq_ready(x))) return X86_EVENT;
         budget--;
-        if (x->flags & RF) x->flags &= ~RF;
+        u32 debug = 0;
+        if (__builtin_expect(((x->flags & (RF | TF)) | (x->dr[7] & 0xff)) != 0, 0)) {
+            debug = debug_before(x);
+            if (debug & DEBUG_STOP) return x->stop;
+            if (debug & DEBUG_DELIVERED) {
+                x->ticks++;
+                continue;
+            }
+        }
         Decode d = {.x = x, .next = x->rip};
         const X86PageMemo *code = &x->code_page;
         if (code->watch_end && (d.next & ~PAGE_MASK) == code->linear) {
@@ -2493,6 +3360,7 @@ X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
         u8 op = decode_head(&d);
         if (x->stop == X86_RUNNING) x->opcode = op;
         if (!execute(&d, op, budget + 1)) {
+            if (debug & DEBUG_WATCH) x->debug_data = false;
             if (!deliver_exception(x)) return x->stop;
             x->ticks++;
             continue;
@@ -2500,9 +3368,10 @@ X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
         x->rip = x->mode64 ? d.next : (u32)d.next;
         budget -= d.extra_steps;
         x->ticks += 1 + d.extra_steps;
-        if (x->irq_shadow) x->irq_shadow--;
+        if (x->irq_shadow) x->irq_shadow += x->irq_shadow < 0 ? 1 : -1;
         x->in_repeat = d.repeat;
         if (!d.repeat) x->retired++;
+        if (__builtin_expect(debug != 0, 0) && !debug_after(x, debug, d.suppress_debug)) return x->stop;
         if (x->stop != X86_RUNNING) return x->stop;
     }
 }

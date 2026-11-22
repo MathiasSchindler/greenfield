@@ -163,7 +163,7 @@ static u8 uart_iir(const Uart *u) {
 
 static void uart_irq(Pc *pc) {
     bool line = (pc->uart.regs[4] & 8) && uart_iir(&pc->uart) != 1;
-    if (line && !pc->uart.irq_line) pc_raise(pc, IRQ_SERIAL);
+    if (line != pc->uart.irq_line) pc_irq_line(pc, IRQ_SERIAL, line);
     pc->uart.irq_line = line;
 }
 
@@ -210,9 +210,16 @@ static u8 uart_read(Pc *pc, u32 i) {
 }
 
 bool pc_irq_unmasked(const Pc *pc, u32 irq) {
+    if (irq < IOAPIC_PINS && !(pc->redirection[irq] & 0x10000) && (pc->cpu->apic.base_msr & 0x800) &&
+        (pc->cpu->apic.spurious & 0x100)) return true;
+    if (irq >= 16) return false;
     const Pic *master = &pc->pic[0];
-    return irq < 8 && !master->phase && !(master->mask & (1u << irq)) &&
-        !(master->active & ((2u << irq) - 1));
+    u32 line = irq < 8 ? irq : 2;
+    if (master->phase || (master->mask & (1u << line)) || (master->active & ((2u << line) - 1))) return false;
+    if (irq < 8) return true;
+    const Pic *slave = &pc->pic[1];
+    line = irq - 8;
+    return !slave->phase && !(slave->mask & (1u << line)) && !(slave->active & ((2u << line) - 1));
 }
 
 static u8 pic_ready(const Pic *pic) {
@@ -221,23 +228,102 @@ static u8 pic_ready(const Pic *pic) {
     return pic->pending & (u8)~pic->mask & (u8)limit;
 }
 
-static void refresh_irq(Pc *pc) { pc->cpu->irq_pending = pic_ready(&pc->pic[0]) != 0; }
+static void refresh_irq(Pc *pc) {
+    Pic *master = &pc->pic[0], *slave = &pc->pic[1];
+    if (pic_ready(slave)) master->pending |= 1u << 2;
+    else master->pending &= (u8)~(1u << 2);
+    pc->cpu->irq_pending = pic_ready(master) != 0;
+}
+
+static void ioapic_raise(Pc *pc, u32 irq, bool edge) {
+    u64 entry = pc->redirection[irq];
+    u32 pin = 1u << irq;
+    bool level = (entry & 0x8000) != 0;
+    if ((entry & 0x10000) || (entry >> 56) || (entry & 0xf00) || (u8)entry < 16) return;
+    if (level ? !(pc->io_lines & pin) || (pc->io_remote & pin) : !edge) return;
+    if (!(pc->cpu->apic.base_msr & 0x800) || !(pc->cpu->apic.spurious & 0x100)) return;
+    if (level) { pc->io_remote |= pin; pc->io_vector[irq] = (u8)entry; }
+    x86_apic_raise(pc->cpu, (u8)entry, level);
+}
+
+static void ioapic_eoi(void *bus, u8 vector) {
+    Pc *pc = bus;
+    for (u32 irq = 0; irq < IOAPIC_PINS; irq++)
+        if ((pc->io_remote & (1u << irq)) && pc->io_vector[irq] == vector) {
+            pc->io_remote &= ~(1u << irq);
+            ioapic_raise(pc, irq, false);
+        }
+}
+
+static bool ioapic_access(void *bus, u32 offset, u32 width, bool write, u64 *value) {
+    Pc *pc = bus;
+    if (width != 4) return false;
+    if (!offset) {
+        if (write) pc->io_index = (u8)*value;
+        else *value = pc->io_index;
+        return true;
+    }
+    if (offset != 0x10) return false;
+    u32 index = pc->io_index;
+    if (index == 0 || index == 2) {
+        if (write && index == 0) pc->io_id = (u32)*value & 0x0f000000u;
+        else if (!write) *value = pc->io_id;
+        return true;
+    }
+    if (index == 1) {
+        if (!write) *value = 0x11 | ((IOAPIC_PINS - 1) << 16);
+        return true;
+    }
+    if (index < 0x10 || index >= 0x10 + 2 * IOAPIC_PINS) return false;
+    u32 irq = (index - 0x10) >> 1;
+    u64 *entry = &pc->redirection[irq];
+    if (index & 1) {
+        if (write) *entry = (u32)*entry | ((*value & 0xff000000u) << 32);
+        else *value = *entry >> 32;
+    } else if (write) {
+        *entry = (*entry & 0xffffffff00000000ull) | (*value & 0x1afffu);
+        ioapic_raise(pc, irq, false);
+    } else *value = (u32)*entry | ((pc->io_remote & (1u << irq)) ? 0x4000u : 0);
+    return true;
+}
+
+void pc_irq_line(Pc *pc, u32 irq, bool asserted) {
+    if (irq >= IOAPIC_PINS) die("emu: invalid IRQ line");
+    u32 pin = 1u << irq;
+    bool rising = asserted && !(pc->io_lines & pin);
+    if (asserted) pc->io_lines |= pin;
+    else pc->io_lines &= ~pin;
+    if (asserted) ioapic_raise(pc, irq, rising);
+    if (rising && irq < 16 && irq != 2) {
+        pc->pic[irq >> 3].pending |= (u8)(1u << (irq & 7));
+        refresh_irq(pc);
+    }
+}
 
 void pc_raise(Pc *pc, u32 irq) {
-    if (irq >= 8) die("emu: invalid master PIC IRQ line");
-    pc->pic[0].pending |= (u8)(1u << irq);
-    refresh_irq(pc);
+    pc_irq_line(pc, irq, true);
+    pc_irq_line(pc, irq, false);
 }
 
 bool pc_deliver(Pc *pc) {
+    if (pc->cpu->apic.ready) return x86_apic_deliver(pc->cpu);
     Pic *pic = &pc->pic[0];
     u8 ready = pic_ready(pic);
     if (!ready || !x86_irq_ready(pc->cpu)) return false;
     u32 irq = (u32)__builtin_ctz((u32)ready);
-    if (!x86_deliver_irq(pc->cpu, (u8)(pic->vector + irq))) return false;
+    u32 line = irq;
+    Pic *slave = &pc->pic[1];
+    u8 low = pic_ready(slave);
+    if (irq == 2 && low) line = 8u + (u32)__builtin_ctz((u32)low);
+    u8 vector = line < 8 ? (u8)(pic->vector + irq) : (u8)(slave->vector + line - 8);
+    if (!x86_deliver_irq(pc->cpu, vector)) return false;
     pic->pending &= (u8)~(1u << irq);
-    pic->active |= (u8)(1u << irq);
-    pc->delivered[irq]++;
+    if (!pic->auto_eoi) pic->active |= (u8)(1u << irq);
+    if (line >= 8) {
+        slave->pending &= (u8)~(1u << (line - 8));
+        if (!slave->auto_eoi) slave->active |= (u8)(1u << (line - 8));
+    }
+    pc->delivered[line]++;
     refresh_irq(pc);
     return true;
 }
@@ -250,14 +336,15 @@ static bool pic_write(Pic *p, bool data, u8 value) {
         if (value != 0x11) return false;
         p->phase = 1;
         p->active = p->pending = 0;
-        p->read_active = false;
+        p->read_active = p->auto_eoi = false;
         return true;
     }
     switch (p->phase) {
     case 1: p->vector = value & 0xf8; p->phase = 2; break;
     case 2: p->cascade = value; p->phase = 3; break;
     case 3:
-        if (value != 1) return false;
+        if (value != 1 && value != 3) return false;
+        p->auto_eoi = (value & 2) != 0;
         p->phase = 0;
         break;
     default: p->mask = value; break;
@@ -273,7 +360,7 @@ static bool pit_write(Pc *pc, u16 port, u8 value) {
         if (value != 0x30 && value != 0x34 && value != 0x36 && value != 0x38) return false;
         pit->phase = 1;
         pit->mode = (value >> 1) & 7;
-        pc->cpu->event_at = USIZE_MAX;
+        x86_set_bus_deadline(pc->cpu, USIZE_MAX);
         return true;
     }
     if (pit->phase == 1) {
@@ -286,7 +373,7 @@ static bool pit_write(Pc *pc, u16 port, u8 value) {
     pit->period = divisor ? divisor : 65536;
     pit->phase = 1;
     // Mode 4 raises OUT again one cycle after the terminal-count strobe.
-    pc->cpu->event_at = deadline(pc->cpu->ticks, (pit->period + (pit->mode == 4)) * pc->pit_scale);
+    x86_set_bus_deadline(pc->cpu, deadline(pc->cpu->ticks, (pit->period + (pit->mode == 4)) * pc->pit_scale));
     return true;
 }
 
@@ -342,11 +429,12 @@ static u8 pit2_read(Pc *pc) {
 
 void pc_tick(Pc *pc) {
     X86 *x = pc->cpu;
-    if (x->event_at == USIZE_MAX || x->ticks < x->event_at) return;
-    u64 elapsed = x->ticks - x->event_at;
+    x86_apic_tick(x);
+    if (x->bus_deadline == USIZE_MAX || x->ticks < x->bus_deadline) return;
+    u64 elapsed = x->ticks - x->bus_deadline;
     u32 period = pc->pit.period * pc->pit_scale;
-    x->event_at = (pc->pit.mode == 2 || pc->pit.mode == 3) ?
-        deadline(x->ticks, period - (u32)(elapsed % period)) : USIZE_MAX;
+    x86_set_bus_deadline(x, (pc->pit.mode == 2 || pc->pit.mode == 3) ?
+        deadline(x->ticks, period - (u32)(elapsed % period)) : USIZE_MAX);
     pc_raise(pc, IRQ_PIT);
 }
 
@@ -448,4 +536,7 @@ void pc_init(Pc *pc, X86 *cpu) {
     cpu->in = pc_read;
     cpu->out = pc_write;
     cpu->bus = pc;
+    cpu->ioapic_mmio = ioapic_access;
+    cpu->apic_eoi = ioapic_eoi;
+    for (u32 irq = 0; irq < IOAPIC_PINS; irq++) pc->redirection[irq] = 0x10000;
 }

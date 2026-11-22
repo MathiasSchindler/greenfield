@@ -146,14 +146,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     if (argc < 2) die("usage: emu IMAGE [--until HEX_ADDRESS] [--max-steps COUNT]"
         " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]"
         " [--ram-mib COUNT] [--initrd FILE] [--cmdline TEXT] [--until-serial TEXT]"
-        " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE]");
+        " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE] [--apic]");
     u64 target, budget = 1000000;
     u64 trace = 0, handoff = 0, handoff_ns = 0;
     const u64 *until = 0;
     const char *input = 0, *keyboard = 0, *initrd_path = 0, *command = 0, *serial_mark = 0, *disk_path = 0;
     usize ram_mib = 0;
     u64 pit_goal = 0;
-    bool have_budget = false, stdin_mode = false, vga = false, timed = false;
+    bool have_budget = false, stdin_mode = false, vga = false, timed = false, apic = false;
     for (int i = 2; i < argc; i++) {
         if (text_equal(argv[i], "--stdin")) {
             if (stdin_mode || input) die("emu: duplicate --stdin or --serial-input");
@@ -163,6 +163,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if (text_equal(argv[i], "--vga-text")) {
             if (vga) die("emu: duplicate --vga-text");
             vga = true;
+            continue;
+        }
+        if (text_equal(argv[i], "--apic")) {
+            if (apic) die("emu: duplicate --apic");
+            apic = true;
             continue;
         }
         if (i + 1 == argc) die("emu: option needs a value");
@@ -207,7 +212,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     Image image = read_image(files, io, argv[1], IMAGE_MAX), initrd = {0}, disk = {0};
     bool is_linux = linux_bzimage(image.data, image.size);
     if (is_linux && !have_budget) budget = 1500000000;
-    if (!is_linux && (initrd_path || command)) die("emu: --initrd and --cmdline require a Linux bzImage");
+    if (!is_linux && (initrd_path || command || apic)) die("emu: --initrd, --cmdline and --apic require a Linux bzImage");
     if (initrd_path) {
         initrd = read_image(files, io, initrd_path, IMAGE_MAX);
         if (!initrd.size) die("emu: empty Linux initrd");
@@ -229,6 +234,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         elf ? multiboot2_load(&cpu, ram, ram_size, image.data, image.size) :
         multiboot_load(&cpu, ram, ram_size, image.data, image.size);
     if (error) die(error);
+    if (apic) linux_apic_tables(&cpu);
     arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
     Pc pc;
@@ -281,12 +287,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
             }
             bool serial_ready = pc_irq_unmasked(&pc, IRQ_SERIAL) && (pc.uart.regs[1] & 1);
             bool advance_timer = pc.delivered[IRQ_PIT] < pit_goal || (is_linux && (!stdin_mode || !serial_ready));
-            if (!cpu.irq_pending && advance_timer && cpu.event_at != USIZE_MAX &&
-                pc_irq_unmasked(&pc, IRQ_PIT)) {
-                cpu.ticks = cpu.event_at;
+            u64 next = advance_timer && pc_irq_unmasked(&pc, IRQ_PIT) ? cpu.bus_deadline : USIZE_MAX;
+            if ((!stdin_mode || !serial_ready) && x86_apic_timer_unmasked(&cpu))
+                next = min_size(next, cpu.apic.timer_at);
+            if (!cpu.irq_pending && !cpu.apic.ready && next != USIZE_MAX) {
+                cpu.ticks = next;
                 pc_tick(&pc);
             }
-            if (!cpu.irq_pending && stdin_mode) {
+            if (!cpu.irq_pending && !cpu.apic.ready && stdin_mode) {
                 if (!budget) { state = X86_LIMIT; break; }
                 if (!serial_ready)
                     die("emu: halted without COM1 receive IRQ enabled");
@@ -301,7 +309,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 }
             }
         }
-        if (cpu.irq_pending && x86_irq_ready(&cpu)) {
+        if ((cpu.irq_pending || cpu.apic.ready) && x86_irq_ready(&cpu)) {
             if (!budget) { state = X86_LIMIT; break; }
             if (!pc_deliver(&pc)) { state = cpu.stop; break; }
         } else if (state == X86_HALTED) break;
@@ -373,6 +381,10 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         out_text(&o, ": "); out_text(&o, cpu.why);
     }
     if (stdin_mode && state == X86_EXITED) { out_text(&o, " serial-irqs="); out_u64(&o, pc.delivered[IRQ_SERIAL]); }
+    if (apic) {
+        out_text(&o, " apic-irqs="); out_u64(&o, cpu.apic.delivered);
+        out_text(&o, " deadline-irqs="); out_u64(&o, cpu.apic.deadline_raised);
+    }
     if (pit_goal || keyboard) {
         out_text(&o, " pit-irqs="); out_u64(&o, pc.delivered[IRQ_PIT]);
         out_text(&o, " ps2-irqs="); out_u64(&o, pc.delivered[IRQ_KEYBOARD]);

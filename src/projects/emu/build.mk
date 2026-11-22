@@ -1,5 +1,5 @@
 .PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
-	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-login-check emu-differential-check
+	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check emu-differential-check
 
 ifeq ($(LTO),0)
 EMU_DIR := src/projects/emu
@@ -94,6 +94,9 @@ emu-alpine-userspace-check: emu $(EMU_SMALL_INITRD)
 emu-alpine-qemu-userspace-check: $(EMU_SMALL_INITRD)
 	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_QEMU)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
 		--qemu-userspace "$(EMU_SMALL_INITRD)"
+emu-alpine-apic-check: emu $(EMU_SMALL_INITRD)
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
+		--apic-userspace "$(EMU_SMALL_INITRD)"
 emu-alpine-login-check: emu
 	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" --login
 emu-alpine-bench: emu
@@ -101,6 +104,6 @@ emu-alpine-bench: emu
 		--bench "$(EMU_ALPINE_RUNS)" $(if $(EMU_BASELINE),"$(EMU_BASELINE)")
 else
 emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
-emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-login-check emu-differential-check:
+emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check emu-differential-check:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif

@@ -12,10 +12,15 @@ typedef enum X86Io { X86_IO_MISSING, X86_IO_OK, X86_IO_EXIT, X86_IO_REACHED } X8
 typedef bool X86In(void *bus, u16 port, u32 width, u32 *value);
 typedef X86Io X86Out(void *bus, u16 port, u32 width, u32 value);
 typedef bool X86Mmio(void *bus, u32 offset, u32 width, bool write, u64 *value);
+typedef void X86Eoi(void *bus, u8 vector);
+#define X86_IOAPIC_BASE 0xfec00000ull
 
 typedef struct X86Apic {
     u64 base_msr;
-    u32 priority, spurious, timer_lvt, timer_divide;
+    u64 timer_at, tsc_deadline, delivered, deadline_raised;
+    u32 priority, spurious, timer_lvt, timer_divide, timer_initial;
+    u32 irr[8], isr[8], tmr[8], icr_high, lvt[5], logical, destination;
+    bool ready, advertised;
 } X86Apic;
 
 typedef struct X86PageMemo {
@@ -50,13 +55,16 @@ typedef struct X86 {
     u64 gpr[16], rip, flags, cr0, cr3, cr4, efer, gdt;
     u16 gdt_limit, seg[6];
     bool mode64;
-    u8 cpl, irq_shadow;
+    u8 cpl;
+    signed char irq_shadow; // Negative for MOV SS, which also inhibits debug traps.
     bool irq_pending, in_repeat;
     u64 repeat_flags;
     u64 idt, tss, fs_base, gs_base, kernel_gs_base, star, lstar, cstar, fmask;
     u64 sysenter_cs, sysenter_sp, sysenter_ip;
-    u64 cr2;
+    u64 cr2, tsc_aux;
     u64 dr[8];
+    u8 debug_hits;
+    bool debug_data;
     u32 fault_error;
     u8 fault_vector;
     bool fault_pending;
@@ -67,10 +75,12 @@ typedef struct X86 {
     X86In *in;
     X86Out *out;
     void *bus;
-    X86Mmio *mmio;
+    X86Mmio *mmio, *ioapic_mmio;
+    X86Eoi *apic_eoi;
     u64 mmio_base;
     u32 mmio_size;
-    u64 retired, ticks, event_at, fault_address;
+    u64 retired, ticks;
+    u64 event_at, bus_deadline, fault_address; // event_at is the earlier of the bus and local APIC deadlines.
     u64 watch_low, watch_high;
     X86PageMemo code_page, data_pages[X86_DATA_PAGES];
     X86Decoded decoded[X86_DECODED_ENTRIES];
@@ -89,12 +99,18 @@ void x86_init(X86 *x, u8 *ram, usize size, u32 entry);
 X86Stop x86_run(X86 *x, u64 budget, const u64 *until);
 bool x86_irq_ready(const X86 *x);
 bool x86_deliver_irq(X86 *x, u8 vector);
+void x86_set_bus_deadline(X86 *x, u64 when);
+void x86_apic_raise(X86 *x, u8 vector, bool level);
+void x86_apic_tick(X86 *x);
+bool x86_apic_deliver(X86 *x);
+bool x86_apic_timer_unmasked(const X86 *x);
 bool x86_dma_write(X86 *x, u64 address, const void *source, usize size);
 const char *multiboot_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize image_size);
 const char *multiboot2_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize image_size);
 bool linux_bzimage(const u8 *image, usize bytes);
 const char *linux_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize bytes,
                       const u8 *initrd, usize initrd_bytes, const char *command);
+void linux_apic_tables(X86 *x);
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "emulator hosts are little endian");
 

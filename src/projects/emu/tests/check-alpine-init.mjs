@@ -4,17 +4,22 @@ import { once } from 'node:events';
 
 const [binary, kernel, initrd, ram, engine] = process.argv.slice(2);
 const qemu = engine === '--qemu-userspace';
+const apic = engine === '--apic-userspace';
 const prompt = 'emu-init> ';
 const reply = 'alpine-shell-ok';
 const args = qemu
     ? ['-machine', 'pc,accel=tcg', '-m', ram, '-kernel', kernel, '-initrd', initrd,
         '-append', 'console=ttyS0,115200 nokaslr', '-display', 'none', '-monitor', 'none', '-serial', 'stdio']
     : [kernel, '--initrd', initrd, '--ram-mib', ram, '--max-steps', '1750000000',
-        '--stdin', '--until-serial', `\n${reply}\r\n${prompt}`];
-const guest = spawn(binary, args, { stdio: ['pipe', 'pipe', 'inherit'] });
+        '--stdin', '--until-serial', `\n${reply}\r\n${prompt}`, ...(apic ? ['--apic'] : [])];
+const guest = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
 const done = once(guest, 'close');
 const timer = setTimeout(() => guest.kill('SIGKILL'), 120000);
-let output = '', inputError, sent = false, answered = false;
+let output = '', diagnostics = '', inputError, sent = false, answered = false;
+guest.stderr.setEncoding('utf8').on('data', chunk => {
+    process.stderr.write(chunk);
+    diagnostics += chunk;
+});
 guest.stdin.on('error', error => { inputError = error; });
 guest.stdout.setEncoding('utf8').on('data', chunk => {
     process.stdout.write(chunk);
@@ -37,6 +42,10 @@ try {
     else {
         assert.equal(signal, null);
         assert.equal(status, 0);
+    }
+    if (apic) {
+        assert.match(output, /APIC: Switch to symmetric I\/O mode setup/);
+        assert.match(diagnostics, /apic-irqs=[1-9]\d* deadline-irqs=[1-9]\d*/);
     }
     console.log('\nPASS: Alpine userspace answered a serial command and displayed the next prompt');
 } finally { clearTimeout(timer); }

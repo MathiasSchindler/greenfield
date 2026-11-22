@@ -157,6 +157,115 @@ static void xmm_scalar_double(Arena *a) {
     CHECK((x.flags & 0x8d5) == 0x40 && x.fpu.mxcsr == 0x1fa0);
 }
 
+static void simd_environment(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    static const u8 add[] = {0xf3, 0x0f, 0x58, 0xc1}; // addss xmm0, xmm1
+    static const u8 divide[] = {0xf3, 0x0f, 0x5e, 0xc1}; // divss xmm0, xmm1
+    memcpy(ram + 0x5000, add, sizeof add);
+    static const u32 expected[] = {0x3f800000, 0x3f800000, 0x3f800001, 0x3f800000};
+    for (u32 i = 0; i < 4; i++) {
+        paged(&x, ram);
+        x.cr4 |= 0x600;
+        x.fpu.mxcsr = 0x1f80 | (i << 13);
+        x.fpu.xmm[0][0] = 0xdeadbeef3f800000ull;
+        x.fpu.xmm[1][0] = 0x33800000; // Half an ULP of 1.
+        CHECK(x86_run(&x, 1, 0) == X86_LIMIT);
+        if (x.fpu.xmm[0][0] != (0xdeadbeef00000000ull | expected[i]) || (x.fpu.mxcsr & 63) != 32) {
+            Out detail = {0};
+            out_text(&detail, "SIMD rounding mode "); out_u64(&detail, i);
+            out_text(&detail, ": low lane="); out_u64(&detail, (u32)x.fpu.xmm[0][0]);
+            out_text(&detail, " MXCSR="); out_u64(&detail, x.fpu.mxcsr);
+            out_char(&detail, '\n'); out_flush(&detail, 2);
+            die("unexpected SIMD rounding result or exception status");
+        }
+    }
+    paged(&x, ram);
+    x.cr4 |= 0x600;
+    x.fpu.xmm[0][0] = 0x7f800123;
+    x.fpu.xmm[1][0] = 0x3f800000;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT);
+    CHECK(x.fpu.xmm[0][0] == 0x7fc00123 && (x.fpu.mxcsr & 63) == 1);
+    for (u32 mode = 0; mode < 3; mode++) {
+        paged(&x, ram);
+        x.cr4 |= 0x600;
+        x.fpu.mxcsr |= mode == 1 ? 0x40 : mode == 2 ? 0x8000 : 0;
+        x.fpu.xmm[0][0] = x.fpu.xmm[1][0] = 1;
+        CHECK(x86_run(&x, 1, 0) == X86_LIMIT);
+        CHECK(x.fpu.xmm[0][0] == (mode ? 0u : 2u));
+        CHECK((x.fpu.mxcsr & 63) == (mode == 0 ? 2u : mode == 1 ? 0u : 0x32u));
+    }
+    memcpy(ram + 0x5000, divide, sizeof divide);
+    for (u32 enable = 0; enable < 2; enable++) {
+        paged(&x, ram);
+        x.cr4 |= 0x200 | (enable << 10);
+        x.fpu.mxcsr &= ~(1u << 9); // Unmask divide-by-zero.
+        x.fpu.xmm[0][0] = 0x3f800000;
+        CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == (enable ? 19 : 6));
+        CHECK(x.rip == 0x400000 && !x.retired && x.fpu.xmm[0][0] == 0x3f800000 && (x.fpu.mxcsr & 63) == 4);
+    }
+}
+
+static void debug_setup(X86 *x, u8 *ram) {
+    paged(x, ram);
+    x->gdt = 0x401000; x->gdt_limit = 23;
+    x->idt = 0x401100; x->idt_limit = 31;
+    x->gpr[X86_SP] = 0x401f00;
+    little_put(ram + 0x6008, 8, 0x00af9b000000ffffull);
+    little_put(ram + 0x6110, 8, 0x00408e0000080080ull);
+}
+
+static void debug_exceptions(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    static const u8 code[] = {0x9d, 0x90, 0x48, 0x89, 0x03, 0xf4}; // popfq; nop; mov [rbx], rax; hlt
+    memcpy(ram + 0x5000, code, sizeof code);
+    u64 handler = 0x400080;
+    debug_setup(&x, ram);
+    little_put(ram + 0x6f00, 8, 0x102);
+    CHECK(x86_run(&x, 2, &handler) == X86_REACHED && x.retired == 2 && (x.dr[6] & 0x4000));
+    CHECK(little_get(ram + 0x6ed8, 8) == 0x400002 && little_get(ram + 0x6ee8, 8) == 0x102);
+
+    debug_setup(&x, ram);
+    x.rip = x.dr[0] = 0x400001; x.dr[7] |= 1;
+    CHECK(x86_run(&x, 1, &handler) == X86_REACHED && !x.retired && (x.dr[6] & 1));
+    CHECK(little_get(ram + 0x6ed8, 8) == 0x400001 && (little_get(ram + 0x6ee8, 8) & 0x10000));
+
+    debug_setup(&x, ram);
+    x.rip = x.dr[0] = 0x400001; x.dr[7] |= 1; x.flags |= 0x10000;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.rip == 0x400002 && !(x.dr[6] & 1));
+
+    debug_setup(&x, ram);
+    x.rip = 0x400002; x.dr[0] = 0x401084; x.dr[7] |= 0xd0001;
+    x.gpr[X86_AX] = 0x88776655; x.gpr[X86_BX] = 0x401080;
+    CHECK(x86_run(&x, 1, &handler) == X86_REACHED && x.retired == 1 && (x.dr[6] & 1));
+    CHECK(little_get(ram + 0x6080, 8) == 0x88776655 && little_get(ram + 0x6ed8, 8) == 0x400005);
+
+    static const u8 load_ss[] = {0x8e, 0xd0, 0x90}; // mov ss, ax; nop
+    debug_setup(&x, ram);
+    CHECK(x86_dma_write(&x, 0x5000, load_ss, sizeof load_ss));
+    x.flags = 0x302;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.rip == 0x400002 && !x86_irq_ready(&x));
+    CHECK(!(x.dr[6] & 0x4000));
+    CHECK(x86_run(&x, 1, &handler) == X86_REACHED && (x.dr[6] & 0x4000));
+    CHECK(little_get(ram + 0x6ed8, 8) == 0x400003);
+}
+
+static void atomic_pair_faults(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    static const u8 code[] = {0xf0, 0x48, 0x0f, 0xc7, 0x0b}; // lock cmpxchg16b [rbx]
+    memcpy(ram + 0x5000, code, sizeof code);
+    paged(&x, ram);
+    x.gpr[X86_BX] = 0x401001;
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == 13 && !x.retired);
+    paged(&x, ram);
+    x.gpr[X86_BX] = 0x401000;
+    little_put(ram + 0x4008, 8, 0x6001);
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == 14 && x.fault_error == 3);
+    CHECK(x.cr2 == 0x401000 && x.gpr[X86_AX] == 0 && x.gpr[X86_DX] == 0 && !x.retired);
+}
+
 static void x87_binary80(Arena *a) {
     static const u8 code[] = {
         0xdb, 0x03,                   // fildl [rbx]
@@ -336,12 +445,12 @@ static void repeat_bulk(Arena *a) {
     x.gpr[X86_DI] = 0x402000;
     x.gpr[X86_CX] = 7;
     x.flags = 0x203;
-    x.event_at = 4;
+    x86_set_bus_deadline(&x, 4);
     CHECK(x86_run(&x, 12, 0) == X86_EVENT && x.ticks == 4 && !x.retired);
     CHECK(x.rip == 0x400000 && x.in_repeat && x.flags == 0x203);
     CHECK(x.gpr[X86_CX] == 3 && x.gpr[X86_DI] == 0x402020 && x.gpr[X86_SI] == 0x401020);
     CHECK(!memcmp(ram + 0x6000, ram + 0x7000, 32) && !little_get(ram + 0x7020, 8));
-    x.event_at = USIZE_MAX;
+    x86_set_bus_deadline(&x, USIZE_MAX);
     CHECK(x86_run(&x, 2, 0) == X86_LIMIT && x.ticks == 6 && x.gpr[X86_CX] == 1);
     CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.ticks == 8 && x.retired == 2 && !x.in_repeat);
     CHECK(!memcmp(ram + 0x6000, ram + 0x7000, 56));
@@ -488,6 +597,105 @@ static void timer_pic(Arena *a) {
     x.ticks++;
     pc_tick(&pc);
     CHECK(pc.pic[0].pending == 1 && x.event_at == USIZE_MAX);
+}
+
+static void apic_store(X86 *x, u64 address, u32 value) {
+    static const u8 code[] = {0x89, 0x03}; // mov [rbx], eax
+    CHECK(x86_dma_write(x, 0x5000, code, sizeof code));
+    x->rip = 0x400000;
+    x->gpr[X86_BX] = address; x->gpr[X86_AX] = value;
+    CHECK(x86_run(x, 1, 0) == X86_LIMIT);
+}
+
+static u32 apic_read(X86 *x, u64 address) {
+    static const u8 code[] = {0x8b, 0x03}; // mov eax, [rbx]
+    CHECK(x86_dma_write(x, 0x5000, code, sizeof code));
+    x->rip = 0x400000;
+    x->gpr[X86_BX] = address;
+    CHECK(x86_run(x, 1, 0) == X86_LIMIT);
+    return (u32)x->gpr[X86_AX];
+}
+
+static void apic_interrupts(Arena *a) {
+    enum { LOCAL = 0x402000, ROUTER = 0x403000 };
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    debug_setup(&x, ram);
+    Pc pc;
+    pc_init(&pc, &x);
+    x.idt_limit = 0x44f;
+    pc.pic[0].mask = pc.pic[1].mask = 0xff;
+    little_put(ram + 0x4010, 8, 0xfee00003);
+    little_put(ram + 0x4018, 8, X86_IOAPIC_BASE | 3);
+    little_put(ram + 0x6510, 8, 0x00408e0000080080ull);
+    little_put(ram + 0x6540, 8, 0x00408e0000080090ull);
+    apic_store(&x, LOCAL + 0xf0, 0x1ff);
+    apic_store(&x, LOCAL + 0x3e0, 0xb); // Divide by one.
+    apic_store(&x, LOCAL + 0x320, 0x41);
+    u64 start = x.ticks;
+    apic_store(&x, LOCAL + 0x380, 8);
+    CHECK(x.apic.timer_at == start + 8 && apic_read(&x, LOCAL + 0x390) == 7);
+    x86_set_bus_deadline(&x, start + 5);
+    CHECK(x.event_at == start + 5);
+    x.ticks = start + 5;
+    CHECK(x86_run(&x, 1, 0) == X86_EVENT);
+    pc_tick(&pc);
+    CHECK(x.event_at == start + 8 && !x.apic.ready);
+    x.ticks = start + 8;
+    CHECK(x86_run(&x, 1, 0) == X86_EVENT);
+    pc_tick(&pc);
+    CHECK(x.apic.ready && x.apic.timer_at == USIZE_MAX);
+    apic_store(&x, LOCAL + 0x80, 0x40);
+    CHECK(!x.apic.ready);
+    apic_store(&x, LOCAL + 0x80, 0);
+    x.flags |= 0x200;
+    CHECK(pc_deliver(&pc) && x.rip == 0x400080 && x.apic.delivered == 1);
+    CHECK(apic_read(&x, LOCAL + 0xa0) == 0x40);
+    apic_store(&x, LOCAL + 0xb0, 0);
+    CHECK(apic_read(&x, LOCAL + 0xa0) == 0);
+
+    apic_store(&x, LOCAL + 0x320, 0x20041);
+    start = x.ticks;
+    apic_store(&x, LOCAL + 0x380, 5);
+    x.ticks = start + 17;
+    pc_tick(&pc);
+    CHECK(x.apic.ready && x.apic.timer_at == start + 20);
+    x.flags |= 0x200;
+    CHECK(pc_deliver(&pc) && x.apic.delivered == 2);
+    apic_store(&x, LOCAL + 0xb0, 0);
+    x86_set_bus_deadline(&x, start + 100);
+    CHECK(x.event_at == start + 20);
+    apic_store(&x, LOCAL + 0x380, 0);
+    CHECK(x.event_at == start + 100);
+    x86_set_bus_deadline(&x, USIZE_MAX);
+
+    apic_store(&x, ROUTER, 0x10 + 2 * IRQ_DISK);
+    apic_store(&x, ROUTER + 0x10, 0x8044); // Level-triggered vector 0x44.
+    pc_irq_line(&pc, IRQ_DISK, true);
+    CHECK(x.apic.ready && apic_read(&x, ROUTER + 0x10) == 0xc044);
+    x.flags |= 0x200;
+    CHECK(pc_deliver(&pc) && x.rip == 0x400090 && !x.apic.ready);
+    apic_store(&x, LOCAL + 0xb0, 0);
+    CHECK(x.apic.ready); // EOI while the device holds its line resubmits the interrupt.
+    x.flags |= 0x200;
+    CHECK(pc_deliver(&pc));
+    pc_irq_line(&pc, IRQ_DISK, false);
+    apic_store(&x, LOCAL + 0xb0, 0);
+    CHECK(apic_read(&x, ROUTER + 0x10) == 0x8044 && !x.apic.ready);
+
+    static const u8 wrmsr[] = {0x0f, 0x30};
+    apic_store(&x, LOCAL + 0x320, 0x40041);
+    CHECK(x86_dma_write(&x, 0x5000, wrmsr, sizeof wrmsr));
+    x.rip = 0x400000;
+    x.gpr[X86_CX] = 0x6e0; x.gpr[X86_DX] = 0;
+    x.gpr[X86_AX] = start = x.ticks + 7;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.apic.timer_at == start);
+    x.ticks = start - 1;
+    pc_tick(&pc);
+    CHECK(!x.apic.ready);
+    x.ticks++;
+    pc_tick(&pc);
+    CHECK(x.apic.ready && x.apic.deadline_raised == 1 && !x.apic.tsc_deadline && x.apic.timer_at == USIZE_MAX);
 }
 
 static void divide(Arena *a) {
@@ -909,9 +1117,10 @@ static void readonly_disk(Arena *a) {
 }
 
 static void (*const tests[])(Arena *) = {
-    execution, arithmetic, paging, address_override, xmm_integer, xmm_scalar_double, x87_binary80,
+    execution, arithmetic, paging, address_override, xmm_integer, xmm_scalar_double, simd_environment, x87_binary80,
+    debug_exceptions, atomic_pair_faults,
     task_register, user_entry, repeat_bounds, repeat_bulk, string_compare,
-    interrupt_wake, timer_pic, divide, atomics, segment_base,
+    interrupt_wake, timer_pic, apic_interrupts, divide, atomics, segment_base,
     decoder_bounds, fetch_boundary, page_memo, decoded_coherence, loader, elf_loader, linux_loader, legacy_ports, rtc_vga, readonly_disk,
 };
 

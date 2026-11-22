@@ -10,7 +10,7 @@ trap 'exit 1' HUP INT TERM
 
 printf 'Alpine check: extracting the kernel.\n' >&2
 bsdtar -xOf "$iso" boot/vmlinuz-virt >"$work/kernel"
-if [ "${5-}" = --userspace ] || [ "${5-}" = --qemu-userspace ]; then
+if [ "${5-}" = --userspace ] || [ "${5-}" = --qemu-userspace ] || [ "${5-}" = --apic-userspace ]; then
     printf 'Alpine userspace check: booting the diskless serial fixture with %s MiB.\n' "$ram" >&2
     node "$(dirname "$0")/check-alpine-init.mjs" "$emu" "$work/kernel" "$6" "$ram" "$5"
     exit

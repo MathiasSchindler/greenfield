@@ -19,6 +19,7 @@ make emu-differential-check  # run the same CPU probe in the emulator and QEMU
 make emu-alpine-check        # real Linux decompression and early kernel boot
 make emu-alpine-userspace-check       # diskless PID 1 answers a serial command
 make emu-alpine-qemu-userspace-check  # verify the same diskless fixture under QEMU
+make emu-alpine-apic-check   # Linux I/O APIC serial round trip and TSC-deadline interrupts
 make emu-alpine-login-check  # check stock /init, ISO reads, and the stock login prompt
 make emu-alpine-bench        # Alpine banner latency and phases through ttyS0 setup
 ```
@@ -86,8 +87,9 @@ The prototype supports four-level paging without hardware TLB staleness
 or accessed/dirty-bit updates. `INVLPG` clears the translation cache.
 It supports common integer operations, including `ADC`/`SBB`, `MOVSXD`,
 `CWD`/`CDQ`/`CQO`, signed `IDIV`, rotates, and `BSF`/`BSR`. It supports
-`XCHG`, `XADD`, `CMPXCHG`, and `LOCK` on their valid memory forms and other
-supported lockable integer operations. They run indivisibly on the one
+`XCHG`, `XADD`, `CMPXCHG`, `CMPXCHG8B`, `CMPXCHG16B`, and `LOCK` on their
+valid memory forms. It also implements `POPCNT` and long-mode `LAHF`/`SAHF`.
+The atomics run indivisibly on the one
 virtual CPU. `SCAS` and `CMPS` support both `REPE` and `REPNE`; faults
 preserve completed index/count updates and restore the comparison flags
 from before the repeated instruction.
@@ -98,12 +100,18 @@ available when enabled by CR4. The master PIC delivers timer IRQ0,
 keyboard IRQ1, and COM1 IRQ4 through the guest IDT. Long-mode delivery
 supports ring-3 entry on the TSS's ring-0 stack and IST stacks. Selected
 architectural faults (`#DE`, `#UD`, `#GP`, and `#PF`) enter the guest's
-handler, with error codes and CR2 where applicable. If delivery fails
+handler, with error codes and CR2 where applicable. Guest debugging
+supports TF single-stepping and DR0–DR3 execution, write, and read/write
+breakpoints via `#DB` and DR6/DR7. Faulting instruction breakpoints can be
+resumed with RF. I/O breakpoints and a host debugger transport are not
+implemented. `RDTSC`/`RDTSCP` use virtual ticks; `RDTSCP` returns the
+guest-programmed `IA32_TSC_AUX`, and CR4.TSD gates user-mode reads.
+If delivery fails
 or a feature is not implemented, the emulator reports the stop rather
 than pretending to execute it.
 
-The PIC models masking, priority, IRR/ISR readback, and specific and
-non-specific EOI. PIT channel 0 supports low/high byte programming in
+The cascaded PICs model masking, priority, IRR/ISR readback, and specific,
+non-specific, and automatic EOI. PIT channel 0 supports low/high byte programming in
 modes 0, 2, 3, and 4. Each emulation step advances the virtual TSC by
 one tick. For Multiboot the PIT advances at the same rate; for Linux one
 PIT cycle takes 128 CPU ticks, leaving time for the guest to do work
@@ -113,12 +121,22 @@ calibration. PCI configuration mechanism 1 models an empty bus.
 The CMOS RTC clock starts at 2000-01-01 and advances with virtual ticks.
 Calendar reads, BCD/binary mode, and CMOS storage are supported; clock
 adjustment and RTC interrupts are not. VGA models text-console register
-and palette access, not graphical rendering.
+and palette access, not graphical rendering. The I/O APIC routes fixed
+edge- and level-triggered IRQs to the single local APIC, with level
+redelivery on EOI if the device still asserts its line. The local APIC
+models priority, pending/in-service vectors, and one-shot, periodic, and
+TSC-deadline timers. x2APIC and AP startup are not implemented.
 The CPU implements x87 initialization, stack operations, selected binary80
 loads, stores and arithmetic, `FXSAVE`/`FXRSTOR`, MXCSR, and a subset of
-SSE/SSE2 moves, packed integer operations, and scalar binary32/binary64 operations.
-Floating-point arithmetic supports the default guest rounding and exception
-masks; this is not a complete FPU.
+SSE/SSE2 moves, packed integer operations, and scalar and packed
+binary32/binary64 operations. SIMD arithmetic honors MXCSR rounding,
+exception masks, denormals-are-zero and flush-to-zero; unmasked SIMD
+exceptions reach `#XM` (or `#UD` with CR4.OSXMMEXCPT clear).
+The decoder also supports SSE3 arithmetic and duplicate moves, XMM SSSE3
+shuffle and horizontal operations, and SSE4.1/4.2 operations including
+rounding, blending, dot products, packed string comparisons and CRC32C.
+CPUID exposes the SSE3 through SSE4.2 features; legacy MMX forms,
+XSAVE/AVX and full x87 exception semantics are not implemented.
 Nested fault escalation, compatibility-mode `SYSRET`, firmware, SMP, and
 virtual networking are not implemented.
 This is a development tool, not an isolation boundary for untrusted guests.
@@ -185,6 +203,15 @@ instructions. The new phase medians were 3.51 ms for loading/setup,
 In single stock-ISO login runs, host time went from 108.39 s to 104.85 s,
 with identical guest retirement and disk-read counts.
 
+Adding guest debug traps and APIC timers initially slowed the sustained
+loops even when neither was active. Moving debug work off the fast path
+and caching the next timer deadline restored pre-feature throughput. In
+25 interleaved macOS ARM64 runs, the stack loop went from 80.02 to 70.26 ms
+and the four-page loop from 120.79 to 108.86 ms, with matching guest
+instruction counts. In a separate paired run against the pre-feature
+build, the medians were within 1.2% on both loops. Alpine's first banner
+went from 9.69 to 9.11 s in three paired boots.
+
 The interpreter remembers one 4 KiB code translation and four direct-mapped
 data translations per CPU. A code hit on a fully backed RAM page seeds
 the decoder directly. Cached opcode, prefix and addressing bytes can be
@@ -209,6 +236,9 @@ without changing virtual ticks or retirement counts. The fast path stops
 at the step budget and next device deadline. Overlapping copies, MMIO,
 watched page-table writes, and writes into the running instruction fall back to
 scalar execution, preserving partial progress at faults and interrupts.
+PIT and local APIC programming update one cached earliest deadline used
+by instruction execution and REP batching. The individual deadlines
+remain separate so a halted CPU can skip timers that cannot wake it.
 
 On macOS ARM64, `make DIAGNOSTICS=1 emu` emits page-walk, warm-slice,
 decode-cache, and REP step counts on stderr. Run the benchmark images
@@ -226,7 +256,8 @@ bytewise path.
 
 `make emu-differential-check` runs the same [guest probe](tests/differential.inc)
 under both engines and compares its serial results. It covers scalar
-arithmetic and atomic operations, split accesses to non-contiguous pages,
+arithmetic and atomic operations, timestamp AUX, SIMD operations and flags,
+CRC32C, split accesses to non-contiguous pages,
 PIT interrupt frames from rings 0 and 3, and the `IRETQ`/`SYSCALL`/`SYSRETQ`
 paths. It also exercises `#DE`, `#UD` on an IST stack, `#GP`, and `#PF`
 with its error code and CR2. Debug resume (RF) is excluded from the
@@ -287,6 +318,15 @@ The CLI accepts 16 to 1,024 MiB in 2 MiB increments and up to 64 MiB each
 for the kernel and initrd. Linux defaults to 256 MiB and a 1.5-billion-step
 budget; Multiboot defaults remain 64 MiB and one million steps.
 `--cmdline` overrides the Linux command line.
+
+`--apic` adds minimal ACPI topology for the single local APIC and 24-pin
+I/O APIC to a direct Linux boot. Without it, Linux uses the original
+PIC/PIT profile. `make emu-alpine-apic-check` requires Linux to select
+symmetric I/O mode, generate TSC-deadline interrupts, and answer a live
+serial command. The tables are for interrupt discovery, not full ACPI
+firmware or power management. The original Alpine 3.24.4 ISO also reached
+its stock serial login with `--apic`: the run read about 33 MB over
+virtio and generated 28,826 TSC-deadline interrupts.
 
 `make emu-alpine-userspace-check` boots the unmodified Alpine kernel with
 a generated [minimal initramfs](tests/make-initramfs.mjs). It waits for

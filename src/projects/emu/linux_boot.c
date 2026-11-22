@@ -25,6 +25,55 @@ static void identity_tables(u8 *ram, usize size) {
         little_put(ram + PD + offset / LARGE_PAGE * 8, 8, offset | 0x83);
 }
 
+static void acpi_checksum(u8 *table, u32 length, u32 offset) {
+    u8 sum = 0;
+    for (u32 i = 0; i < length; i++) sum = (u8)(sum + table[i]);
+    table[offset] = (u8)(0u - sum);
+}
+
+static void acpi_header(u8 *table, const char *signature, u32 length, u8 revision) {
+    memcpy(table, signature, 4);
+    little_put(table + 4, 4, length);
+    table[8] = revision;
+    memcpy(table + 10, "GRNFLD", 6);
+    memcpy(table + 16, "EMU APIC", 8);
+    memcpy(table + 28, "GRNF", 4);
+}
+
+void linux_apic_tables(X86 *x) {
+    enum { TABLES = 0x9e000, ROOT = TABLES + 0x40, MADT = TABLES + 0x80 };
+    u8 *r = x->ram + TABLES, *root = x->ram + ROOT, *madt = x->ram + MADT;
+    memset(r, 0, PAGE);
+    memcpy(r, "RSD PTR ", 8);
+    memcpy(r + 9, "GRNFLD", 6);
+    r[15] = 2;
+    little_put(r + 20, 4, 36);
+    little_put(r + 24, 8, ROOT);
+    acpi_checksum(r, 20, 8);
+    acpi_checksum(r, 36, 32);
+    acpi_header(root, "XSDT", 44, 1);
+    little_put(root + 36, 8, MADT);
+    acpi_checksum(root, 44, 9);
+    acpi_header(madt, "APIC", 64, 1);
+    little_put(madt + 36, 4, 0xfee00000);
+    little_put(madt + 40, 4, 1); // PC/AT-compatible dual PIC.
+    madt[45] = 8;
+    little_put(madt + 48, 4, 1); // Processor and local APIC ID zero, enabled.
+    madt[52] = 1;
+    madt[53] = 12;
+    little_put(madt + 56, 4, X86_IOAPIC_BASE);
+    acpi_checksum(madt, 64, 9);
+
+    u8 *p = x->ram + PARAMS;
+    little_put(p + 0x70, 8, TABLES);
+    e820(p + E820, 0, TABLES, 1);
+    e820(p + E820 + 20, TABLES, PAGE, 3);
+    e820(p + E820 + 40, TABLES + PAGE, MiB - TABLES - PAGE, 2);
+    e820(p + E820 + 60, MiB, x->ram_size - MiB, 1);
+    p[0x1e8] = 4;
+    x->apic.advertised = true;
+}
+
 const char *linux_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize bytes,
                       const u8 *initrd, usize initrd_bytes, const char *command) {
     if (ram_size < 16 * MiB || ram_size > GiB || ram_size % LARGE_PAGE)

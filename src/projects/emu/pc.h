@@ -5,13 +5,14 @@
 enum { IRQ_PIT = 0, IRQ_KEYBOARD = 1, IRQ_SERIAL = 4, IRQ_DISK = 5 };
 #define PC_DISK_BASE 0xd0000000ull
 enum { SERIAL_MARK_MAX = 128, PIT_HZ = 1193182, LINUX_PIT_SCALE = 128 };
+enum { IOAPIC_PINS = 24 };
 typedef struct Uart {
     const u8 *input;
     usize left;
     u8 divisor[2], regs[8];
     bool irq_line, transmit_irq;
 } Uart;
-typedef struct Pic { u8 phase, vector, cascade, mask, pending, active; bool read_active; } Pic;
+typedef struct Pic { u8 phase, vector, cascade, mask, pending, active; bool read_active, auto_eoi; } Pic;
 typedef struct Pit { u32 period; u8 mode, phase, low; } Pit;
 typedef struct Pit2 {
     u64 start, elapsed;
@@ -47,6 +48,9 @@ typedef struct Pc {
     Rtc rtc;
     Vga vga;
     VirtioDisk disk;
+    u64 redirection[IOAPIC_PINS];
+    u32 io_lines, io_remote, io_index, io_id;
+    u8 io_vector[IOAPIC_PINS];
     const char *serial_mark;
     usize mark_size, output_size;
     char output_tail[SERIAL_MARK_MAX];
@@ -54,12 +58,13 @@ typedef struct Pc {
     u8 scan_code, pci_mode;
     bool scan_ready, keyboard_present;
     u32 fw_offset, exit_code, pci_address, pit_scale;
-    u64 delivered[8];
+    u64 delivered[16];
 } Pc;
 
 void pc_init(Pc *pc, X86 *cpu);
 bool pc_irq_unmasked(const Pc *pc, u32 irq);
 void pc_raise(Pc *pc, u32 irq);
+void pc_irq_line(Pc *pc, u32 irq, bool asserted);
 void pc_tick(Pc *pc);
 bool pc_deliver(Pc *pc);
 bool pc_attach_disk(Pc *pc, const u8 *image, usize size);

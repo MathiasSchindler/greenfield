@@ -39,6 +39,7 @@ differential:
     lea page_line(%rip), %rsi
     call record
     call scalar_extensions
+    call numeric_extensions
 
     lea gdt(%rip), %rsi
     mov $event_gdt, %edi
@@ -52,11 +53,33 @@ differential:
     mov $0x28, %eax
     ltr %ax
     idt_gate 0, divide_fault
+    idt_gate 1, debug_fault
     idt_gate 6, invalid_opcode, 1
     idt_gate 13, privilege_fault
     idt_gate 14, page_fault
     idt_gate 32, timer_irq
     lidt irq_descriptor(%rip)
+
+    pushq $0x102
+    popfq
+    nop
+after_step:
+    cmp $after_step, %r11
+    jne .Lfail64
+    test $0x4000, %r10d
+    jz .Lfail64
+    mov $execution_break, %eax
+    mov %rax, %dr0
+    mov $0x400, %eax
+    mov %rax, %dr6
+    inc %eax
+    mov %rax, %dr7
+execution_break:
+    nop
+    cmp $execution_break, %r11
+    jne .Lfail64
+    test $1, %r10d
+    jz .Lfail64
 
     mov %rsp, %r15
 ud_site:
@@ -335,6 +358,166 @@ scalar_extensions:
     call record
     ret
 
+debug_fault:
+    mov (%rsp), %r11
+    mov %dr6, %r10
+    mov $0x400, %eax
+    mov %rax, %dr7
+    andq $~0x100, 16(%rsp)
+    iretq
+
+numeric_extensions:
+    mov $0x107020, %edi
+    movq $1, (%rdi)
+    movq $2, 8(%rdi)
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $3, %ebx
+    mov $4, %ecx
+    lock cmpxchg16b (%rdi)
+    je .Lfail64
+    cmp $1, %rax
+    jne .Lfail64
+    cmp $2, %rdx
+    jne .Lfail64
+    lock cmpxchg16b (%rdi)
+    jne .Lfail64
+    cmpq $3, (%rdi)
+    jne .Lfail64
+    cmpq $4, 8(%rdi)
+    jne .Lfail64
+    mov $0xd5, %ah
+    sahf
+    lahf
+    cmp $0xd7, %ah
+    jne .Lfail64
+    movabs $0x8000000100000001, %rax
+    popcnt %rax, %rbx
+    jz .Lfail64
+    lahf
+    cmp $2, %ah
+    jne .Lfail64
+    cmp $3, %rbx
+    jne .Lfail64
+
+    mov $0xc0000103, %ecx
+    xor %edx, %edx
+    mov $0x12345678, %eax
+    wrmsr
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, %rbx
+    rdtscp
+    cmp $0x12345678, %ecx
+    jne .Lfail64
+    shl $32, %rdx
+    or %rdx, %rax
+    cmp %rbx, %rax
+    jb .Lfail64
+
+    mov $-1, %eax
+    movabs $0x3837363534333231, %rdx
+    stc
+    crc32 %rdx, %rax
+    mov $0x39, %dl
+    crc32 %dl, %eax
+    jnc .Lfail64
+    not %eax
+    cmp $0xe3069283, %eax
+    jne .Lfail64
+
+    mov %cr4, %rax
+    or $0x600, %rax
+    mov %rax, %cr4
+    ldmxcsr mxcsr_default(%rip)
+    movaps fp_pairs(%rip), %xmm0
+    haddps %xmm0, %xmm0
+    movd %xmm0, %eax
+    cmp $0x40400000, %eax
+    jne .Lfail64
+    movaps shuffled(%rip), %xmm1
+    pshufb %xmm1, %xmm0
+    movd %xmm0, %eax
+    cmp $0x00004040, %eax
+    jne .Lfail64
+    movaps fp_pairs(%rip), %xmm0
+    roundss $2, fp_half(%rip), %xmm0
+    extractps $0, %xmm0, %eax
+    cmp $0x3f800000, %eax
+    jne .Lfail64
+    movdqa string_a(%rip), %xmm0
+    movdqa string_b(%rip), %xmm1
+    pcmpistri $0x0c, %xmm1, %xmm0
+    jnc .Lfail64
+    cmp $2, %ecx
+    jne .Lfail64
+    pcmpistrm $0x4c, %xmm1, %xmm0
+    movd %xmm0, %eax
+    cmp $0x00ff0000, %eax
+    jne .Lfail64
+    movabs $0x12345678fffffff9, %rax
+    movq %rax, %xmm0
+    cvtdq2pd %xmm0, %xmm1
+    cvttpd2dq %xmm1, %xmm0
+    movq %xmm0, %rdx
+    cmp %rax, %rdx
+    jne .Lfail64
+
+    mov $0x107020, %edi
+    ldmxcsr mxcsr_up(%rip)
+    mov $0x3f800000, %eax
+    movd %eax, %xmm0
+    mov $0x33800000, %eax
+    movd %eax, %xmm1
+    addss %xmm1, %xmm0
+    movd %xmm0, %eax
+    cmp $0x3f800001, %eax
+    jne .Lfail64
+    stmxcsr (%rdi)
+    cmpl $0x5fa0, (%rdi)
+    jne .Lfail64
+
+    ldmxcsr mxcsr_default(%rip)
+    mov $0x7f800123, %eax
+    movd %eax, %xmm0
+    addss %xmm1, %xmm0
+    movd %xmm0, %eax
+    cmp $0x7fc00123, %eax
+    jne .Lfail64
+    stmxcsr (%rdi)
+    cmpl $0x1f81, (%rdi)
+    jne .Lfail64
+
+    ldmxcsr mxcsr_daz(%rip)
+    mov $1, %eax
+    movd %eax, %xmm0
+    addss %xmm0, %xmm0
+    movd %xmm0, %eax
+    test %eax, %eax
+    jne .Lfail64
+    stmxcsr (%rdi)
+    cmpl $0x1fc0, (%rdi)
+    jne .Lfail64
+    ldmxcsr mxcsr_default(%rip)
+
+    mov $1, %edi
+    lea numeric_line(%rip), %rsi
+    call record
+    ret
+
+.balign 16
+fp_pairs: .long 0x3f800000, 0x40000000, 0x40800000, 0x41000000
+shuffled: .byte 3, 2, 1, 0, 0x80, 0x80, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0, 0
+string_a: .asciz "foo"
+    .zero 12
+string_b: .asciz "xxfooy"
+    .zero 9
+fp_half: .long 0x3f000000
+mxcsr_default: .long 0x1f80
+mxcsr_up: .long 0x5f80
+mxcsr_daz: .long 0x1fc0
+
 record:
     call print
     mov $16, %ecx
@@ -363,4 +546,5 @@ page_line: .asciz "cross-page="
 irq_line: .asciz "interrupt-rflags="
 ring_line: .asciz "userspace-cs="
 scalar_line: .asciz "scalar-extensions="
+numeric_line: .asciz "numeric-extensions="
 events_line: .asciz "guest-events="

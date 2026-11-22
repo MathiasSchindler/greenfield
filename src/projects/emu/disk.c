@@ -86,7 +86,7 @@ static bool notify(Pc *pc) {
     }
     if (pending && !no_irq && !disk->interrupt) {
         disk->interrupt = 1;
-        pc_raise(pc, IRQ_DISK);
+        pc_irq_line(pc, IRQ_DISK, true);
     }
     return true;
 }
@@ -141,9 +141,13 @@ static bool disk_write(Pc *pc, u32 offset, u32 value) {
         disk->avail_idx = disk->used_idx = 0;
         return true;
     case 0x050: return value == 0 && notify(pc);
-    case 0x064: disk->interrupt &= ~value; return true;
+    case 0x064:
+        disk->interrupt &= ~value;
+        if (!disk->interrupt) pc_irq_line(pc, IRQ_DISK, false);
+        return true;
     case 0x070:
         if (!value) {
+            pc_irq_line(pc, IRQ_DISK, false);
             *disk = (VirtioDisk){.image = disk->image, .size = disk->size,
                 .page_size = disk->page_size, .requests = disk->requests, .bytes_read = disk->bytes_read};
         } else {
