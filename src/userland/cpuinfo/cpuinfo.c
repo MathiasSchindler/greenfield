@@ -55,6 +55,17 @@ BOOT_MAIN void _start(const BootArgs *args) {
     }
     COMMAND_TEXT("\nOnline CPUs: ");
     command_decimal(topology.online);
+    COMMAND_TEXT("\nOnline physical cores: ");
+    if (topology.cores) command_decimal(topology.cores);
+    else COMMAND_TEXT("unknown");
+    COMMAND_TEXT("\nThreads per core: ");
+    if (topology.threads_per_core) command_decimal(topology.threads_per_core);
+    else COMMAND_TEXT("unknown");
+    COMMAND_TEXT("\nOnline APIC IDs:");
+    for (u32 i = 0; i < topology.online; i++) {
+        COMMAND_TEXT(" ");
+        command_decimal(topology.apic_ids[i]);
+    }
     COMMAND_TEXT("\n");
     if (topology.firmware) {
         COMMAND_TEXT("Firmware CPUs: ");

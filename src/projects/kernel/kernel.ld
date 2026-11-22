@@ -51,11 +51,6 @@ SECTIONS {
         . += 16K;
         __trap_stack_top = .;
     } :zero
-    .ap_stacks (NOLOAD) : {
-        __ap_stacks = .;
-        . += 3 * 40K;
-        __ap_stacks_end = .;
-    } :zero
     __image_end = .;
 
     /DISCARD/ : { *(.comment .note.GNU-stack) }

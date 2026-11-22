@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 
-const [timeout, seconds, cpus, ...qemu] = process.argv.slice(2);
+const [timeout, seconds, cpus, threads, ...qemu] = process.argv.slice(2);
 const prompt = "greenfield> ";
 const secondary = Number(cpus) - 1;
 const probeCpu = index => secondary ? 1 + index % secondary : 0;
@@ -191,14 +191,32 @@ await check(["lspci\n", "lsusb\n", "meminfo\n", "cpuinfo\n", "lspci extra\n", "e
     assert.match(output, /^MemTotal: [1-9]\d* KiB$/m);
     assert.match(output, /^MemAbove4GiB: 0 KiB$/m);
     assert.match(output, new RegExp(`^Online CPUs: ${cpus}$`, "m"));
+    if (threads === "2") {
+        assert.match(output, /^Threads per core: 2$/m);
+        assert.match(output, new RegExp(`^Online physical cores: ${Number(cpus) / 2}$`, "m"));
+    }
+    assert(output.includes(`\nOnline APIC IDs: ${Array.from({length: Number(cpus)}, (_, i) => i).join(" ")}\n`));
     assert(!output.includes("Firmware CPUs:"));
     assert.match(output, /^usage: lspci$/m);
     assert.match(output, /all allocated pages reclaimed/);
 });
+if (secondary > 4) {
+    const commands = Array(secondary).fill("probe --quick\n");
+    await check(["meminfo\n", ...commands, "meminfo\n", "exit\n"], output => {
+        const probes = [...output.matchAll(/^probe: hello from ring 3 on CPU (\d+)\nexit status 7$/gm)];
+        assert.deepEqual(probes.map(match => Number(match[1])), commands.map((_, i) => probeCpu(i)));
+        const free = [...output.matchAll(/^MemFree: (\d+) KiB$/gm)].map(match => match[1]);
+        assert.equal(free.length, 2);
+        assert.equal(free[0], free[1], "secondary CPU jobs leaked pages");
+        assert.match(output, /all allocated pages reclaimed/);
+    });
+    console.log(`PASS: ring-3 work and page reclamation on all ${secondary} secondary CPUs`);
+}
 const lowMemoryQemu = [...qemu];
 lowMemoryQemu[lowMemoryQemu.indexOf("-m") + 1] = "2560K";
+lowMemoryQemu[lowMemoryQemu.indexOf("-smp") + 1] = "1";
 await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "probe\n", "exit\n"], [
-    ...boot,
+    ...boot.slice(-2),
     prompt + "echo keep > saved",
     prompt + "docs > saved",
     "cannot run command: out of physical memory",

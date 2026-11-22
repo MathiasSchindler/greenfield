@@ -123,16 +123,20 @@ boot_pd:   .skip 4096
 .set AP_CODE32, 0x18
 .code16
 .globl ap_trampoline_start, ap_trampoline_end
+.globl ap_pm_target, ap_lm_target, ap_gdt_base
 ap_trampoline_start:
     cli
     cld
-    xor %ax, %ax
+    mov %cs, %ax
     mov %ax, %ds
-    lgdtl AP_TRAMPOLINE + (.Lap_gdtr - ap_trampoline_start)
+    lgdtl .Lap_gdtr - ap_trampoline_start
     mov %cr0, %eax
     or $1, %eax
     mov %eax, %cr0
-    ljmpl $AP_CODE32, $(AP_TRAMPOLINE + (.Lap32 - ap_trampoline_start))
+    .byte 0x66, 0xea                         # ljmpl with a relocated 32-bit target
+ap_pm_target:
+    .long .Lap32 - ap_trampoline_start
+    .word AP_CODE32
 
 .code32
 .Lap32:
@@ -149,9 +153,13 @@ ap_trampoline_start:
     or $0x900, %eax
     wrmsr
     mov %cr0, %eax
+    and $~0x60000000, %eax                    # Enable normal caching after INIT.
     or $0x80010008, %eax
     mov %eax, %cr0
-    ljmpl $KCODE, $(AP_TRAMPOLINE + (.Lap64 - ap_trampoline_start))
+    .byte 0xea
+ap_lm_target:
+    .long .Lap64 - ap_trampoline_start
+    .word KCODE
 
 .code64
 .Lap64:
@@ -176,7 +184,8 @@ ap_trampoline_start:
     .quad 0x00cf9b000000ffff
 .Lap_gdtr:
     .word .Lap_gdtr - .Lap_gdt - 1
-    .long AP_TRAMPOLINE + (.Lap_gdt - ap_trampoline_start)
+ap_gdt_base:
+    .long .Lap_gdt - ap_trampoline_start
 ap_trampoline_end:
 
 .text

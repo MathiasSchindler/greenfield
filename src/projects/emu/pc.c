@@ -275,7 +275,7 @@ static bool ioapic_access(void *bus, u32 offset, u32 width, bool write, u64 *val
     if (offset != 0x10) return false;
     u32 index = pc->io_index;
     if (index == 0 || index == 2) {
-        if (write && index == 0) pc->io_id = (u32)*value & 0x0f000000u;
+        if (write && index == 0) pc->io_id = (u32)*value & 0xff000000u;
         else if (!write) *value = pc->io_id;
         return true;
     }
@@ -586,6 +586,7 @@ static void bind_cpu(Pc *pc, X86 *cpu, u8 id) {
     cpu->apic.advertised = pc->cpu->apic.advertised;
     cpu->cpu_count = pc->cpu_count;
     cpu->apic_id = id;
+    cpu->threads_per_core = pc->threads_per_core;
     if (pc->cpu_count > 1) {
         cpu->peers = pc->cpu;
         cpu->ipi = pc_ipi;
@@ -629,10 +630,11 @@ static bool pc_ipi(void *bus, u8 source, u32 destination, u32 command) {
     return true;
 }
 
-void pc_init_cpus(Pc *pc, X86 *cpu, u8 count) {
-    if (!count || count > PC_MAX_CPUS) die("emu: invalid CPU count");
+void pc_init_cpus(Pc *pc, X86 *cpu, u8 count, u8 threads_per_core) {
+    if (!count || count > PC_MAX_CPUS || (threads_per_core != 1 && threads_per_core != 2) ||
+        count % threads_per_core) die("emu: invalid CPU topology");
     *pc = (Pc){.cpu = cpu, .running = cpu, .last = cpu, .ticks = cpu->ticks, .cpu_count = count,
-        .pit_scale = 1, .pci_mode = 1, .keyboard_present = true,
+        .threads_per_core = threads_per_core, .pit_scale = 1, .pci_mode = 1, .keyboard_present = true,
         .rtc.bytes = {[RTC_A] = 0x26, [RTC_B] = 2, [0x15] = 0x7f, [0x16] = 2},
         .vga = {.palette_mask = 0xff, .misc = 0x67}};
     bind_cpu(pc, cpu, 0);
@@ -641,7 +643,7 @@ void pc_init_cpus(Pc *pc, X86 *cpu, u8 count) {
     for (u32 irq = 0; irq < IOAPIC_PINS; irq++) pc->redirection[irq] = 0x10000;
 }
 
-void pc_init(Pc *pc, X86 *cpu) { pc_init_cpus(pc, cpu, 1); }
+void pc_init(Pc *pc, X86 *cpu) { pc_init_cpus(pc, cpu, 1, 1); }
 
 u64 pc_now(const Pc *pc) { return pc->running->ticks; }
 

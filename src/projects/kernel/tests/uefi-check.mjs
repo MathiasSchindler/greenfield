@@ -6,7 +6,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [timeout, seconds, cpus, fault, ...qemu] = process.argv.slice(2);
+const [timeout, seconds, cpus, threads, fault, ...qemu] = process.argv.slice(2);
 const duration = Number(seconds);
 assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
 const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
@@ -246,8 +246,28 @@ async function checkShell(command) {
     const cpu = await shell("cpuinfo");
     assert.match(cpu, /^Vendor: [A-Za-z0-9]{12}$/m);
     assert.match(cpu, /^Model name: .+$/m);
-    assert.match(cpu, /^Online CPUs: 1$/m);
+    assert.match(cpu, new RegExp(`^Online CPUs: ${cpus}$`, "m"));
     assert.match(cpu, new RegExp(`^Firmware CPUs: ${cpus}$`, "m"));
+    const ids = /^Online APIC IDs: (\d+(?: \d+)*)$/m.exec(cpu);
+    assert(ids);
+    const apicIds = ids[1].split(" ");
+    assert.equal(apicIds.length, Number(cpus));
+    assert.equal(new Set(apicIds).size, apicIds.length);
+    if (threads === "2") {
+        assert.match(cpu, /^Threads per core: 2$/m);
+        assert.match(cpu, new RegExp(`^Online physical cores: ${Number(cpus) / 2}$`, "m"));
+    }
+    if (Number(cpus) > 1) {
+        assert.match(log, new RegExp(`^\\[\\d+ ms\\] kernel: SMP verified ${cpus} CPUs$`, "m"));
+        const seen = new Set();
+        for (let i = 1; i < Number(cpus); i++) {
+            const probe = /^probe: hello from ring 3 on CPU (\d+)\nexit status 7$/.exec(await shell("probe --quick"));
+            assert(probe, "expected ring-3 probe on a secondary CPU");
+            seen.add(Number(probe[1]));
+        }
+        assert.deepEqual([...seen].sort((a, b) => a - b), Array.from({length: Number(cpus) - 1}, (_, i) => i + 1));
+        console.log(`PASS: ${cpus} firmware CPUs online and ring-3 work on all secondary CPUs`);
+    }
     const mem = /^MemTotal: (\d+) KiB\nMemFree: (\d+) KiB\nMemUsed: (\d+) KiB\nMemAbove4GiB: (\d+) KiB$/
         .exec(await shell("meminfo"));
     assert(mem);

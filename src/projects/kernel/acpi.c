@@ -42,6 +42,14 @@ static const u8 *sdt(const UefiBoot *boot, u64 address, usize *size) {
     return p && checksum(p, *size) ? p : 0;
 }
 
+static bool madt_cpu(AcpiInfo *info, u32 apic_id) {
+    u32 kept = info->cpus < BOOT_MAX_CPUS ? info->cpus : BOOT_MAX_CPUS;
+    for (u32 i = 0; i < kept; i++) if (info->apic_ids[i] == apic_id) return false;
+    if (kept < BOOT_MAX_CPUS) info->apic_ids[kept] = apic_id;
+    info->cpus++;
+    return true;
+}
+
 static bool madt(const u8 *p, usize len, AcpiInfo *info) {
     if (len < 44) return false;
     for (usize at = 44; at < len;) {
@@ -51,7 +59,7 @@ static bool madt(const u8 *p, usize len, AcpiInfo *info) {
         switch (p[at]) {
         case 0:
             if (entry != 8) return false;
-            if (le32(p + at + 4) & 1) info->cpus++;
+            if ((le32(p + at + 4) & 1) && !madt_cpu(info, p[at + 3])) return false;
             break;
         case 1:
             if (entry != 12) return false;
@@ -59,7 +67,7 @@ static bool madt(const u8 *p, usize len, AcpiInfo *info) {
             break;
         case 9:
             if (entry != 16) return false;
-            if (le32(p + at + 8) & 1) info->cpus++;
+            if ((le32(p + at + 8) & 1) && !madt_cpu(info, le32(p + at + 4))) return false;
             break;
         }
         at += entry;

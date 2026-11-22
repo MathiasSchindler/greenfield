@@ -12,6 +12,7 @@ KERNEL_DOCS_PORT ?= 18443
 KERNEL_NET_TX_FAULT ?= 0
 KERNEL_NETWORK ?= off
 KERNEL_CPUS ?= 1
+KERNEL_THREADS ?= 1
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
 KERNEL_GND_PORT ?= 18084
@@ -45,12 +46,22 @@ endif
 else ifneq ($(KERNEL_BOOT),multiboot)
 $(error KERNEL_BOOT must be multiboot or uefi)
 endif
-ifeq ($(filter 1 2 3 4,$(KERNEL_CPUS)),)
-$(error KERNEL_CPUS must be 1, 2, 3, or 4)
+ifeq ($(filter 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16,$(KERNEL_CPUS)),)
+$(error KERNEL_CPUS must be in 1..16)
 endif
 ifneq ($(words $(KERNEL_CPUS)),1)
 $(error KERNEL_CPUS must be a single number)
 endif
+ifneq ($(KERNEL_THREADS),1)
+ifneq ($(KERNEL_THREADS),2)
+$(error KERNEL_THREADS must be 1 or 2)
+endif
+ifeq ($(filter 2 4 6 8 10 12 14 16,$(KERNEL_CPUS)),)
+$(error KERNEL_THREADS=2 requires an even KERNEL_CPUS)
+endif
+endif
+KERNEL_CORES := $(shell expr $(KERNEL_CPUS) / $(KERNEL_THREADS))
+comma := ,
 
 ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
@@ -90,8 +101,8 @@ CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
 	-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-mno-red-zone -mgeneral-regs-only -Wall -Wextra -Werror -Wconversion \
 	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I$(ROOT)/src/shared
-QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64 -m $(QEMU_MEMORY) \
-	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CPUS),threads=1 -nodefaults \
+QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on) -m $(QEMU_MEMORY) \
+	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CORES),threads=$(KERNEL_THREADS) -nodefaults \
 	-monitor none -nic none -no-reboot \
 	-device isa-debug-exit,iobase=0xf4,iosize=4 $(QEMU_BOOT_ARGS)
 QEMU_STDIO := -display none -serial stdio
@@ -168,9 +179,9 @@ endif
 
 kernel-check: $(IMAGE)
 ifeq ($(KERNEL_BOOT),uefi)
-	node tests/uefi-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_UEFI_FAULT)" $(QEMU_BOOT) $(QEMU_ARGS) $(QEMU_STDIO)
+	node tests/uefi-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_THREADS)" "$(KERNEL_UEFI_FAULT)" $(QEMU_BOOT) $(QEMU_ARGS) $(QEMU_STDIO)
 else
-	node tests/shell-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+	node tests/shell-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_THREADS)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 endif
 
 ifeq ($(KERNEL_BOOT),multiboot)
@@ -230,7 +241,7 @@ $(BUILD)/scheduler.o: scheduler.c $(KERNEL_PRIVATE_HEADERS) virtio_net.h port.h 
 $(BUILD)/query.o: query.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/acpi.o: acpi.c acpi.h pci.h $(SHARED)/uefi_boot.h $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/acpi.o: acpi.c acpi.h pci.h $(BOOT_HEADER) $(SHARED)/uefi_boot.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/framebuffer.o: framebuffer.c framebuffer.h $(SHARED)/base.h Makefile | $(BUILD)

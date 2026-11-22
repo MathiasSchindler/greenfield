@@ -69,7 +69,8 @@ enum {
     BOOT_INVALID = -1, BOOT_NOT_FOUND = -2, BOOT_NO_SPACE = -3, BOOT_NO_MEMORY = -4,
     BOOT_NET_LINK_CHANGED = -5,
     BOOT_BLOCK_ERROR = -6, BOOT_UNSUPPORTED = -7,
-    BOOT_JOB_RUNNING = 256, BOOT_BACKGROUND_MAX = 8, BOOT_FAULT_BASE = 128, BOOT_QUERY_TIMEOUT = 160
+    BOOT_JOB_RUNNING = 256, BOOT_MAX_CPUS = 16, BOOT_BACKGROUND_MAX = 8,
+    BOOT_FAULT_BASE = 128, BOOT_QUERY_TIMEOUT = 160
 };
 enum { BOOT_BLOCK_MAX = 64 * 1024 };
 typedef struct BootBlockRead {
@@ -98,7 +99,8 @@ typedef struct BootMemInfo {
 } BootMemInfo;
 
 typedef struct BootCpuInfo {
-    u32 online, firmware;
+    u32 online, firmware, cores, threads_per_core;
+    u32 apic_ids[BOOT_MAX_CPUS];
 } BootCpuInfo;
 #define BOOT_QUERY_SNAPSHOT (16ull << 30)
 enum { BOOT_QUERY_INPUT_MAX = 1536, BOOT_QUERY_OUTPUT_MAX = 256 };

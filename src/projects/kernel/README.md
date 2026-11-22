@@ -1,8 +1,8 @@
 # Greenfield kernel
 
-An experimental x86-64 kernel tested in QEMU, not on physical hardware.
-It defaults to one CPU and supports up to four with Multiboot; UEFI still
-runs on the boot CPU only. The kernel uses freestanding C11 and reuses
+An experimental x86-64 kernel with Multiboot and UEFI boot paths.
+QEMU defaults to one CPU; both boot paths can bring up to 16 logical CPUs
+online. The kernel uses freestanding C11 and reuses
 Greenfield's basic types without linking the userspace runtime.
 This project is opt-in; it does not change the default runtime build.
 
@@ -37,7 +37,8 @@ All interactive sessions use `make kernel-run`, with optional settings:
 | `KERNEL_NETWORK=docs` | Restricted networking; forward Docs on host loopback only |
 | `KERNEL_BOOT=multiboot` (default) | QEMU direct boot with serial console and optional networking and SMP |
 | `KERNEL_BOOT=uefi` | Experimental offline OVMF boot with a framebuffer console |
-| `KERNEL_CPUS=1` (default) | QEMU vCPU count (1 to 4); only Multiboot brings secondary CPUs online |
+| `KERNEL_CPUS=1` (default) | QEMU logical CPU count (1 to 16), for either boot protocol |
+| `KERNEL_THREADS=1` (default) | QEMU threads per core; use `2` with an even `KERNEL_CPUS` |
 
 Display and networking options can be combined on Multiboot. UEFI requires
 `KERNEL_NETWORK=off` and rejects `QEMU_DISPLAY=curses`. Use `cocoa` for the
@@ -114,8 +115,8 @@ the check with a keyboard behind two emulated full-speed hubs; the value
 keyboard from being found. High-speed single-transaction-translator hubs
 have a driver path but are not covered by QEMU's full-speed hub fixture.
 The normal image does not enable physical xHCI. USB 3 hubs, multi-TT hubs,
-hotplug, and other USB device classes are not supported. ACPI topology is reported, not
-used to bring up secondary CPUs or route legacy interrupts. The QEMU
+hotplug, and other USB device classes are not supported. The kernel uses the
+ACPI MADT for secondary CPU bring-up, not for legacy interrupt routing. The QEMU
 UEFI profile provides 128 MiB of RAM. The allocator also uses eligible
 conventional memory above the low identity-mapped area.
 
@@ -126,7 +127,7 @@ nanoseconds-per-tick conversion. The clock fails explicitly if calibration
 is missing or unstable. Physical UEFI also requires an invariant TSC.
 Multiboot retains the nominal 1 GHz QEMU TCG clock. This does not
 calibrate the separate local APIC timer or verify clocks across
-physical CPUs; physical UEFI remains single-CPU.
+physical CPUs.
 
 For a first physical smoke boot, copy the normal `BOOTX64.EFI` to
 `EFI/BOOT/BOOTX64.EFI` on a removable FAT32 USB drive. Use the firmware's
@@ -565,20 +566,26 @@ launch commands, sample and full-snapshot checks, and benchmark limits.
 
 ## Experimental multicore
 
-`make kernel-run KERNEL_CPUS=2` enables secondary CPU bring-up in the default
-Multiboot QEMU q35/xAPIC profile. The default remains one CPU; up to four are
-supported. On UEFI, `KERNEL_CPUS` changes the topology reported by ACPI but
-does not bring secondary CPUs online.
-`make kernel-check KERNEL_CPUS=2` verifies startup followed by normal shell
-operation. The kernel reports success only after every secondary CPU boots
+Greenfield can bring up to 16 logical CPUs online in xAPIC mode. The
+Multiboot VM path gets the count from fw_cfg and assumes consecutive APIC IDs.
+UEFI takes enabled APIC IDs from the ACPI MADT and reserves a low-memory page
+for startup before leaving boot services. If no suitable page is available,
+the kernel logs the reason and continues on the boot CPU. x2APIC mode is not
+supported.
+
+`make kernel-run KERNEL_CPUS=16 KERNEL_THREADS=2` models eight cores with two
+threads each; add `KERNEL_BOOT=uefi` to use OVMF. The default remains one logical
+CPU. Use the same options with `make kernel-check` to verify startup and shell
+operation. The kernel reports success after every online secondary CPU boots
 on its own guarded stacks and completes two interrupt-driven kernel jobs.
 Each CPU has its own GDT, TSS, IDT, and GS-based CPU state. Secondary CPUs
-halt between jobs.
+halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
+per core when CPUID describes the topology, and online hardware APIC IDs.
 
 With secondary CPUs online, `probe` and the file tools run to completion
 on secondary CPUs in round-robin order. The shell waits without spinning.
-`probe` prints the CPU ID from its own syscall, so running it repeatedly
-shows the placement. Init, the shell, networking (including Docs), and
+`probe` prints a Greenfield logical CPU ID, not a hardware APIC ID. Running it
+repeatedly shows the placement. Init, the shell, networking (including Docs), and
 shutdown stay on the boot CPU. The catalog's `IMAGE_AP` flag opts a command
 into secondary placement. With one CPU, all commands run locally.
 

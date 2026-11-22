@@ -43,8 +43,10 @@ static void acpi_header(u8 *table, const char *signature, u32 length, u8 revisio
 void linux_apic_tables(X86 *x, u8 cpus) {
     enum {
         TABLES = 0x9e000, ROOT = TABLES + 0x40, MADT = TABLES + 0x80,
-        FADT = TABLES + 0x100, DSDT = TABLES + 0x240,
+        FADT = TABLES + 0x200, DSDT = TABLES + 0x340,
     };
+    _Static_assert(MADT + 56 + 8 * PC_MAX_CPUS <= FADT && FADT + 276 <= DSDT,
+                   "ACPI tables do not overlap at maximum CPU count");
     u8 *r = x->ram + TABLES, *root = x->ram + ROOT, *madt = x->ram + MADT;
     u8 *fadt = x->ram + FADT, *dsdt = x->ram + DSDT;
     static const u8 s5[] = {0x08, '_', 'S', '5', '_', 0x12, 6, 2, 0x0a, ACPI_S5, 0x0a, ACPI_S5};

@@ -198,6 +198,13 @@ Status efi_main(Handle image, SystemTable *st) {
         boot_failed(allocation ? "Greenfield: kernel load address unavailable" :
                                  "Greenfield: invalid embedded kernel ELF", allocation);
 
+    u64 low = UEFI_AP_TRAMPOLINE_MAX;
+    if (!bs->allocate_pages(1, UEFI_LOADER_DATA, 1, &low)) { /* AllocateMaxAddress. */
+        if (low >= 4096 && low <= UEFI_AP_TRAMPOLINE_MAX - 4095 && !(low % 4096))
+            handoff.ap_trampoline = (u32)low;
+        else (void)bs->free_pages(low, 1);
+    }
+
     report(st, L"Greenfield: leaving UEFI boot services\r\n");
     screen_text("Greenfield: leaving UEFI boot services\n");
     handoff.map = memory_map;

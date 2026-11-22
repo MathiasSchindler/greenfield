@@ -3,6 +3,7 @@
 
 #include "uefi_boot.h"
 #include "pci.h"
+#include "kernel_boot.h"
 
 typedef struct AmdIommu {
     u64 base;
@@ -11,6 +12,7 @@ typedef struct AmdIommu {
 
 typedef struct AcpiInfo {
     u32 cpus, io_apics;
+    u32 apic_ids[BOOT_MAX_CPUS];
     PciEcam ecam;
     bool ivrs_present, ivrs_valid, ivrs_units_valid;
     u32 iommu_count;

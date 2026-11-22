@@ -20,12 +20,9 @@
 extern void xhci_entry(void);
 #endif
 
-enum {
-    QEMU_EXIT = 0xf4, MAX_CPUS = 4,
-    AP_STACK_SIZE = 16 * 1024, AP_STACK_STRIDE = 2 * (PAGE + AP_STACK_SIZE)
-};
+enum { QEMU_EXIT = 0xf4, XAPIC_BROADCAST = 255 };
 extern const u8 __kernel_stack[], __kernel_stack_top[], __trap_stack[], __trap_stack_top[];
-extern const u8 __ap_stacks[], __ap_stacks_end[], ap_trampoline_start[], ap_trampoline_end[];
+extern const u8 ap_trampoline_start[], ap_trampoline_end[], ap_pm_target[], ap_lm_target[], ap_gdt_base[];
 extern void (*const trap_entries[32])(void);
 extern const u64 boot_gdt[5];
 extern void syscall_entry(void);
@@ -56,8 +53,9 @@ static u32 iommu_pci_count, lenovo_xhci_count;
 
 static BootChain boot_chain;
 static _Alignas(CACHE_LINE) Cpu boot_cpu;
-static _Alignas(CACHE_LINE) Cpu ap_cpus[MAX_CPUS - 1];
+static _Alignas(CACHE_LINE) Cpu ap_cpus[BOOT_MAX_CPUS - 1];
 static u32 secondary_count, next_secondary;
+static usize ap_trampoline;
 static BootPciInfo pci_inventory[256];
 static usize pci_count;
 static bool pci_scanned, pci_truncated;
@@ -283,6 +281,13 @@ static u8 pci_driver(const BootPciInfo *dev) {
     return BOOT_PCI_UNCLAIMED;
 }
 
+static void console_decimal(u32 value) {
+    u8 digits[10];
+    usize n = 0;
+    do { digits[n++] = (u8)('0' + value % 10); } while (value /= 10);
+    while (n) console_byte(digits[--n]);
+}
+
 #ifdef GREENFIELD_UEFI
 static void uefi_framebuffer(const UefiBoot *boot) {
     usize bytes;
@@ -303,13 +308,6 @@ static void uefi_framebuffer(const UefiBoot *boot) {
         if (i % 512 == 0) fb_pd[i / 512] = (u64)&fb_pt[i] | PTE_WRITE | PTE_PRESENT;
         fb_pt[i] = (physical + i * PAGE) | PTE_PRESENT | PTE_WRITE | PTE_NX | PTE_UNCACHED;
     }
-}
-
-static void console_decimal(u32 value) {
-    u8 digits[10];
-    usize n = 0;
-    do { digits[n++] = (u8)('0' + value % 10); } while (value /= 10);
-    while (n) console_byte(digits[--n]);
 }
 
 #endif
@@ -589,6 +587,56 @@ static u32 lapic_id(void) {
     return *lapic_reg(0x20) >> 24;
 }
 
+static void cpuid(u32 leaf, u32 subleaf, u32 *a, u32 *b, u32 *c) {
+    __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c) : "a"(leaf), "c"(subleaf) : "rdx");
+}
+
+static u32 smt_width(u32 *shift) {
+    u32 max, a, b, c;
+    cpuid(0, 0, &max, &b, &c);
+    for (u32 leaf = 0x1f; ; leaf = 0x0b) {
+        if (max >= leaf) {
+            cpuid(leaf, 0, &a, &b, &c);
+            if ((c >> 8 & 255u) == 1 && (b & 65535u)) {
+                *shift = a & 31u;
+                return b & 65535u;
+            }
+        }
+        if (leaf == 0x0b) break;
+    }
+    cpuid(0x80000000u, 0, &max, &b, &c);
+    if (max >= 0x8000001eu) {
+        cpuid(0x80000001u, 0, &a, &b, &c);
+        if (c & (1u << 22)) {
+            cpuid(0x8000001eu, 0, &a, &b, &c);
+            u32 threads = (b >> 8 & 255u) + 1;
+            *shift = threads == 1 ? 0 : 32u - (u32)__builtin_clz(threads - 1);
+            return threads;
+        }
+    }
+    return 0;
+}
+
+static void cpu_info(BootCpuInfo *out) {
+    BootCpuInfo info = {.online = 1 + secondary_count, .cores = secondary_count ? 0 : 1};
+#ifdef GREENFIELD_UEFI
+    info.firmware = uefi_devices.cpus;
+#endif
+    info.apic_ids[0] = boot_cpu.apic_id;
+    for (u32 i = 0; i < secondary_count; i++) info.apic_ids[i + 1] = ap_cpus[i].apic_id;
+    u32 shift = 0;
+    info.threads_per_core = smt_width(&shift);
+    if (info.threads_per_core) {
+        info.cores = 0;
+        for (u32 i = 0; i < info.online; i++) {
+            u32 core = info.apic_ids[i] >> shift, j = 0;
+            while (j < i && (info.apic_ids[j] >> shift) != core) j++;
+            if (j == i) info.cores++;
+        }
+    }
+    *out = info;
+}
+
 static void lapic_enable(void) {
     u64 base = rdmsr(0x1b);
     if ((base & PTE_ADDR) != LAPIC_BASE || (base & (1u << 10))) panic("unsupported local APIC mode or base");
@@ -597,12 +645,16 @@ static void lapic_enable(void) {
     *lapic_reg(0xf0) = (1u << 8) | LAPIC_SPURIOUS;
 }
 
+static u64 ap_clock_ns(void) {
+    return boot_clock_ns(uptime_scale ? uptime_scale : clock_scale);
+}
+
 static bool wait_cpu(const u32 *value, u32 expected, u64 timeout) {
-    u64 start = clock_ns();
+    u64 start = ap_clock_ns();
     do {
         if (load_acquire(value) == expected) return true;
         cpu_relax();
-    } while (clock_ns() - start < timeout);
+    } while (ap_clock_ns() - start < timeout);
     return false;
 }
 
@@ -617,15 +669,15 @@ static void lapic_send(u32 id, u32 command) {
 }
 
 static void ap_delay(u64 delay) {
-    u64 start = clock_ns();
-    while (clock_ns() - start < delay) cpu_relax();
+    u64 start = ap_clock_ns();
+    while (ap_clock_ns() - start < delay) cpu_relax();
 }
 
 _Noreturn void ap_idle(Cpu *cpu) {
     Dispatch *work = &cpu->dispatch;
     if (load_relaxed(&work->state) == DISPATCH_RUNNING) {
         store_release(&work->state, DISPATCH_DONE);
-        lapic_send(0, DISPATCH_VECTOR);
+        lapic_send(boot_cpu.apic_id, DISPATCH_VECTOR);
     }
 
     u32 done = load_relaxed(&cpu->completed);
@@ -656,58 +708,86 @@ _Noreturn void ap_main(Cpu *cpu) {
     usize sp;
     __asm__ volatile("mov %%gs:%c2, %0; mov %%rsp, %1"
                      : "=r"(self), "=r"(sp) : "i"(CPU_SELF));
-    if (self != cpu || lapic_id() != cpu->id ||
+    if (self != cpu || lapic_id() != cpu->apic_id ||
         sp < cpu->syscall_stack - AP_STACK_SIZE || sp >= cpu->syscall_stack)
         panic("secondary CPU identity or stack mismatch");
     /* No further references to the trampoline after switching stacks and GDT. */
-    __asm__ volatile("invlpg (%0)" :: "r"((usize)AP_TRAMPOLINE) : "memory");
+    __asm__ volatile("invlpg (%0)" :: "r"(ap_trampoline) : "memory");
     store_release(&cpu->online, 1);
     ap_idle(cpu);
 }
 
+static void relocate_trampoline(usize base, const u8 *field) {
+    u32 offset = (u32)field[0] | (u32)field[1] << 8 | (u32)field[2] << 16 | (u32)field[3] << 24;
+    u8 *out = (u8 *)(base + ((usize)field - (usize)ap_trampoline_start));
+    u32 addr = (u32)base + offset;
+    for (u32 i = 0; i < 4; i++) out[i] = (u8)(addr >> (8 * i));
+}
+
 static void smp_start(void) {
-#ifdef GREENFIELD_UEFI
-    u32 count = efi_booted ? 1 : qemu_cpu_count();
-#else
-    u32 count = qemu_cpu_count();
-#endif
+    u32 targets[BOOT_MAX_CPUS - 1], count = 0;
     vm_set_kernel_pdpt_slot(3, (u64)lapic_pd | PTE_PRESENT | PTE_WRITE);
     lapic_pd[(LAPIC_BASE >> 21) & 511] = (u64)lapic_pt | PTE_PRESENT | PTE_WRITE;
     lapic_pt[(LAPIC_BASE >> 12) & 511] = LAPIC_BASE | PTE_PRESENT | PTE_WRITE | PTE_NX | PTE_UNCACHED;
     vm_activate_kernel();
     lapic_enable();
+    boot_cpu.apic_id = lapic_id();
     *lapic_reg(0x320) = QUANTUM_VECTOR; /* One-shot, divide by one. */
     *lapic_reg(0x3e0) = 0x0b;
     *lapic_reg(0x380) = 0;
-    if (count == 1) return;
-    if (!count || count > MAX_CPUS) panic("unsupported QEMU CPU count");
-    if (!vm_trampoline_usable()) panic("secondary CPU trampoline needs usable low RAM");
-    if ((usize)__ap_stacks_end - (usize)__ap_stacks != sizeof ap_cpus / sizeof ap_cpus[0] * AP_STACK_STRIDE)
-        panic("secondary CPU stack reservation mismatch");
+
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) {
+        u32 firmware_count = uefi_devices.cpus;
+        bool found_bsp = false;
+        for (u32 i = 0; i < min_size(firmware_count, BOOT_MAX_CPUS); i++) {
+            u32 id = uefi_devices.apic_ids[i];
+            if (id == boot_cpu.apic_id) found_bsp = true;
+            else if (id < XAPIC_BROADCAST && count < BOOT_MAX_CPUS - 1) targets[count++] = id;
+        }
+        if (!found_bsp) {
+            serial_text("kernel: SMP unavailable: boot APIC ID missing from MADT\n");
+            return;
+        }
+        if (count + 1 < firmware_count)
+            serial_text("kernel: some firmware CPUs exceed the Greenfield xAPIC or CPU limit\n");
+    } else
+#endif
+    {
+        u32 firmware_count = qemu_cpu_count();
+        if (!firmware_count || firmware_count > BOOT_MAX_CPUS ||
+            (firmware_count > 1 && boot_cpu.apic_id >= firmware_count))
+            panic("unsupported Multiboot CPU topology");
+        for (u32 id = 0; firmware_count > 1 && id < firmware_count; id++)
+            if (id != boot_cpu.apic_id) targets[count++] = id;
+        if (vm_trampoline_usable()) ap_trampoline = MB_AP_TRAMPOLINE;
+    }
+    if (!count) return;
+    if (!ap_trampoline) {
+        serial_text("kernel: SMP unavailable: no reserved low-memory trampoline page\n");
+        return;
+    }
 
     usize size = (usize)ap_trampoline_end - (usize)ap_trampoline_start;
     if (!size || size > PAGE) panic("secondary CPU trampoline does not fit");
-    vm_set_low_page(AP_TRAMPOLINE, AP_TRAMPOLINE | PTE_PRESENT | PTE_WRITE | PTE_NX);
-    usize dest = AP_TRAMPOLINE;
+    vm_set_low_page(ap_trampoline, ap_trampoline | PTE_PRESENT | PTE_WRITE | PTE_NX);
+    usize dest = ap_trampoline;
     const u8 *src = ap_trampoline_start;
     __asm__ volatile("rep movsb" : "+D"(dest), "+S"(src), "+c"(size) :: "memory");
-    vm_set_low_page(AP_TRAMPOLINE, AP_TRAMPOLINE | PTE_PRESENT);
-
-    for (u32 id = 1; id < count; id++) {
-        Cpu *cpu = &ap_cpus[id - 1];
-        const u8 *stack = __ap_stacks + (id - 1) * AP_STACK_STRIDE + PAGE;
-        cpu->id = id;
-        cpu->syscall_stack = (usize)(stack + AP_STACK_SIZE);
-        map_kernel(stack, stack + AP_STACK_SIZE, PTE_WRITE | PTE_NX);
-        stack += AP_STACK_SIZE + PAGE;
-        cpu->trap_stack = (usize)(stack + AP_STACK_SIZE);
-        map_kernel(stack, stack + AP_STACK_SIZE, PTE_WRITE | PTE_NX);
-    }
+    relocate_trampoline(ap_trampoline, ap_pm_target);
+    relocate_trampoline(ap_trampoline, ap_lm_target);
+    relocate_trampoline(ap_trampoline, ap_gdt_base);
+    vm_set_low_page(ap_trampoline, ap_trampoline | PTE_PRESENT);
     vm_activate_kernel();
-    if (lapic_id() != 0) panic("expected boot CPU xAPIC ID zero");
     ap_boot_cr3 = (u32)vm_kernel_root();
-    for (u32 id = 1; id < count; id++) {
-        Cpu *cpu = &ap_cpus[id - 1];
+    for (u32 i = 0; i < count; i++) {
+        Cpu *cpu = &ap_cpus[i];
+        if (!vm_ap_stack(i, &cpu->syscall_stack, &cpu->trap_stack)) {
+            serial_text("kernel: SMP stopped adding CPUs: out of memory for AP stacks\n");
+            break;
+        }
+        cpu->id = i + 1;
+        u32 id = cpu->apic_id = targets[i];
         ap_boot_cpu = cpu;
         ap_boot_stack = cpu->syscall_stack;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -715,33 +795,41 @@ static void smp_start(void) {
         ap_delay(10000000);
         lapic_send(id, 0x8500);
         ap_delay(200000);
-        lapic_send(id, 0x4600 | (AP_TRAMPOLINE / PAGE));
+        u32 sipi = 0x4600 | (u32)(ap_trampoline / PAGE);
+        lapic_send(id, sipi);
         if (!wait_cpu(&cpu->online, 1, 200000)) {
-            lapic_send(id, 0x4600 | (AP_TRAMPOLINE / PAGE));
-            if (!wait_cpu(&cpu->online, 1, 500000000)) panic("secondary CPU startup timeout");
+            lapic_send(id, sipi);
+            if (!wait_cpu(&cpu->online, 1, 500000000)) {
+                serial_text("kernel: startup timeout for APIC ID ");
+                console_decimal(id);
+                console_byte('\n');
+                panic("secondary CPU startup timeout");
+            }
         }
+        secondary_count++;
     }
 
     for (u32 round = 1; round <= 2; round++) {
-        for (u32 id = 1; id < count; id++) {
-            Cpu *cpu = &ap_cpus[id - 1];
-            cpu->input = round * 101u + id;
+        for (u32 i = 0; i < secondary_count; i++) {
+            Cpu *cpu = &ap_cpus[i];
+            cpu->input = round * 101u + cpu->id;
             store_release(&cpu->request, round);
-            lapic_send(id, WORK_VECTOR);
+            lapic_send(cpu->apic_id, WORK_VECTOR);
         }
-        for (u32 id = 1; id < count; id++) {
-            Cpu *cpu = &ap_cpus[id - 1];
+        for (u32 i = 0; i < secondary_count; i++) {
+            Cpu *cpu = &ap_cpus[i];
             if (!wait_cpu(&cpu->completed, round, 500000000) ||
-                cpu->result != ((u64)round * 101u + id) + ((u64)id << 32))
+                cpu->result != (round * 101ull + cpu->id) + ((u64)cpu->apic_id << 32))
                 panic("secondary CPU work check failed");
         }
     }
-    vm_set_low_page(AP_TRAMPOLINE, 0);
-    __asm__ volatile("invlpg (%0)" :: "r"((usize)AP_TRAMPOLINE) : "memory");
-    secondary_count = count - 1;
-    serial_text("kernel: SMP verified ");
-    console_byte((u8)('0' + count));
-    serial_text(" CPUs\n");
+    vm_set_low_page(ap_trampoline, 0);
+    __asm__ volatile("invlpg (%0)" :: "r"(ap_trampoline) : "memory");
+    if (secondary_count) {
+        serial_text("kernel: SMP verified ");
+        console_decimal(secondary_count + 1);
+        serial_text(" CPUs\n");
+    }
 }
 
 Cpu *idle_secondary(void) {
@@ -767,7 +855,7 @@ void dispatch_to(Cpu *target, Space *child) {
     work->result = 0;
     work->result_size = 0;
     store_release(&work->state, DISPATCH_QUEUED);
-    lapic_send(target->id, DISPATCH_VECTOR);
+    lapic_send(target->apic_id, DISPATCH_VECTOR);
 }
 
 u32 join_secondary(Cpu *target) {
@@ -1013,11 +1101,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_CPU_INFO: {
         if (len != sizeof(BootCpuInfo) || arg % _Alignof(BootCpuInfo) ||
             !user_range(&current->vm, arg, len, true)) break;
-        u32 firmware = 0;
-#ifdef GREENFIELD_UEFI
-        firmware = uefi_devices.cpus;
-#endif
-        *(BootCpuInfo *)arg = (BootCpuInfo){1 + secondary_count, firmware};
+        cpu_info((BootCpuInfo *)arg);
         frame->rax = 0;
         return frame;
     }
@@ -1077,6 +1161,17 @@ _Noreturn void kernel_main(u32 magic, u32 info) {
 }
 
 #ifdef GREENFIELD_UEFI
+static usize uefi_ap_page(const UefiBoot *boot) {
+    usize page = boot->ap_trampoline;
+    if (page < PAGE || page > UEFI_AP_TRAMPOLINE_MAX - PAGE + 1 || page % PAGE) return 0;
+    for (usize i = 0; i < boot->map_size; i += boot->descriptor_size) {
+        const UefiMemory *m = uefi_memory_at(boot, i);
+        if (m->type == UEFI_LOADER_DATA && !(m->physical % PAGE) &&
+            page >= m->physical && (page - m->physical) / PAGE < m->pages) return page;
+    }
+    return 0;
+}
+
 _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     boot_tsc_start = boot_tsc();
     efi_booted = true;
@@ -1101,6 +1196,7 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     uefi_memory_init(&broken);
 #endif
     UefiRam ram = uefi_memory_init(boot);
+    ap_trampoline = uefi_ap_page(boot);
     serial_text("kernel: UEFI RAM eligible ");
     console_decimal((u32)(ram.pages / (MiB / PAGE)));
     serial_text(" MiB (");

@@ -13,7 +13,7 @@ From the repository root, with the usual Greenfield build tools:
 ```sh
 make emu           # build and audit the interpreter
 make emu-check     # CPU and loader checks, real shell commands, and a standalone guest
-make emu-smp-check # unmodified Greenfield boots with two, three and four vCPUs
+make emu-smp-check # Greenfield boots with 2, 3, 4, and 16 vCPUs
 make emu-alpine-smp-check # stock Alpine brings 4 vCPUs online and shuts down
 make emu-smp-bench # fixed Linux userspace work on 1, 2 and 4 guest CPUs
 make emu-fixture   # build and copy the standalone guest to data/emu/mini-guest.bin
@@ -154,8 +154,10 @@ This is a development tool, not an isolation boundary for untrusted guests.
 
 ### Guest SMP
 
-Pass `--cpus COUNT` to select 1 to 4 virtual CPUs (default 1). The
-unmodified Greenfield Multiboot kernel discovers the count through
+Pass `--cpus COUNT` to select 1 to 16 logical CPUs (default 1).
+`--threads-per-core 2` presents two SMT siblings per core in CPUID and
+requires an even CPU count; the default is one thread per core.
+The Greenfield Multiboot kernel discovers the count through
 fw_cfg, starts the secondary CPUs with xAPIC INIT/SIPI, and runs its
 16-bit to 32-bit to 64-bit trampoline. Multiboot SMP gets a default
 100-million-step machine budget; set `--max-steps` for longer workloads.
@@ -163,13 +165,13 @@ Linux SMP requires `--apic` to publish the processor IDs in the MADT and
 gets a 12-billion-step default budget. For example:
 
 ```sh
-build/macos/aarch64/release/emu build/kernel/x86_64/kernel.bin --cpus 4 --stdin
+build/macos/aarch64/release/emu build/kernel/x86_64/kernel.bin --cpus 16 --threads-per-core 2 --stdin
 make emu-alpine-smp-check
 ```
 
-`make emu-smp-check` requires Greenfield's SMP self-check, ring-3 `probe`
-jobs on the expected secondary CPUs, clean exit, delayed serial input,
-and shell progress while a background CPU job runs.
+`make emu-smp-check` verifies Greenfield's SMP self-check, topology reporting,
+ring-3 `probe` jobs on all 15 secondary CPUs in the SMT configuration,
+clean exit, and shell progress while a background CPU job runs.
 The CPU unit tests separately verify a fixed IPI waking a halted peer
 and page-table changes becoming visible after a peer store or DMA write.
 `make emu-alpine-smp-check` verifies all four CPUs in the kernel log and

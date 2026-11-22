@@ -19,6 +19,7 @@ extern const u8 __kernel_stack[], __kernel_stack_top[], __trap_stack[], __trap_s
 
 static _Alignas(PAGE) u64 kernel_root[512], kernel_pdpt[512], kernel_pd[512];
 static _Alignas(PAGE) u64 kernel_pt[PHYS_LOW_LIMIT / LARGE_PAGE][512];
+static _Alignas(PAGE) u64 ap_stack_pt[512];
 enum { PAGE_UNAVAILABLE, PAGE_FREE, PAGE_USED };
 static u8 low_state[LOW_PAGES];
 static u8 *high_state[PHYS_PAGES / CHUNK_PAGES];
@@ -93,8 +94,8 @@ void pages_init(u32 info) {
             bool usable = boot_u32(entry + 20) == 1;
             if (!bytes || start >= PHYS_LIMIT || usable != (pass == 0)) continue;
             usize end = start + min_size(bytes, PHYS_LIMIT - start);
-            if (usable ? start <= AP_TRAMPOLINE && end >= AP_TRAMPOLINE + PAGE
-                       : start < AP_TRAMPOLINE + PAGE && end > AP_TRAMPOLINE)
+            if (usable ? start <= MB_AP_TRAMPOLINE && end >= MB_AP_TRAMPOLINE + PAGE
+                       : start < MB_AP_TRAMPOLINE + PAGE && end > MB_AP_TRAMPOLINE)
                 trampoline_usable = usable;
             mark_range(start, end, usable, first);
         }
@@ -235,6 +236,27 @@ void paging_init(void) {
     }
     switch_root(kernel_root);
     map_high_memory();
+}
+
+bool vm_ap_stack(u32 slot, usize *syscall, usize *trap) {
+    enum { PAGES = AP_STACK_SIZE / PAGE, STRIDE = 2 * (PAGES + 1) };
+    _Static_assert((BOOT_MAX_CPUS - 1) * STRIDE <= 512, "AP stacks fit in one page table");
+    usize first = (usize)slot * STRIDE + 1;
+    u64 *pages[2 * PAGES];
+    for (usize i = 0; i < 2 * PAGES; i++) {
+        pages[i] = page_try_alloc();
+        if (!pages[i]) {
+            while (i) page_free(pages[--i]);
+            return false;
+        }
+    }
+    for (usize i = 0; i < 2 * PAGES; i++)
+        ap_stack_pt[first + i + (i >= PAGES)] = physical(pages[i]) | PTE_PRESENT | PTE_WRITE | PTE_NX;
+    live_pages -= 2 * PAGES; /* Permanent supervisor stacks, not process allocations. */
+    kernel_pd[PHYS_LOW_LIMIT / LARGE_PAGE] = physical(ap_stack_pt) | PTE_PRESENT | PTE_WRITE;
+    *syscall = PHYS_LOW_LIMIT + (first + PAGES) * PAGE;
+    *trap = *syscall + (PAGES + 1) * PAGE;
+    return true;
 }
 
 #ifdef GREENFIELD_UEFI

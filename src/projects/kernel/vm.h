@@ -5,6 +5,7 @@
 #include "kernel_boot.h"
 
 enum { PHYS_LOW_LIMIT = 64 * 1024 * 1024, VM_REGIONS = 8 };
+enum { AP_STACK_SIZE = 16 * 1024 };
 #define PHYS_LIMIT (16ull << 30)
 #define PTE_PRESENT (1ull << 0)
 #define PTE_WRITE (1ull << 1)
@@ -25,6 +26,7 @@ typedef struct VmSpace {
 
 void pages_init(u32 info);
 void paging_init(void);
+bool vm_ap_stack(u32 slot, usize *syscall, usize *trap);
 void check_page_reuse(void);
 bool vm_all_pages_reclaimed(void);
 BootMemInfo vm_memory_info(void);

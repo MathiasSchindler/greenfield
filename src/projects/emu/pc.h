@@ -6,7 +6,7 @@ enum { IRQ_PIT = 0, IRQ_KEYBOARD = 1, IRQ_SERIAL = 4, IRQ_DISK = 5, IRQ_NET = 11
 enum { ACPI_PM_EVT = 0x600, ACPI_PM_CTL = 0x604, ACPI_S5 = 5 };
 #define PC_DISK_BASE 0xd0000000ull
 enum { SERIAL_MARK_MAX = 128, PIT_HZ = 1193182, LINUX_PIT_SCALE = 128 };
-enum { IOAPIC_PINS = 24, PC_MAX_CPUS = 4, PC_CPU_SLICE = 256 };
+enum { IOAPIC_PINS = 24, PC_MAX_CPUS = 16, PC_CPU_SLICE = 256 };
 typedef struct Uart {
     const u8 *input;
     usize left;
@@ -58,7 +58,7 @@ typedef struct VirtioNet {
 typedef struct Pc {
     X86 *cpu, *running, *last;
     u64 ticks;
-    u8 cpu_count, next_cpu;
+    u8 cpu_count, next_cpu, threads_per_core;
 #ifdef __APPLE__
     Ctx *worker_context;
     u64 worker_rounds, worker_steps, worker_retry_at;
@@ -85,7 +85,7 @@ typedef struct Pc {
 } Pc;
 
 void pc_init(Pc *pc, X86 *cpu);
-void pc_init_cpus(Pc *pc, X86 *cpu, u8 count);
+void pc_init_cpus(Pc *pc, X86 *cpu, u8 count, u8 threads_per_core);
 X86Stop pc_run_cpus(Pc *pc, u64 budget, const u64 *until);
 u64 pc_now(const Pc *pc);
 void pc_advance(Pc *pc, u64 ticks);

@@ -565,7 +565,11 @@ static bool cpuid(X86 *x) {
             u32 level = (u32)x->gpr[X86_CX];
             c = (u8)level;
             d = x->apic_id;
-            if (level == 0) { b = 1; c |= 1u << 8; }
+            if (level == 0) {
+                a = x->threads_per_core == 2;
+                b = x->threads_per_core;
+                c |= 1u << 8;
+            }
             if (level == 1) {
                 a = 32u - (u32)__builtin_clz((u32)x->cpu_count - 1);
                 b = x->cpu_count;

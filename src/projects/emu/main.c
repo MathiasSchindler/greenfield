@@ -147,7 +147,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]"
         " [--ram-mib COUNT] [--initrd FILE] [--cmdline TEXT] [--until-serial TEXT]"
         " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE] [--apic] [--rtc-host]"
-        " [--net-local PORT --net-peer PORT] [--cpus COUNT] [--host-workers]");
+        " [--net-local PORT --net-peer PORT] [--cpus COUNT] [--threads-per-core COUNT] [--host-workers]");
     u64 target, budget = 1000000;
     u64 trace = 0, handoff = 0, handoff_ns = 0;
     const u64 *until = 0;
@@ -155,6 +155,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     usize ram_mib = 0;
     u16 net_local = 0, net_peer = 0;
     u8 cpu_count = 1;
+    u8 threads_per_core = 0;
     bool have_cpu_count = false, host_workers = false;
     u64 pit_goal = 0;
     bool have_budget = false, stdin_mode = false, vga = false, timed = false, apic = false, rtc_host = false;
@@ -203,9 +204,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         }
         else if (!have_cpu_count && text_equal(argv[i], "--cpus")) {
             usize count = parse_size(argv[++i], "emu: invalid CPU count");
-            if (!count || count > PC_MAX_CPUS) die("emu: CPU count must be 1..4");
+            if (!count || count > PC_MAX_CPUS) die("emu: CPU count must be 1..16");
             cpu_count = (u8)count;
             have_cpu_count = true;
+        }
+        else if (!threads_per_core && text_equal(argv[i], "--threads-per-core")) {
+            usize count = parse_size(argv[++i], "emu: invalid threads per core");
+            if (count != 1 && count != 2) die("emu: threads per core must be 1 or 2");
+            threads_per_core = (u8)count;
         }
         else if (!input && !stdin_mode && text_equal(argv[i], "--serial-input")) input = argv[++i];
         else if (!initrd_path && text_equal(argv[i], "--initrd")) initrd_path = argv[++i];
@@ -231,6 +237,8 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if (!serial_mark_size || serial_mark_size > SERIAL_MARK_MAX) die("emu: serial marker must be 1..128 bytes");
     }
     if (timed && until) die("emu: --time-handoff requires a serial checkpoint or a full run");
+    if (!threads_per_core) threads_per_core = 1;
+    if (cpu_count % threads_per_core) die("emu: CPU count must be divisible by threads per core");
     if (host_workers && cpu_count != 2) die("emu: --host-workers requires --cpus 2");
 #ifndef __APPLE__
     if (host_workers) die("emu: --host-workers is currently available only on macOS");
@@ -274,7 +282,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
     Pc pc;
-    pc_init_cpus(&pc, cpus, cpu_count);
+    pc_init_cpus(&pc, cpus, cpu_count, threads_per_core);
 #ifdef __APPLE__
     if (host_workers) pc_start_workers(&pc, ctx);
 #endif

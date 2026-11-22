@@ -56,7 +56,7 @@ typedef struct X86 {
     u64 gpr[16], rip, flags, cr0, cr3, cr4, efer, gdt;
     u16 gdt_limit, seg[6];
     bool mode64, bootstrap16, wait_sipi;
-    u8 cpl, apic_id, cpu_count;
+    u8 cpl, apic_id, cpu_count, threads_per_core;
     signed char irq_shadow; // Negative for MOV SS, which also inhibits debug traps.
     bool irq_pending, in_repeat;
     u64 repeat_flags;

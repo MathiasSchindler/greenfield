@@ -703,7 +703,7 @@ static void smp_shared_memory(Arena *a) {
     X86 *cpus = new_array(a, X86, 2), *bsp = cpus, *ap = cpus + 1;
     debug_setup(bsp, ram);
     Pc pc;
-    pc_init_cpus(&pc, cpus, 2);
+    pc_init_cpus(&pc, cpus, 2, 1);
     CHECK(ap->wait_sipi && ap->apic_id == 1 && bsp->ram == ap->ram);
     little_put(ram + 0x4010, 8, 0xfee00003);
     little_put(ram + 0x4020, 8, 0x4003);
@@ -791,7 +791,7 @@ static void smp_clock(Arena *a) {
     memcpy(ram, code, sizeof code);
     x86_init(cpus, ram, 4096, 0);
     Pc pc;
-    pc_init_cpus(&pc, cpus, 4);
+    pc_init_cpus(&pc, cpus, 4, 1);
     for (u32 i = 0; i < 4; i++) {
         X86 *cpu = &cpus[i];
         cpu->wait_sipi = cpu->bootstrap16 = false;
@@ -814,7 +814,7 @@ static void smp_locked_counter(Arena *a) {
     memcpy(ram, code, sizeof code);
     x86_init(cpus, ram, 4096, 0);
     Pc pc;
-    pc_init_cpus(&pc, cpus, 2);
+    pc_init_cpus(&pc, cpus, 2, 1);
     cpus[1].wait_sipi = cpus[1].bootstrap16 = false;
     cpus[1].cr0 = cpus[0].cr0;
     for (u32 i = 0; i < 2; i++) {
@@ -1170,6 +1170,28 @@ static void linux_loader(Arena *a) {
     CHECK(ram[PARAM + 0x1e8] == 3 && little_get(ram + PARAM + 0x2d0 + 48, 8) == RAM - MiB);
     u64 stack = x.gpr[X86_SP];
     CHECK(x86_run(&x, 5, 0) == X86_HALTED && x.gpr[X86_SP] == stack && x.seg[X86_CS] == 0x10);
+
+    linux_apic_tables(&x, PC_MAX_CPUS);
+    const u8 *rsdp = ram + little_get(ram + PARAM + 0x70, 8);
+    const u8 *xsdt = ram + little_get(rsdp + 24, 8);
+    const u8 *madt = ram + little_get(xsdt + 36, 8);
+    const u8 *fadt = ram + little_get(xsdt + 44, 8);
+    const u8 *dsdt = ram + little_get(fadt + 140, 8);
+    CHECK(!memcmp(madt, "APIC", 4) && little_get(madt + 4, 4) == 56 + 8 * PC_MAX_CPUS);
+    CHECK(!memcmp(fadt, "FACP", 4) && !memcmp(dsdt, "DSDT", 4));
+    for (u8 id = 0; id < PC_MAX_CPUS; id++) {
+        const u8 *entry = madt + 44 + 8 * id;
+        CHECK(entry[0] == 0 && entry[1] == 8 && entry[3] == id && little_get(entry + 4, 4) == 1);
+    }
+    const u8 *ioapic = madt + 44 + 8 * PC_MAX_CPUS;
+    CHECK(ioapic[0] == 1 && ioapic[1] == 12 && little_get(ioapic + 4, 4) == X86_IOAPIC_BASE);
+    CHECK(ioapic[2] >= PC_MAX_CPUS);
+    Pc pc;
+    pc_init(&pc, &x);
+    u64 io_id = (u64)ioapic[2] << 24;
+    CHECK(x.ioapic_mmio(x.bus, 0x10, 4, true, &io_id));
+    io_id = 0;
+    CHECK(x.ioapic_mmio(x.bus, 0x10, 4, false, &io_id) && io_id == (u64)ioapic[2] << 24);
 }
 
 static void legacy_ports(Arena *a) {

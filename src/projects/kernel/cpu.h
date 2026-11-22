@@ -52,7 +52,7 @@ typedef struct Cpu {
     struct Space *current;
     struct BootChain *chain;
     usize trap_stack;
-    u32 online, request, completed;
+    u32 online, request, completed, apic_id;
     u64 input, result;
     Dispatch dispatch;
     u64 gdt[7];
