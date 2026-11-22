@@ -167,9 +167,7 @@ async function checkShell(command) {
         assert.match(output, /experimental xHCI DMA preflight passed/);
     }
     assert.match(output, /kernel: USB HID boot keyboard ready\n/);
-    const tsc = /kernel: TSC calibrated to (\d+) kHz using PIT\n/.exec(output);
-    assert(tsc && Number(tsc[1]) >= 950000 && Number(tsc[1]) <= 1050000,
-        "expected the calibrated TCG clock to be within 5% of 1 GHz");
+    assert.match(output, /kernel: TSC calibrated to [1-9]\d* kHz using PIT\n/);
     await checkConsoleLine(command, "greenfield> ", 10);
 
     const key = async (...codes) => {
@@ -204,6 +202,7 @@ async function checkShell(command) {
     const usb = await shell("lsusb");
     if (hub === "1") assert.equal(usb, "Root port 6.2.3: ID 0627:0001 interface=03:01:01 (12 Mb/s)");
     else assert.match(usb, new RegExp(`^Root port ${hub === "empty" ? 7 : 6}: ID 0627:0001 interface=03:01:01 \\((?:12|480) Mb/s\\)$`));
+    // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.
     const started = performance.now();
     assert.equal(await shell("cpuburn 250"), "exit status 10");
     const elapsed = performance.now() - started;
@@ -235,8 +234,24 @@ try {
         await resume("cont");
     }
     await waitFor(fault === "1" ? "kernel: invalid UEFI memory map\n" : "greenfield> ");
-    assert.match(output, /Greenfield: leaving UEFI boot services\n/);
-    assert.match(output, /kernel: UEFI GOP console\n/);
+    const stages = [
+        "Greenfield: UEFI loader entered",
+        "Greenfield: leaving UEFI boot services",
+        "kernel: UEFI GOP console",
+        "kernel: validating UEFI memory map",
+    ];
+    if (fault !== "1") stages.push(
+        "kernel: checking ACPI tables",
+        "kernel: switching to kernel page tables",
+        "kernel: kernel page tables active",
+        "kernel: calibrating TSC against PIT",
+    );
+    let previous = -1;
+    for (const stage of stages) {
+        const index = output.indexOf(`${stage}\n`);
+        assert(index > previous, `missing or out-of-order boot stage: ${stage}`);
+        previous = index;
+    }
     const gop = /kernel: GOP ([1-9]\d*)x([1-9]\d*) stride=([1-9]\d*)\n/.exec(output);
     assert(gop && Number(gop[3]) >= Number(gop[1]));
     if (iommu === "active") {
@@ -250,6 +265,7 @@ try {
         const command = controller(qmp);
         await command("qmp_capabilities");
         if (fault === "1") {
+            assert(!output.includes("kernel: switching to kernel page tables"));
             assert(!output.includes("kernel: x86-64 booted"));
             await checkConsoleLine(command, "kernel: invalid UEFI memory map", 31);
             console.log("PASS: early memory-map rejection visible on GOP before kernel paging");

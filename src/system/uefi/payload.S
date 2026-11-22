@@ -1,6 +1,11 @@
 .section .rdata,"dr"
 .balign 8
-.globl payload, payload_end
-payload:
+.globl payload_base, payload_size
+payload_base:
+    # Give firmware a PE base relocation for the embedded ELF pointer.
+    .quad .Lpayload
+payload_size:
+    .quad .Lpayload_end - .Lpayload
+.Lpayload:
     .incbin "kernel-uefi.elf"
-payload_end:
+.Lpayload_end:

@@ -58,11 +58,13 @@ make kernel-run KERNEL_BOOT=uefi QEMU_DISPLAY=cocoa  # macOS VGA console
 ```
 
 Set `EFI_DIR` if `edk2-x86_64-code.fd` and `edk2-i386-vars.fd` are not in
-QEMU's share directory. The unsigned `BOOTX64.EFI` contains the kernel ELF.
-It loads the kernel at 32 MiB, exits boot services, and passes the memory map, ACPI root,
-and graphics mode to the kernel. Once GOP is usable, the loader can report
-handoff failures directly to the framebuffer without boot services. The
-kernel starts its GOP console before checking the memory map and ACPI,
+QEMU's share directory. The unsigned `BOOTX64.EFI` is relocatable and
+contains the kernel ELF, which still loads at a fixed 32 MiB. The loader
+prefers GOP on the firmware console's output handle, then falls back to
+the firmware's first GOP instance. It shows its progress on the framebuffer
+and can report failures there even after firmware boot services are gone.
+It passes the memory map, ACPI root, and graphics mode to the kernel.
+The kernel starts its GOP console before checking the memory map and ACPI,
 then keeps it when switching to its own page tables. The fault test builds
 a separate image with an invalid handoff memory map and checks the rendered
 diagnostic in QEMU.
@@ -127,8 +129,16 @@ one-time UEFI boot menu and an attached display. The loader is unsigned,
 so this requires firmware configured to permit it. The expected milestone
 is a visible inventory and `GREENFIELD>` prompt, not a working USB
 keyboard or network. Do not copy the image to the internal drive for
-this test. If the machine stops, record the last diagnostic on screen
-or on COM1 if it is accessible.
+this test. If the USB entry is missing, check that the firmware sees it as
+UEFI media; a USB drive with a FAT32 EFI System Partition is a useful
+cross-check. If it is listed but `Greenfield: UEFI loader entered` never
+appears, the firmware may not have started the image, or it may not be
+showing its console on the attached display. If a line appears and boot
+stops, record the last line and any EFI status shown. In particular,
+`boot services exited; entering kernel` is the last loader stage, and
+`kernel: kernel page tables active` confirms the kernel switched mappings
+and could still write to the display. If physical COM1 is accessible,
+it also carries the kernel log at 115200 baud, 8N1.
 
 #### Experimental Lenovo keyboard
 

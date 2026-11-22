@@ -901,6 +901,7 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     serial_text(" stride=");
     console_decimal(boot->pitch);
     console_byte('\n');
+    serial_text("kernel: validating UEFI memory map\n");
 #ifdef UEFI_FAULT_TEST
     UefiBoot broken = *boot;
     broken.map_size = 0;
@@ -918,10 +919,12 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     console_hex(ram.end, 16);
     serial_text(")\n");
     AcpiInfo *info = &uefi_devices;
-    bool acpi_ok = acpi_discover(boot, info);
+    serial_text("kernel: checking ACPI tables\n");
+    if (!acpi_discover(boot, info)) panic("invalid or unsupported ACPI tables");
+    serial_text("kernel: switching to kernel page tables\n");
     paging_init();
     framebuffer_rebind((volatile u32 *)(FB_VIRTUAL + offset));
-    if (!acpi_ok) panic("invalid or unsupported ACPI tables");
+    serial_text("kernel: kernel page tables active\n");
     serial_text("kernel: ACPI MADT CPUs=0x");
     console_hex(info->cpus, 8);
     serial_text(" IOAPICs=0x");
@@ -931,6 +934,7 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
                 info->ivrs_present ? "kernel: ACPI IVRS invalid; DMA remapping not configured\n" :
                 "kernel: ACPI IVRS not found\n");
     uefi_pci_init(&info->ecam);
+    serial_text("kernel: calibrating TSC against PIT\n");
     uefi_clock_init();
     kernel_start();
 }
