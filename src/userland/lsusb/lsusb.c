@@ -12,13 +12,19 @@ BOOT_MAIN void _start(const BootArgs *args) {
         else BOOT_WARN("lsusb: cannot read USB inventory\n");
         boot_exit(1);
     }
-    COMMAND_TEXT("Root port ");
+    COMMAND_TEXT("xHCI ");
+    command_hex(dev.bus, 2);
+    COMMAND_TEXT(":");
+    command_hex(dev.slot, 2);
+    COMMAND_TEXT(".");
+    command_hex(dev.function, 1);
+    COMMAND_TEXT(" -> Root port ");
     command_decimal(dev.port);
     for (u32 route = dev.route; route; route >>= 4) {
-        COMMAND_TEXT(".");
+        COMMAND_TEXT(" -> hub port ");
         command_decimal(route & 15);
     }
-    COMMAND_TEXT(": ID ");
+    COMMAND_TEXT(" -> boot keyboard: ID ");
     command_hex(dev.vendor, 4);
     COMMAND_TEXT(":");
     command_hex(dev.product, 4);
@@ -32,6 +38,6 @@ BOOT_MAIN void _start(const BootArgs *args) {
     if (dev.speed == 2) COMMAND_TEXT("1.5");
     else if (dev.speed == 1) COMMAND_TEXT("12");
     else COMMAND_TEXT("480");
-    COMMAND_TEXT(" Mb/s)\n");
+    COMMAND_TEXT(" Mb/s) (configured devices only)\n");
     boot_exit(0);
 }

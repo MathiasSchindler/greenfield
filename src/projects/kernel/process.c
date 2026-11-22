@@ -40,7 +40,7 @@ static bool name_is(const char *a, const char *b) {
 
 i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
     if (!args->count || args->count > BOOT_ARG_MAX || !args->word[0][0] ||
-        word_len(args->output) == BOOT_WORD) return BOOT_INVALID;
+        word_len(args->output) == BOOT_WORD || (args->append && !args->output[0])) return BOOT_INVALID;
     for (u32 i = 0; i < args->count; i++)
         if (word_len(args->word[i]) == BOOT_WORD) return BOOT_INVALID;
 
@@ -53,6 +53,8 @@ i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
     } else if (image->flags & IMAGE_INIT_CHILD) return BOOT_NOT_FOUND;
     if ((image->flags & IMAGE_NO_ARGS) && args->count != 1)
         return BOOT_INVALID;
+    if ((image->flags & (IMAGE_INPUT | IMAGE_SHUTDOWN)) && args->output[0])
+        return BOOT_INVALID;
     i64 status = vm_load(&child->vm, image->start, image->end, &child->entry);
     if (status) {
         if (status == BOOT_INVALID) serial_text("kernel: invalid program ELF\n");
@@ -64,7 +66,7 @@ i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
         return BOOT_NO_MEMORY;
     }
     if (args->output[0]) {
-        i64 file = ram_open(args->output, true);
+        i64 file = ram_open(args->output, !args->append);
         if (file < 0) {
             space_destroy(child);
             return file;
@@ -83,7 +85,9 @@ i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
     child->may_background = (image->flags & IMAGE_BACKGROUND) != 0;
     child->may_query = (image->flags & IMAGE_QUERY_OWNER) != 0;
     child->may_block = (image->flags & IMAGE_BLOCK) != 0;
-    if (child->on_ap && (child->may_net || child->may_shutdown || child->may_configure_net || child->may_block))
+    child->may_input = (image->flags & IMAGE_INPUT) != 0;
+    if (child->on_ap && (child->may_net || child->may_shutdown || child->may_configure_net ||
+        child->may_block || child->may_input))
         panic("secondary CPU program requires a boot CPU device");
     return 0;
 }
@@ -144,6 +148,8 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         return process_exit_status(cpu, (u32)arg);
     case BOOT_SHUTDOWN:
         if (!chain || !current->may_shutdown || arg || len) break;
+        if (!guest_poweroff_supported()) { frame->rax = (u64)BOOT_UNSUPPORTED; return frame; }
+        serial_text("shutdown: powering off guest\n");
         vm_activate_kernel();
         scheduler_discard_job();
         while (depth) space_destroy(&chain->spaces[depth--]);
@@ -151,6 +157,10 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         if (!vm_all_pages_reclaimed()) panic("physical page leak at shutdown");
         serial_text("kernel: shutdown complete; all allocated pages reclaimed\n");
         stop(0x10);
+    case BOOT_REBOOT:
+        if (!chain || !current->may_shutdown || arg || len) break;
+        frame->rax = (u64)platform_reboot();
+        return frame;
     default:
         break;
     }

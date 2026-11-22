@@ -18,7 +18,9 @@
 .balign 8
 .globl boot_images, boot_images_end
 boot_images:
+#define PROGRAM(name, build, flags, usage) program name, build, flags
 #include "programs.inc"
+#undef PROGRAM
 boot_images_end:
 
 .section .note.GNU-stack,"",@progbits

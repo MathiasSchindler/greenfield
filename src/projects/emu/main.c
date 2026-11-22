@@ -436,6 +436,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     if (state == X86_EXITED) {
         out_text(&o, " guest-code="); hex(&o, pc.exit_code);
         if (pc.acpi_s5) out_text(&o, " acpi-s5");
+        if (pc.reset_requested) out_text(&o, " system-reset");
     } else if (ok) {
         out_text(&o, " rdi="); hex(&o, report->gpr[X86_DI]);
         out_text(&o, " rsi="); hex(&o, report->gpr[X86_SI]);

@@ -13,9 +13,9 @@ const fastText = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const allowTimeout = process.env.KERNEL_NETWORK_ALLOW_TIMEOUT === "1";
 const compareAdverse = process.env.KERNEL_NETWORK_COMPARE_ADVERSE === "1";
 const commands = [
-    "dhcp show", "dhcp static 10.7.0.45 255.255.255.0 10.7.0.1 10.7.0.53",
+    "netinfo", "dhcp show", "dhcp static 10.7.0.45 255.255.255.0 10.7.0.1 10.7.0.53",
     "dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.53",
-    "dhcp show", "dhcp", "dhcp renew", "dhcp show", "dig fixture.test.", "ping fixture.test",
+    "dhcp show", "netinfo", "lspci", "dhcp", "dhcp renew", "dhcp show", "dig fixture.test.", "ping fixture.test",
     "traceroute fixture.test 3", "netcat fixture.test 9000 'hello world!'",
     `netcat 192.0.2.80 9001 ${fastText}`, "dhcp renew", "docs 9002 &", "dig fixture.test.",
     "ping fixture.test", "netprobe hold", "wait", "shutdown",
@@ -485,7 +485,7 @@ guest.stdout.setEncoding("utf8").on("data", chunk => {
         if (at < 0) break;
         cursor = at + "greenfield> ".length;
         const index = command++;
-        if (commands[index] === "dhcp renew" && index > 5) {
+        if (commands[index] === "dhcp renew" && index === commands.lastIndexOf("dhcp renew")) {
             rebindTimer = setTimeout(() => guest.stdin.write(commands[index] + "\n"),
                                      Math.max(0, renewedAt + 1150 - performance.now()));
         } else guest.stdin.write(commands[index] + "\n");
@@ -498,10 +498,13 @@ try {
     assert.equal(exit, 33);
     assert.equal(command, commands.length);
     assert.match(output, /dhcp show\nnetwork: no active lease; run dhcp\nexit status 1\n/);
+    assert.match(output, /netinfo\ndriver: virtio-net \(not active\)\nlink: unknown\nIPv4: not configured\n/);
+    assert.match(output, /netinfo\ndriver: virtio-net\nlink: (?:up|unknown)\nIPv4: static\naddress: 10\.7\.0\.44\nnetmask: 255\.255\.255\.0\ngateway: 10\.7\.0\.1\nDNS: 10\.7\.0\.53\ninterrupts: \d+\n/);
+    assert.match(output, /1af4:1000 class=[\da-f]{6} rev=[\da-f]{2} driver=virtio-net/);
     const lease = "address 10.7.0.44 mask 255.255.255.0 gateway 10.7.0.1 dns 10.7.0.53";
     assert(output.includes(`dhcp\n${lease}\ngreenfield> dhcp renew\n${lease}\ngreenfield> dhcp show\n${lease}\n`));
     assert.match(output, /possible IPv4 address conflict; configuration unchanged/);
-    assert(output.includes(`${commands[2]}\n${lease}\ngreenfield> dhcp show\n${lease}\n`));
+    assert(output.includes(`dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.53\n${lease}\ngreenfield> dhcp show\n${lease}\n`));
     assert.match(output, /dig fixture\.test\.\nfixture\.test\. A 192\.0\.2\.80\n/);
     assert.match(output, /ping fixture\.test\nreply from 192\.0\.2\.80 seq=1 time=\d+ us\n/);
     assert.match(output, /traceroute fixture\.test 3\n1  10\.7\.0\.1  \d+ us\n2  192\.0\.2\.80  \d+ us\n/);

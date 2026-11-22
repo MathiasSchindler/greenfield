@@ -2,6 +2,7 @@
 #include "process.h"
 #include "vm.h"
 #include "net.h"
+#include "virtio_net.h"
 #include "scheduler.h"
 #include "query.h"
 #ifdef GREENFIELD_GND
@@ -60,11 +61,50 @@ static u32 secondary_count, next_secondary;
 static BootPciInfo pci_inventory[256];
 static usize pci_count;
 static bool pci_scanned, pci_truncated;
+static u64 boot_tsc_start, uptime_scale;
+static bool log_lock;
+static BootLog log_lines[65];
+enum { LOG_SLOTS = sizeof log_lines / sizeof *log_lines };
+static usize log_next, log_count, log_len;
 u64 clock_scale = BOOT_CLOCK_UNIT;
 u32 ap_boot_cr3;
 usize ap_boot_stack;
 Cpu *ap_boot_cpu;
 extern _Noreturn void ap_resume(Cpu *cpu);
+
+static bool qemu_platform(void) {
+    out16(0x510, 0);
+    return in8(0x511) == 'Q' && in8(0x511) == 'E' && in8(0x511) == 'M' && in8(0x511) == 'U';
+}
+
+bool guest_poweroff_supported(void) {
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) return efi_qemu;
+#endif
+    return qemu_platform();
+}
+
+i64 platform_reboot(void) {
+    u16 port = 0;
+    u8 value = 0;
+    bool virtual = false;
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) {
+        port = uefi_devices.reset_port;
+        value = uefi_devices.reset_value;
+        virtual = efi_qemu;
+    } else
+#endif
+        virtual = qemu_platform();
+    if (!port && virtual) { port = 0xcf9; value = 0x06; }
+    if (!port) return BOOT_UNSUPPORTED;
+    serial_text("reboot: requesting system reset\n");
+    out8(port, value);
+    u64 start = clock_ns();
+    while (clock_ns() - start < 100000000) cpu_relax();
+    return BOOT_INVALID;
+}
+
 _Noreturn void stop(u32 code) {
 #ifdef GREENFIELD_UEFI
     if (efi_booted) xhci_keyboard_stop();
@@ -106,12 +146,32 @@ static void serial_byte(u8 byte) {
     stop(0x11);
 }
 
-void console_byte(u8 byte) {
+static u64 elapsed_ms(u64 ticks) {
+    return (u64)(((__uint128_t)ticks * uptime_scale) >> 32) / 1000000;
+}
+
+static void console_output(u8 byte) {
 #ifdef GREENFIELD_UEFI
     framebuffer_byte(byte);
 #endif
     if (byte == '\n') serial_byte('\r');
     serial_byte(byte);
+}
+
+/* Kernel diagnostics only. Keep the current line separate from the 64 completed lines. */
+void console_byte(u8 byte) {
+    if (!__atomic_test_and_set(&log_lock, __ATOMIC_ACQUIRE)) {
+        BootLog *line = &log_lines[log_next];
+        if (!log_len) line->millis = boot_tsc() - boot_tsc_start;
+        if (byte == '\n') {
+            line->text[log_len] = 0;
+            log_next = (log_next + 1) % LOG_SLOTS;
+            if (log_count < LOG_SLOTS - 1) log_count++;
+            log_len = 0;
+        } else if (log_len + 1 < sizeof line->text) line->text[log_len++] = (char)byte;
+        __atomic_clear(&log_lock, __ATOMIC_RELEASE);
+    }
+    console_output(byte);
 }
 
 void serial_text(const char *text) {
@@ -154,7 +214,7 @@ void boot_ready(void) {
 }
 #endif
 
-int console_read_ready(void) {
+static int console_input_byte(void) {
 #ifdef GREENFIELD_UEFI
     int byte = xhci_keyboard_read();
     if (byte >= 0) return byte;
@@ -162,6 +222,17 @@ int console_read_ready(void) {
     if (efi_booted && !serial_present) return -1;
 #endif
     return (in8(COM1 + 5) & 1) ? in8(COM1) : -1;
+}
+
+int console_read_ready(void) {
+    static bool skip_lf;
+    for (;;) {
+        int byte = console_input_byte();
+        if (byte < 0) return byte;
+        bool skip = skip_lf && byte == '\n';
+        skip_lf = byte == '\r';
+        if (!skip) return skip_lf ? '\n' : byte;
+    }
 }
 
 void console_irq(bool enable) {
@@ -184,8 +255,32 @@ static void save_pci(const PciDevice *dev) {
         return;
     }
     pci_inventory[pci_count++] = (BootPciInfo){
-        dev->class_code, dev->vendor, dev->device, dev->bus, dev->slot, dev->function, dev->revision,
+        .class_code = dev->class_code, .vendor = dev->vendor, .device = dev->device,
+        .bus = dev->bus, .slot = dev->slot, .function = dev->function, .revision = dev->revision,
     };
+}
+
+static void scan_pci(void) {
+    if (!pci_scanned) {
+        const PciEcam legacy = {.last_bus = 255};
+        pci_enumerate(0, &legacy, save_pci);
+        pci_scanned = true;
+    }
+}
+
+static u8 pci_driver(const BootPciInfo *dev) {
+#ifdef GREENFIELD_UEFI
+    BootUsbInfo keyboard;
+    if (uefi_xhci.config && dev->bus == uefi_xhci.bus && dev->slot == uefi_xhci.slot &&
+        dev->function == uefi_xhci.function && xhci_keyboard_info(&keyboard)) return BOOT_PCI_XHCI;
+#endif
+    if (!dev->bus && !dev->function) {
+        if (dev->slot == virtio_net_slot()) return BOOT_PCI_VIRTIO_NET;
+#ifdef GREENFIELD_GND
+        if (dev->slot == virtio_blk_slot()) return BOOT_PCI_VIRTIO_BLOCK;
+#endif
+    }
+    return BOOT_PCI_UNCLAIMED;
 }
 
 #ifdef GREENFIELD_UEFI
@@ -217,6 +312,8 @@ static void console_decimal(u32 value) {
     while (n) console_byte(digits[--n]);
 }
 
+#endif
+
 static u64 pit_tsc_sample(void) {
     enum { COUNT = (PIT_HZ + 50) / 100 };
     u8 state = in8(0x61);
@@ -235,6 +332,16 @@ static u64 pit_tsc_sample(void) {
     return elapsed * PIT_HZ / COUNT;
 }
 
+static u64 measure_clock(u64 minimum) {
+    u64 a = pit_tsc_sample(), b = pit_tsc_sample(), c = pit_tsc_sample();
+    if (a < minimum || a > 20000000000ull || b < minimum || b > 20000000000ull ||
+        c < minimum || c > 20000000000ull) return 0;
+    u64 low = min_size(a, min_size(b, c)), high = max_size(a, max_size(b, c));
+    u64 hz = a + b + c - low - high;
+    return high - low > hz / 20 ? 0 : hz;
+}
+
+#ifdef GREENFIELD_UEFI
 static void uefi_clock_init(void) {
     if (!efi_qemu) {
         u32 leaf = 0x80000000u, flags;
@@ -244,13 +351,9 @@ static void uefi_clock_init(void) {
         __asm__ volatile("cpuid" : "+a"(leaf), "=d"(flags) :: "rbx", "rcx");
         if (!(flags & (1u << 8))) panic("invariant TSC is required");
     }
-    u64 a = pit_tsc_sample(), b = pit_tsc_sample(), c = pit_tsc_sample();
-    if (a < 100000000 || a > 20000000000ull || b < 100000000 || b > 20000000000ull ||
-        c < 100000000 || c > 20000000000ull) panic("TSC calibration against PIT failed");
-    u64 low = min_size(a, min_size(b, c)), high = max_size(a, max_size(b, c));
-    u64 hz = a + b + c - low - high;
-    if (high - low > hz / 20) panic("TSC calibration against PIT was unstable");
-    clock_scale = (1000000000ull * BOOT_CLOCK_UNIT) / hz;
+    u64 hz = measure_clock(100000000);
+    if (!hz) panic("TSC calibration against PIT failed or was unstable");
+    uptime_scale = clock_scale = (1000000000ull * BOOT_CLOCK_UNIT) / hz;
     serial_text("kernel: TSC calibrated to ");
     console_decimal((u32)(hz / 1000));
     serial_text(" kHz using PIT\n");
@@ -740,7 +843,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
             if (frame->rax == BOOT_WRITE && current->output)
                 frame->rax = (u64)ram_write(current->output, bytes, len);
             else {
-                for (usize i = 0; i < len; i++) console_byte(bytes[i]);
+                for (usize i = 0; i < len; i++) console_output(bytes[i]);
                 frame->rax = len;
             }
             return frame;
@@ -777,6 +880,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_RUN:
     case BOOT_EXIT:
     case BOOT_SHUTDOWN:
+    case BOOT_REBOOT:
         return process_call(cpu, frame, arg, len);
     case BOOT_VM_RESERVE:
         if (arg) break;
@@ -806,6 +910,10 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         if (len != sizeof(BootFile) || !user_range(&current->vm, arg, len, true)) break;
         frame->rax = (u64)ram_read((BootFile *)arg);
         return frame;
+    case BOOT_FILE_STORE:
+        if (len > BOOT_FILE_MAX || !user_range(&current->vm, arg, sizeof(BootFile), false)) break;
+        frame->rax = (u64)ram_store((const BootFile *)arg, len);
+        return frame;
     case BOOT_FILE_TOUCH:
     case BOOT_FILE_REMOVE:
         if (len != BOOT_WORD || !user_range(&current->vm, arg, len, false)) break;
@@ -820,17 +928,65 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         if (arg || len) break;
         frame->rax = clock_scale;
         return frame;
+    case BOOT_UPTIME:
+        if (cpu != &boot_cpu || !uptime_scale || arg || len) break;
+        frame->rax = elapsed_ms(boot_tsc() - boot_tsc_start);
+        return frame;
+    case BOOT_CONSOLE_CLEAR:
+        if (cpu != &boot_cpu || !cpu->chain || cpu->chain->depth != 1 ||
+            scheduler_is_job(cpu) || arg || len) break;
+#ifdef GREENFIELD_UEFI
+        framebuffer_clear();
+#endif
+        for (const char *s = "\033[2J\033[H"; *s; s++) serial_byte((u8)*s);
+        frame->rax = 0;
+        return frame;
+    case BOOT_LOG_READ:
+        if (cpu != &boot_cpu || arg % _Alignof(BootLog) ||
+            !user_range(&current->vm, arg, sizeof(BootLog), true)) break;
+        if (__atomic_test_and_set(&log_lock, __ATOMIC_ACQUIRE)) break;
+        frame->rax = 0;
+        if (len < log_count) {
+            BootLog *out = (BootLog *)arg;
+            const BootLog *line = &log_lines[(log_next + LOG_SLOTS - log_count + len) % LOG_SLOTS];
+            out->millis = uptime_scale ? elapsed_ms(line->millis) : (u64)-1;
+            for (usize i = 0; i < sizeof out->text; i++)
+                if (!(out->text[i] = line->text[i])) break;
+            frame->rax = 1;
+        }
+        __atomic_clear(&log_lock, __ATOMIC_RELEASE);
+        return frame;
+    case BOOT_NET_INFO: {
+        if (cpu != &boot_cpu || len != sizeof(BootNetInfo) || arg % _Alignof(BootNetInfo) ||
+            !user_range(&current->vm, arg, len, true)) break;
+        scan_pci();
+        u32 state = BOOT_NET_ABSENT;
+        for (usize i = 0; i < pci_count; i++) {
+            const BootPciInfo *dev = &pci_inventory[i];
+            if ((dev->class_code >> 16) != 2) continue;
+            if (!dev->bus && !dev->function && dev->vendor == 0x1af4 && dev->device == 0x1000) {
+                state = virtio_net_state();
+                break;
+            }
+            state = BOOT_NET_UNSUPPORTED;
+        }
+        if (pci_truncated && state <= BOOT_NET_UNSUPPORTED) {
+            frame->rax = (u64)BOOT_NO_SPACE;
+            return frame;
+        }
+        *(BootNetInfo *)arg = net_info(state);
+        frame->rax = 0;
+        return frame;
+    }
     case BOOT_PCI_INFO:
         if (cpu != &boot_cpu || arg % _Alignof(BootPciInfo) ||
             !user_range(&current->vm, arg, sizeof(BootPciInfo), true)) break;
-        if (!pci_scanned) {
-            const PciEcam legacy = {.last_bus = 255};
-            pci_enumerate(0, &legacy, save_pci);
-            pci_scanned = true;
-        }
+        scan_pci();
         if (len >= pci_count) frame->rax = pci_truncated ? (u64)BOOT_NO_SPACE : 0;
         else {
-            *(BootPciInfo *)arg = pci_inventory[len];
+            BootPciInfo *out = (BootPciInfo *)arg;
+            *out = pci_inventory[len];
+            out->driver = pci_driver(out);
             frame->rax = 1;
         }
         return frame;
@@ -839,7 +995,13 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
             !user_range(&current->vm, arg, len, true)) break;
         frame->rax = (u64)BOOT_NOT_FOUND;
 #ifdef GREENFIELD_UEFI
-        if (xhci_keyboard_info((BootUsbInfo *)arg)) frame->rax = 0;
+        BootUsbInfo *out = (BootUsbInfo *)arg;
+        if (xhci_keyboard_info(out)) {
+            out->bus = uefi_xhci.bus;
+            out->slot = uefi_xhci.slot;
+            out->function = uefi_xhci.function;
+            frame->rax = 0;
+        }
 #endif
         return frame;
     case BOOT_MEM_INFO:
@@ -901,20 +1063,24 @@ static _Noreturn void kernel_start(void) {
 }
 
 _Noreturn void kernel_main(u32 magic, u32 info) {
+    boot_tsc_start = boot_tsc();
     boot_mark(BOOT_LONG_MODE);
     serial_init();
     boot_mark(BOOT_SERIAL_READY);
     if (magic != 0x2badb002) panic("bad Multiboot magic");
     pages_init(info);
     paging_init();
+    u64 hz = measure_clock(1000000);
+    if (hz) uptime_scale = (1000000000ull * BOOT_CLOCK_UNIT) / hz;
+    else serial_text("kernel: uptime clock calibration failed\n");
     kernel_start();
 }
 
 #ifdef GREENFIELD_UEFI
 _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
+    boot_tsc_start = boot_tsc();
     efi_booted = true;
-    out16(0x510, 0);
-    efi_qemu = in8(0x511) == 'Q' && in8(0x511) == 'E' && in8(0x511) == 'M' && in8(0x511) == 'U';
+    efi_qemu = qemu_platform();
     serial_present = in8(COM1 + 5) != 0xff;
     if (serial_present) serial_init();
     uefi_framebuffer(boot);

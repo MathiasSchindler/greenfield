@@ -28,6 +28,17 @@ static BootNetConfig network_config = {
 };
 static u32 config_generation;
 
+BootNetInfo net_info(u32 state) {
+    BootNetInfo info = {.state = state};
+    if (state >= BOOT_NET_UNKNOWN) {
+        info.config = network_config;
+        if (info.config.kind == BOOT_NET_DHCP &&
+            (config_generation != virtio_net_generation() || clock_ns() >= info.config.expires))
+            info.config.address = 0;
+    }
+    return info;
+}
+
 bool net_service(u64 now) {
     u64 resets = virtio_net_stat(BOOT_NET_TX_RESETS);
     if (virtio_net_service(now)) return true;

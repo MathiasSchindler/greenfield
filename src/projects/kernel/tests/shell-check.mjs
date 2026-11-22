@@ -44,10 +44,11 @@ const exitCommands = [
 const exitTranscript = [
     ...boot,
     prompt + "help",
-    "commands: help, ls, echo, cat, touch, rm, probe, shutdown, exit",
-    "hardware: lspci, lsusb, meminfo, cpuinfo",
-    "network: dhcp, dig, ping, traceroute, netcat",
-    "scheduler: cpuburn [ms] &, docs &, jobs, wait [JOB_ID]",
+    "commands: help, ls, echo, cat, touch, rm, cp, edit, probe, shutdown, reboot, exit",
+    "hardware: lspci, lsusb, meminfo, cpuinfo, dmesg, uptime",
+    "network: netinfo, dhcp, dig, ping, traceroute, netcat",
+    "scheduler: cpuburn [ms] &, docs &, jobs, wait [JOB_ID], time COMMAND",
+    "editing: clear the screen with clear; Tab completes; Up/Down recall; Ctrl+R searches",
     prompt + "missing",
     "cannot run command",
     prompt + "init",
@@ -106,7 +107,7 @@ const jobTable = [
     ["exit", "init: shell exited", "kernel: init exited 0; all allocated pages reclaimed"],
 ];
 
-function check(commands, transcript, guestArgs = qemu) {
+function check(commands, transcript, guestArgs = qemu, exit = 33) {
     return new Promise((resolve, reject) => {
         const child = spawn(timeout, [seconds, ...guestArgs], { stdio: ["pipe", "pipe", "inherit"] });
         let output = "", at = 0, next = 0, failure;
@@ -124,7 +125,7 @@ function check(commands, transcript, guestArgs = qemu) {
         });
         child.on("close", (status, signal) => {
             process.stdout.write(output);
-            if (failure || status !== 33 || next !== commands.length) {
+            if (failure || status !== exit || next !== commands.length) {
                 reject(new Error("unexpected serial shell transcript or guest exit: " +
                     (failure ?? signal ?? status)));
                 return;
@@ -142,20 +143,50 @@ await check(files.map(([line]) => line + "\n"), [
     ...boot, ...files.flatMap(([line, ...output]) => [prompt + line, ...output]),
 ]);
 await check(exitCommands, exitTranscript);
+await check([
+    "ec\tfirst\n",
+    "echo draft\x1b[A\x1b[B\n",
+    "\x1b[A\x1b[A\n",
+    "echo axc\x1b[D\x1b[D\x1b[3~b\x1b[F!\n",
+    "echo discard\x03",
+    "echo original > sample\n",
+    "cat sam\t\n",
+    'echo "quoted text" > sam\t\n',
+    "cat sam\t\n",
+    "history\n",
+    "ls\t\x03exit\n",
+], output => {
+    assert.match(output, /greenfield> echo first\nfirst\n/);
+    assert.match(output, /\ndraft\ngreenfield> echo draft\b.*\nfirst\n/);
+    assert.match(output, /\nabc!\ngreenfield> echo discard\^C\ngreenfield> /);
+    assert.match(output, /greenfield> cat sample \noriginal\n/);
+    assert.match(output, /greenfield> cat sample \nquoted text\n/);
+    assert.match(output, /greenfield> history\necho first\necho draft\necho first\necho abc!\n/);
+    assert.match(output, /greenfield> ls\nls  lspci  lsusb\ngreenfield> ls\^C\ngreenfield> exit\n/);
+});
+const payload = "x".repeat(52);
+const historyEntries = Array.from({ length: 32 }, (_, i) => `echo entry${i}\n`);
+await check([
+    "touch abcd\n", `echo ${payload} > abc\t\n`, "cat abcd\n",
+    ...historyEntries, historyEntries.at(-1), "history\n", "exit\n",
+], output => {
+    assert(output.includes(`greenfield> echo ${payload} > abcd\ngreenfield> cat abcd\n${payload}\n`));
+    assert(output.includes(prompt + "history\n" + historyEntries.slice(1).join("") + "history\n" + prompt + "exit\n"));
+});
 await check(["meminfo\n", "probe fault\n", "meminfo\n", "probe\n", "probe invalid\n", "exit\n"], output => {
     const memory = [...output.matchAll(/^MemFree: (\d+) KiB$/gm)];
     assert.equal(memory.length, 2);
     assert.equal(memory[0][1], memory[1][1], "probe fault leaked committed pages");
     assert.match(output, /^greenfield> probe fault\nprobe: expecting a page fault on decommitted memory\nexit status 142\ngreenfield> meminfo$/m);
     assert(output.includes(`greenfield> probe\nprobe: hello from ring 3 on CPU ${probeCpu(1)}\nexit status 7\n`));
-    assert.match(output, /^greenfield> probe invalid\nusage: probe \[fault\]\nexit status 1$/m);
+    assert.match(output, /^greenfield> probe invalid\nusage: probe \[-v\] \[--quick\] \| probe fault\nexit status 1$/m);
     assert.match(output, /all allocated pages reclaimed/);
 });
 await check(jobTable.map(([line]) => line + "\n"), [
     ...boot, ...jobTable.flatMap(([line, ...output]) => [prompt + line, ...output]),
 ]);
 await check(["lspci\n", "lsusb\n", "meminfo\n", "cpuinfo\n", "lspci extra\n", "exit\n"], output => {
-    assert.match(output, /^00:00\.0 8086:29c0 class=060000 rev=[0-9a-f]{2}$/m);
+    assert.match(output, /^00:00\.0 8086:29c0 class=060000 rev=[0-9a-f]{2} driver=unclaimed$/m);
     assert.match(output, /^lsusb: no USB devices enumerated by Greenfield$/m);
     assert.match(output, /^MemTotal: [1-9]\d* KiB$/m);
     assert.match(output, /^MemAbove4GiB: 0 KiB$/m);
@@ -182,7 +213,35 @@ await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "
     "init: shell exited",
     "kernel: init exited 0; all allocated pages reclaimed",
 ], lowMemoryQemu);
+await check([
+    "help cat\n", "edit note\r\none\r\ntwo\r\n.save\r\n", "cp note new\n", "echo three >> ne\t\n",
+    "edit new\n.clear\nchanged\n.quit\n", "edit new > new\n", "ls -l\n", "cat -n new\n",
+    "rm -i note new\r\nn\r\ny\r\n", "ls -l\n", "dmesg\n",
+    "uptime\n", "time echo elapsed-test\n", "netinfo\n", "probe -v\n", "probe --quick -v\n",
+    "echo reverse-first\n", "echo reverse-second\n", "\x12reverse\x12\nclear\nexit\n",
+], output => {
+    assert.match(output, /help cat\ncat \[-n\] FILE \.\.\. \(-n numbers lines\)\n/);
+    assert.match(output, /edit> \.save\nedit: saved\n/);
+    assert.match(output, /echo three >> new \n/);
+    assert.match(output, /edit> \.quit\nedit: discarded\n/);
+    assert.match(output, /edit new > new\ncannot run command\ngreenfield> ls -l\n8 note\n14 new\n/);
+    assert.match(output, /ls -l\n8 note\n14 new\n/);
+    assert.match(output, /cat -n new\n1  one\n2  two\n3  three\n/);
+    assert.match(output, /remove note\? \[y\/N\] \nremove new\? \[y\/N\] \ngreenfield> ls -l\n8 note\ngreenfield> /);
+    assert.match(output, /dmesg\n(?:\[\d+ ms\] .*\n)*\[\d+ ms\] kernel: x86-64 booted\n/);
+    assert.match(output, /uptime: \d+ ms\n/);
+    assert.match(output, /time echo elapsed-test\nelapsed-test\nelapsed: \d+ ms\n/);
+    assert.match(output, /netinfo\ndriver: none \(no PCI network device\)\nlink: unknown\nIPv4: not configured\ninterrupts: 0\n/);
+    assert.match(output, /probe -v\nprobe: PASS startup .*\nprobe: PASS VM .*\nprobe: PASS syscall checks\n/);
+    assert.match(output, /probe --quick -v\nprobe: PASS startup .*\nprobe: SKIP VM \(--quick\)\nprobe: PASS syscall checks\nprobe: hello .*\nexit status 7\n/);
+    assert.match(output, /greenfield> echo reverse-first\nreverse-first\ngreenfield> clear\n\x1b\[2J\x1b\[Hgreenfield> exit\n/);
+});
+await check(["reboot\n"], output => {
+    assert.match(output, /greenfield> reboot\nreboot: requesting system reset\n$/);
+}, qemu, 0);
 console.log("PASS: userland commands, RAM filesystem, non-persistence, and guest shutdown");
+console.log("PASS: shell command and file completion, history recall, and cursor editing");
 console.log("PASS: probe page fault isolated to userland with no memory leak, and commit failure named");
 console.log("PASS: multiple jobs, selected and oldest waits, capacity, and task record reuse");
 console.log("PASS: failed launches under physical memory pressure reclaimed pages and kept redirection targets intact");
+console.log("PASS: utilities, file editing, reverse history search, timing, diagnostics and system reset");

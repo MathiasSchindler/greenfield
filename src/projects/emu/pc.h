@@ -79,7 +79,7 @@ typedef struct Pc {
     char output_tail[SERIAL_MARK_MAX];
     u16 fw_select, acpi_control, acpi_enable;
     u8 scan_code, pci_mode;
-    bool scan_ready, keyboard_present, acpi_power, acpi_s5;
+    bool scan_ready, keyboard_present, acpi_power, acpi_s5, reset_requested;
     u32 fw_offset, exit_code, pci_address, pit_scale;
     u64 delivered[16];
 } Pc;

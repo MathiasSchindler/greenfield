@@ -545,15 +545,40 @@ void xhci_keyboard_stop(void) {
 static u8 ascii(u8 key, u8 modifiers) {
     bool shift = (modifiers & 0x22) != 0, ctrl = (modifiers & 0x11) != 0;
     if (key >= 4 && key <= 29) {
-        if (ctrl) return key == 7 ? 4 : 0; /* Ctrl-D */
+        if (ctrl) {
+            u8 byte = (u8)(key - 3);
+            return byte == 1 || byte == 3 || byte == 4 || byte == 5 || byte == 11 || byte == 21 ? byte : 0;
+        }
         return (u8)((shift != caps_lock ? 'A' : 'a') + key - 4);
     }
-    static const char plain[] = "1234567890\n\0\b\0 -=[]\\\0;'`,./";
-    static const char upper[] = "!@#$%^&*()\n\0\b\0 _+{}|\0:\"~<>?";
+    static const char plain[] = "1234567890\n\0\b\t -=[]\\\0;'`,./";
+    static const char upper[] = "!@#$%^&*()\n\0\b\t _+{}|\0:\"~<>?";
     _Static_assert(sizeof plain == sizeof upper, "keyboard layouts agree");
     if (key >= 30 && (usize)(key - 30) < sizeof plain - 1)
         return (u8)(shift ? upper[key - 30] : plain[key - 30]);
     return 0;
+}
+
+static void queue_key(u8 key, u8 modifiers) {
+    const char *sequence;
+    switch (key) {
+    case 74: sequence = "\x1b[H"; break;
+    case 76: sequence = "\x1b[3~"; break;
+    case 77: sequence = "\x1b[F"; break;
+    case 79: sequence = "\x1b[C"; break;
+    case 80: sequence = "\x1b[D"; break;
+    case 81: sequence = "\x1b[B"; break;
+    case 82: sequence = "\x1b[A"; break;
+    default: {
+        u8 byte = ascii(key, modifiers);
+        if (byte && write_at - read_at < sizeof keys) keys[write_at++ % sizeof keys] = byte;
+        return;
+    }
+    }
+    usize len = 0;
+    while (sequence[len]) len++;
+    if (len <= sizeof keys - (write_at - read_at))
+        for (usize i = 0; i < len; i++) keys[write_at++ % sizeof keys] = (u8)sequence[i];
 }
 
 static void decode_report(void) {
@@ -565,8 +590,7 @@ static void decode_report(void) {
         for (usize j = 0; j < sizeof previous; j++) if (previous[j] == key) held = true;
         if (!key || held) continue;
         if (key == 57) { caps_lock = !caps_lock; continue; }
-        u8 byte = ascii(key, report[0]);
-        if (byte && write_at - read_at < sizeof keys) keys[write_at++ % sizeof keys] = byte;
+        queue_key(key, report[0]);
     }
     for (usize i = 0; i < sizeof previous; i++) previous[i] = report[i + 2];
 }

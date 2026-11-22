@@ -66,6 +66,12 @@ i64 ram_read(BootFile *file) {
     return (i64)f->len;
 }
 
+i64 ram_store(const BootFile *file, usize len) {
+    if (len > BOOT_FILE_MAX) return BOOT_INVALID;
+    i64 index = ram_open(file->name, true);
+    return index < 0 ? index : ram_write((u32)index, file->data, len);
+}
+
 i64 ram_remove(const char name[BOOT_WORD]) {
     usize len = file_name_len(name);
     if (!len) return BOOT_INVALID;

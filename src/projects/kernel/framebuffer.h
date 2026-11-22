@@ -5,6 +5,7 @@
 
 void framebuffer_init(volatile u32 *pixels, u32 width, u32 height, u32 pitch);
 void framebuffer_rebind(volatile u32 *pixels);
+void framebuffer_clear(void);
 void framebuffer_byte(u8 byte);
 
 #endif

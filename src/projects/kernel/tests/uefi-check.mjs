@@ -105,7 +105,7 @@ function controller(socket) {
     };
 }
 
-async function checkConsoleLine(command, text, columns) {
+async function checkConsoleLine(command, text, columns, atTop = false) {
     await command("screendump", { filename: image });
     const bytes = await readFile(image);
     const header = /^P6\s+(\d+)\s+(\d+)\s+255\n/.exec(bytes.subarray(0, 64).toString("ascii"));
@@ -115,7 +115,7 @@ async function checkConsoleLine(command, text, columns) {
     const line = output.indexOf(`\n${text}`, start) + 1;
     assert(start >= 0 && line > start, text);
     const rows = Math.floor(height / 12), chars = Math.floor(width / 8);
-    const row = Math.min(rows - 1, output.slice(start, line).split("\n").slice(0, -1)
+    const row = atTop ? 0 : Math.min(rows - 1, output.slice(start, line).split("\n").slice(0, -1)
         .reduce((n, value) => n + Math.max(1, Math.ceil(value.length / chars)), 0));
     assert(width >= columns * 8 && height >= (row + 1) * 12 &&
            bytes.length === header[0].length + width * height * 3);
@@ -131,6 +131,13 @@ async function checkConsoleLine(command, text, columns) {
             if (bytes[at] === 24 && bytes[at + 1] === 24 && bytes[at + 2] === 24) paper++;
         }
     assert(ink > columns * 6 && paper > columns * 40, `${text} was not drawn to GOP`);
+    if (atTop) {
+        for (let y = 12; y < rows * 12; y++) {
+            const startRow = header[0].length + y * width * 3;
+            const contents = bytes.subarray(startRow, startRow + chars * 8 * 3);
+            assert(!contents.some(byte => byte !== 24), "clear left pixels from earlier output");
+        }
+    }
     return column => Array.from({ length: 12 }, (_, y) =>
         Array.from({ length: 8 }, (_, x) => isInk(column * 8 + x, row * 12 + y)));
 }
@@ -184,10 +191,15 @@ async function checkShell(command) {
     };
     // No serial input until this command has woken the guest and executed.
     await delay(100, undefined, { signal: deadline });
-    for (const code of ["e", "c", "h", "o", "spc"]) await key(code);
+    for (const code of ["e", "c", "tab"]) await key(code);
     await key("shift", "u");
     for (const code of ["s", "x", "backspace", "b", "ret"]) await key(code);
     await waitFor("Usb\ngreenfield> ");
+
+    for (const code of ["up", "left", "backspace"]) await key(code);
+    await key("shift", "e");
+    for (const code of ["end", "ret"]) await key(code);
+    await waitFor("\nUEb\ngreenfield> ");
 
     const long = "abcdefghijklmnopqrstuvwxyz0123456789";
     for (const code of ["e", "c", "h", "o", "spc", ...long, "ret"]) await key(code);
@@ -213,15 +225,24 @@ async function checkShell(command) {
         }
         return output.slice(start).split("\n").slice(1, -1).join("\n");
     };
-    assert.equal(await shell("lspci"), inventory.map(match => match[0].slice("kernel: PCI ".length)).join("\n"));
+    assert.equal(await shell("lspci"), inventory.map(match => match[0].slice("kernel: PCI ".length) +
+        ` driver=${match[4] === "1b36" && match[5] === "000d" ? "xhci" : "unclaimed"}`).join("\n"));
     const usb = await shell("lsusb");
-    if (hub === "1") assert.equal(usb, "Root port 6.2.3: ID 0627:0001 interface=03:01:01 (12 Mb/s)");
-    else assert.match(usb, new RegExp(`^Root port ${hub === "empty" ? 7 : 6}: ID 0627:0001 interface=03:01:01 \\((?:12|480) Mb/s\\)$`));
+    const controller = inventory.find(match => match[4] === "1b36" && match[5] === "000d");
+    const route = hub === "1" ? "6 -> hub port 2 -> hub port 3" : hub === "empty" ? "7" : "6";
+    assert(usb.startsWith(`xHCI ${controller[1]}:${controller[2]}.${controller[3]} -> Root port ${route} -> boot keyboard: `));
+    assert.match(usb, /ID 0627:0001 interface=03:01:01 \((?:12|480) Mb\/s\) \(configured devices only\)$/);
+    const log = await shell("dmesg");
+    assert.match(log, /^\[\d+ ms\] kernel: UEFI GOP console$/m);
+    assert.match(log, /^\[\d+ ms\] kernel: USB HID boot keyboard ready$/m);
+    assert.match(await shell("netinfo"), /^driver: none \(unsupported PCI network device\)$/m);
     // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.
     const started = performance.now();
     assert.equal(await shell("cpuburn 250"), "exit status 10");
     const elapsed = performance.now() - started;
     assert(elapsed >= 200 && elapsed < 850, `250 ms user clock interval took ${elapsed.toFixed(1)} ms`);
+    const timed = /^exit status 10\nelapsed: (\d+) ms$/.exec(await shell("time cpuburn 250"));
+    assert(timed && Number(timed[1]) >= 250 && Number(timed[1]) < 850);
     const cpu = await shell("cpuinfo");
     assert.match(cpu, /^Vendor: [A-Za-z0-9]{12}$/m);
     assert.match(cpu, /^Model name: .+$/m);
@@ -233,6 +254,9 @@ async function checkShell(command) {
     const [total, free, used, high] = mem.slice(1).map(Number);
     assert(free > 0 && used > 0 && total === free + used && high <= total);
     if (qemu[qemu.indexOf("-m") + 1] === "7G") assert(high > 3 * 1024 * 1024);
+    for (const code of ["c", "l", "e", "a", "r", "ret"]) await key(code);
+    await waitFor("greenfield> clear\n\x1b[2J\x1b[Hgreenfield> ");
+    await checkConsoleLine(command, "greenfield> ", 10, true);
     guest.stdin.end("shutdown\n");
     const [exit] = await exited;
     assert.equal(exit, 33);

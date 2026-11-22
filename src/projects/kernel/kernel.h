@@ -11,6 +11,8 @@ typedef enum BootPhase {
 } BootPhase;
 
 _Noreturn void stop(u32 code);
+bool guest_poweroff_supported(void);
+i64 platform_reboot(void);
 _Noreturn void panic(const char *message);
 void console_byte(u8 byte);
 void serial_text(const char *text);

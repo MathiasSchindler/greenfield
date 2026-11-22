@@ -295,8 +295,8 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         tasks[running].wait_id = (u32)arg;
         return block(cpu, frame, TASK_QUERY, 0);
     case BOOT_READ: {
-        if (!chain || chain->depth != 1 || arg || len) break;
-        boot_ready();
+        if (!chain || (chain->depth != 1 && !current->may_input) || arg || len) break;
+        if (chain->depth == 1) boot_ready();
         int byte = console_read_ready();
         if (byte < 0) return block(cpu, frame, TASK_CONSOLE, 0);
         frame->rax = (u64)byte;

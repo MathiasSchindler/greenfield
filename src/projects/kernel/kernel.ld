@@ -62,5 +62,5 @@ SECTIONS {
 }
 
 ASSERT(multiboot_header == __image_start, "flat image must start with the Multiboot header")
-ASSERT(__image_end - __image_start <= (DEFINED(kernel_load_base) ? 2M : 1M),
+ASSERT(__image_end - __image_start <= (DEFINED(kernel_load_base) ? 2M : 3M),
        "image must fit the UEFI loader or Multiboot mapping")

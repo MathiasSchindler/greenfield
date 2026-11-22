@@ -1,4 +1,5 @@
 #include "kernel_boot.h"
+#include "../../../userland/commands.h"
 
 static volatile u64 initialized = 27;
 static volatile u64 zeroed;
@@ -54,25 +55,33 @@ static void report_cpu(u32 cpu) {
 }
 
 _Noreturn void probe_main(const BootArgs *args) {
-    if (args->count != 1) {
-        const char *mode = args->word[1];
-        if (args->count == 2 && mode[0] == 'f' && mode[1] == 'a' && mode[2] == 'u' &&
-            mode[3] == 'l' && mode[4] == 't' && !mode[5]) probe_fault();
-        BOOT_WARN("usage: probe [fault]\n");
-        boot_exit(1);
+    if (args->count == 2 && command_is(args->word[1], "fault")) probe_fault();
+    bool verbose = false, quick = false;
+    for (u32 i = 1; i < args->count; i++) {
+        if (!verbose && command_is(args->word[i], "-v")) verbose = true;
+        else if (!quick && command_is(args->word[i], "--quick")) quick = true;
+        else {
+            BOOT_WARN("usage: probe [-v] [--quick] | probe fault\n");
+            boot_exit(1);
+        }
     }
 
     if (initialized != 27) FAIL("startup/data");
     if (zeroed) FAIL("startup/bss");
     initialized = 8;
     zeroed = 9;
-    probe_vm();
+    if (verbose) BOOT_PRINT("probe: PASS startup (ring 3, zero stack, data, BSS)\n");
+    if (!quick) {
+        probe_vm();
+        if (verbose) BOOT_PRINT("probe: PASS VM (reserve, commit, decommit, zero, release)\n");
+    } else if (verbose) BOOT_PRINT("probe: SKIP VM (--quick)\n");
 
     if (boot_call(BOOT_WRITE, 0, 1) != BOOT_INVALID) FAIL("syscall/write-null");
     if (boot_call(BOOT_SHUTDOWN, 0, 0) != BOOT_INVALID) FAIL("syscall/shutdown-permission");
     if (boot_call(BOOT_RUN, (usize)"probe", 5) != BOOT_INVALID) FAIL("syscall/run-arguments");
     i64 cpu = boot_call(BOOT_CPU_ID, 0, 0);
     if (cpu < 0 || (u64)cpu > (u32)-1) FAIL("syscall/cpu-id");
+    if (verbose) BOOT_PRINT("probe: PASS syscall checks\n");
     report_cpu((u32)cpu);
     boot_exit(7);
 }

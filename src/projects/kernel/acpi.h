@@ -15,6 +15,8 @@ typedef struct AcpiInfo {
     bool ivrs_present, ivrs_valid, ivrs_units_valid;
     u32 iommu_count;
     AmdIommu iommu[4];
+    u16 reset_port;
+    u8 reset_value;
 } AcpiInfo;
 
 const UefiMemory *uefi_memory_at(const UefiBoot *boot, usize offset);

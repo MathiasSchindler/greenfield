@@ -66,12 +66,17 @@ static void clear(u32 first, u32 last) {
         for (u32 col = 0; col < cols * CELL_W; col++) pixels[(usize)row * pitch + col] = paper;
 }
 
+void framebuffer_clear(void) {
+    x = y = 0;
+    if (pixels) clear(0, rows * CELL_H);
+}
+
 void framebuffer_init(volatile u32 *address, u32 width, u32 height, u32 stride) {
     pixels = address;
     cols = width / CELL_W;
     rows = height / CELL_H;
     pitch = stride;
-    clear(0, rows * CELL_H);
+    framebuffer_clear();
 }
 
 void framebuffer_rebind(volatile u32 *address) {

@@ -28,10 +28,11 @@ boot_entry:
 #endif
     lgdt boot_gdtr
 
-    # One temporary 2 MiB identity mapping for the long-mode transition.
+    # Temporarily identity-map the first 4 MiB for the long-mode transition.
     movl $(boot_pdpt + 3), boot_pml4
     movl $(boot_pd + 3), boot_pdpt
     movl $0x83, boot_pd
+    movl $0x200083, boot_pd + 8
     mov %cr4, %eax
     or $0x20, %eax
     mov %eax, %cr4

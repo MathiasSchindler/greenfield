@@ -35,6 +35,7 @@ static Ring rx, tx;
 static u8 buffers[RX_BUFFERS][PACKET], send_buffers[TX_BUFFERS][PACKET], address[6];
 static u16 ports, rx_seen, tx_seen, rx_added, tx_added;
 static u32 irq;
+static int claimed_slot = -1;
 static u32 generation;
 static bool link_status, link_up;
 static bool event_idx, tx_wait, blocked;
@@ -132,6 +133,7 @@ bool virtio_net_open(u8 *mac) {
         out8(ports + STATUS, ACK | DRIVER | READY);
         link_status = (features & FEATURE_STATUS) != 0;
         link_up = !link_status || (in16(ports + CONFIG + 6) & 1);
+        claimed_slot = (int)dev;
         out16(ports + QUEUE_KICK, 0);
         rx_kicks++;
     }
@@ -326,6 +328,14 @@ static void check_link(void) {
 bool virtio_net_link(void) {
     if (ports && link_status) check_link();
     return link_up;
+}
+
+int virtio_net_slot(void) { return blocked ? -1 : claimed_slot; }
+
+u32 virtio_net_state(void) {
+    if (virtio_net_slot() < 0) return BOOT_NET_INACTIVE;
+    if (!link_status) return BOOT_NET_UNKNOWN;
+    return virtio_net_link() ? BOOT_NET_UP : BOOT_NET_DOWN;
 }
 
 u32 virtio_net_generation(void) { return generation; }

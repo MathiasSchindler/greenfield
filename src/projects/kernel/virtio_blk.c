@@ -22,6 +22,9 @@ static volatile u8 result;
 static u16 ports, seen, size;
 static usize capacity;
 static bool failed;
+static int claimed_slot = -1;
+
+int virtio_blk_slot(void) { return failed ? -1 : claimed_slot; }
 
 static u32 pci_read(u32 dev, u32 reg) {
     out32(PCI_ADDR, 0x80000000u | (dev << 11) | reg);
@@ -66,6 +69,7 @@ i64 virtio_blk_size(void) {
     *(u16 *)(queue + size * sizeof(Desc)) = 1; // No used-buffer interrupts; the request is bounded.
     out32(ports + QUEUE_PFN, (u32)((usize)queue >> 12));
     out8(ports + STATUS, ACK | DRIVER | READY);
+    claimed_slot = (int)device;
     return (i64)capacity;
 }
 

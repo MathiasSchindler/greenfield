@@ -472,6 +472,11 @@ static X86Io pc_write(void *bus, u16 port, u32 width, u32 value) {
         pc->exit_code = value;
         return X86_IO_EXIT;
     }
+    if (port == 0xcf9 && width == 1 && value == 0x06) {
+        pc->reset_requested = true;
+        pc->exit_code = 0x10;
+        return X86_IO_EXIT;
+    }
     if (port == FW_SELECT && width == 2 && (value == 0 || value == 5)) {
         pc->fw_select = (u16)value;
         pc->fw_offset = 0;

@@ -21,6 +21,8 @@ void virtio_net_rx_release(void);
 void virtio_net_kick(void);
 u32 virtio_net_irq(void);
 bool virtio_net_link(void);
+int virtio_net_slot(void);
+u32 virtio_net_state(void);
 u32 virtio_net_generation(void);
 void virtio_net_arm(void);
 void virtio_net_disarm(void);

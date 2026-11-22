@@ -34,6 +34,31 @@ static inline void command_hex(u32 value, u32 width) {
 
 #define COMMAND_TEXT(text) command_write(text, sizeof(text) - 1)
 
+static inline usize command_length(const char *s) {
+    usize len = 0;
+    while (s[len]) len++;
+    return len;
+}
+
+static inline bool command_is(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static inline int command_read(void) {
+    i64 byte = boot_call(BOOT_READ, 0, 0);
+    if (byte < 0) {
+        BOOT_WARN("console read failed\n");
+        boot_exit(1);
+    }
+    return (int)byte;
+}
+
+static inline void command_file_name(BootFile *file, const char *name) {
+    usize i = 0;
+    while ((file->name[i] = name[i])) i++;
+}
+
 static inline void command_file_error(i64 status) {
     if (status == BOOT_NOT_FOUND) BOOT_WARN("file not found\n");
     else if (status == BOOT_NO_SPACE) BOOT_WARN("RAM filesystem full\n");

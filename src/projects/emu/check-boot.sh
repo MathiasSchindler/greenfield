@@ -37,14 +37,18 @@ until_symbol start_program "$args" 1 kernel_root \
     "tr=0x28 idt-limit=0xfff lstar=0x$syscall apic-spurious=0x1ff pic-mask=0xffff"
 
 status=0
-result=$("$timeout" 10 "$emu" "$build/kernel.bin" --max-steps 12000000 --serial-input 'echo emulator-ok
+editing=$(printf 'ec\tediting-ok\n\033[A\033[D\033[3~K\n')
+result=$("$timeout" 10 "$emu" "$build/kernel.bin" --max-steps 12000000 --serial-input "$editing
+echo emulator-ok
 probe fault
 probe
 exit
-' 2>&1) || status=$?
+" 2>&1) || status=$?
 transcript=$(printf '%s\n' "$result" | tr -d '\r')
 printf '%s\n' "$transcript"
 if [ "$status" -ne 0 ] ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'greenfield> echo editing-ok' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'editing-oK' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'greenfield> echo emulator-ok' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'emulator-ok' ||
     ! printf '%s\n' "$transcript" | awk '
@@ -64,9 +68,28 @@ if [ "$status" -ne 0 ] ||
 fi
 echo 'PASS: guest CPU setup, shell commands, user fault isolation and VM probe, and clean guest exit'
 
+input=$(printf 'help cat\nedit note\r\none\r\ntwo\r\n.save\r\ncp note copy\necho three >> copy\nls -l\ncat -n copy\nrm -i copy\ny\nls -l\nprobe -v --quick\nuptime\ntime echo clock\ndmesg\nnetinfo\necho recall\n\022recall\nclear\nreboot\n')
+result=$("$timeout" 10 "$emu" "$build/kernel.bin" --max-steps 12000000 --serial-input "$input
+" 2>&1)
+transcript=$(printf '%s\n' "$result" | tr -d '\r')
+printf '%s\n' "$transcript"
+for line in 'cat [-n] FILE ... (-n numbers lines)' 'edit: saved' '14 copy' \
+    '3  three' 'remove copy? [y/N] ' 'probe: SKIP VM (--quick)' 'clock' \
+    'driver: none (no PCI network device)' 'reboot: requesting system reset'; do
+    printf '%s\n' "$transcript" | grep -Fxq "$line"
+done
+printf '%s\n' "$transcript" | grep -Eq '^\[[0-9]+ ms\] kernel: x86-64 booted$'
+printf '%s\n' "$transcript" | grep -Eq '^uptime: [0-9]+ ms$'
+printf '%s\n' "$transcript" | grep -Eq '^elapsed: [0-9]+ ms$'
+test "$(printf '%s\n' "$transcript" | grep -Fxc 'recall')" -eq 2
+printf '%s\n' "$transcript" | grep -Fq "$(printf '\033[2J\033[Hgreenfield> reboot')"
+printf '%s\n' "$transcript" | grep -Eq '^exited .* system-reset$'
+echo 'PASS: file utilities, shell search, diagnostic commands, and virtual system reset'
+
 status=0
 result=$("$timeout" 10 "$emu" "$build/kernel.bin" --ram-mib 16 --max-steps 12000000 \
     --serial-input 'probe
+probe --quick -v
 exit
 ' 2>&1) || status=$?
 transcript=$(printf '%s\n' "$result" | tr -d '\r')
@@ -74,6 +97,8 @@ printf '%s\n' "$transcript"
 if [ "$status" -ne 0 ] ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'probe: FAIL vm/commit' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'exit status 1' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'probe: SKIP VM (--quick)' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'exit status 7' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'kernel: init exited 0; all allocated pages reclaimed'; then
     echo 'emu boot check: expected a named probe failure and clean exit under memory pressure' >&2
     exit 1

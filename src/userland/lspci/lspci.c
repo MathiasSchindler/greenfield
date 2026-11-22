@@ -27,6 +27,11 @@ BOOT_MAIN void _start(const BootArgs *args) {
         command_hex(dev.class_code, 6);
         COMMAND_TEXT(" rev=");
         command_hex(dev.revision, 2);
+        COMMAND_TEXT(" driver=");
+        if (dev.driver == BOOT_PCI_XHCI) COMMAND_TEXT("xhci");
+        else if (dev.driver == BOOT_PCI_VIRTIO_NET) COMMAND_TEXT("virtio-net");
+        else if (dev.driver == BOOT_PCI_VIRTIO_BLOCK) COMMAND_TEXT("virtio-blk");
+        else COMMAND_TEXT("unclaimed");
         COMMAND_TEXT("\n");
     }
 }

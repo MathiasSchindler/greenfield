@@ -100,7 +100,8 @@ connected ports, releases unused controller slots, and keeps the selected
 keyboard's parent hubs configured. Scans are bounded to five downstream
 hub tiers, 15 ports per hub, eight active slots, and 64 device probes.
 It uses MSI to wake the halted shell and supports
-US-layout ASCII, Shift, Caps Lock, Backspace, Enter, and Ctrl-D.
+US-layout ASCII, Shift, Caps Lock, Tab, arrows, Home, End, Delete, and
+the shell's Ctrl shortcuts.
 Serial input remains available.
 
 The automated check compares the inventory against QEMU, including a NIC
@@ -178,8 +179,8 @@ The shell also has four built-in userland programs for inspecting the machine:
 
 | Command | Reports |
 | --- | --- |
-| `lspci` | PCI bus/device/function, numeric vendor/device IDs, class and revision. It uses the firmware ECAM inventory on UEFI and scans legacy PCI configuration space on first use on Multiboot. |
-| `lsusb` | Root port and any downstream hub ports, descriptor IDs, speed, and interface codes for the configured USB boot keyboard. It does not list every hub or device, and there is no hotplug. If no keyboard was configured, the command says so. |
+| `lspci` | PCI address, vendor/device IDs, class, revision, and the Greenfield driver that claimed the function, if any. It uses ECAM on UEFI and scans legacy PCI configuration space on Multiboot. |
+| `lsusb` | The PCI controller → root port → any hub ports → configured boot keyboard path, with descriptor IDs, speed, and interface codes. It does not list unconfigured devices or support hotplug. |
 | `meminfo` | Total, free, and used physical memory tracked by Greenfield's allocator, and the tracked portion above 4 GiB. This is not the installed DIMM capacity. |
 | `cpuinfo` | CPUID identity and address widths, CPUs brought online by Greenfield, and the firmware CPU count when available. |
 
@@ -188,17 +189,42 @@ reimplementations. Their sources are in [`src/userland`](../../userland).
 
 ### Using the shell
 
-At the `greenfield>` prompt, use `help`, `probe`, or `shutdown` to power
-off the guest only. `probe` checks ring-3 startup, virtual memory, and
-system calls. It prints the logical CPU ID and exits with status 7 on
-success, or prints `probe: FAIL <stage>` and exits with status 1.
+Use `help` for the command overview and `help COMMAND` for syntax.
+`clear` clears the framebuffer and sends a clear-screen sequence to serial.
+`dmesg` shows the latest 64 completed kernel log lines with milliseconds since
+kernel entry; it does not capture user output, firmware/GRUB messages, or
+previous boots. `uptime` reads that same clock and `time COMMAND [ARG ...]`
+reports elapsed milliseconds for a foreground program (not a shell builtin).
+
+`probe` checks ring-3 startup, virtual memory, and system calls. `probe -v`
+reports each group, and `probe --quick -v` skips the 32 MiB VM exercise.
+It prints the logical CPU ID and exits with status 7 on success, or prints
+`probe: FAIL <stage>` and exits with status 1.
 `probe fault` deliberately reads a decommitted page. The expected
 result is `exit status 142` (128 + page-fault vector 14), followed by a
 usable shell. Exiting the guest checks that no pages were leaked.
-`exit` returns from the shell to init, which currently also ends the guest. The
-shell supports arguments, single and double quotes, and `>` to create or
-truncate a file from command output. It does not support pipelines,
-expansion, append redirection, or input redirection.
+`exit` returns to init, which ends the guest. `shutdown` powers off a virtual
+guest; physical ACPI power-off is not implemented. `reboot` writes the
+validated 8-bit ACPI I/O reset register on UEFI, or uses the reset port on
+QEMU-compatible guests. Unsupported reset methods report an error. The
+in-tree emulator reports `system-reset` and stops instead of running firmware.
+
+The shell supports arguments, single and double quotes, `>` to replace file
+contents, and `>>` to append. Either operator creates a missing RAM file.
+Pipelines, expansion, and input redirection are not supported.
+
+On the USB keyboard or a serial terminal:
+
+| Key or command | Action |
+| --- | --- |
+| Tab | Complete a command name, an unquoted RAM filename for `cat`, `touch`, `rm`, `cp`, or `edit`, or an unquoted `>`/`>>` target. A unique match adds a space; ambiguous matches extend the common prefix or list choices. |
+| Up / Down | Recall older or newer commands. Down past the newest restores your unfinished line. |
+| `history` | Show up to 32 recent commands, kept only for this shell session. |
+| Ctrl+R | Search backward by substring. Press Ctrl+R again for an older match, Enter to run it, Right to edit it, or Ctrl+C to cancel. |
+| Left / Right, Home / End | Move within the line. Ctrl+A and Ctrl+E also go to the beginning and end. |
+| Backspace / Delete | Remove a character before or at the cursor. Ctrl+D deletes at the cursor or exits on an empty line. |
+| Ctrl+C, Ctrl+U, Ctrl+K | Cancel the current input, erase before the cursor, or erase after the cursor, respectively. |
+
 `kernel-check` also requires Node.js and `timeout`; `KERNEL_TIMEOUT` sets its
 per-boot deadline (default 15 seconds). The interactive target has no
 deadline by default; set `KERNEL_RUN_TIMEOUT` to bound them.
@@ -239,7 +265,16 @@ rm note
 ls
 ```
 
-`ls`, `echo`, `cat`, `touch`, and `rm` are separate ELF programs under
+Use `ls -l` for byte counts and `cat -n FILE` for numbered lines.
+`cp SRC DST` copies a file, replacing the destination if it exists.
+`rm -i FILE ...` asks before removing each file; only `y` or `Y` confirms.
+Use `--` with `cat` or `rm` to pass filenames that would otherwise be options.
+`edit FILE` loads an existing file or starts an empty buffer. Enter lines to
+append them, then type `.save` to write and exit or `.quit` to discard changes.
+Use `.print` to review, `.undo` to remove the last line, and `.clear` to start
+over. Double a leading dot to enter literal text such as `..save`.
+
+The file utilities are separate ELF programs under
 [`src/userland`](../../userland/), not shell builtins.
 
 ## Source layout
@@ -258,8 +293,8 @@ ls
 
 ## Boot and program loading
 
-The Multiboot path starts in 32-bit protected mode and uses a temporary
-2 MiB mapping to switch to long mode; the UEFI loader hands off in long
+The Multiboot path starts in 32-bit protected mode and temporarily maps
+the first 4 MiB to switch to long mode; the UEFI loader hands off in long
 mode. Both paths use the firmware memory map to populate the allocator
 from usable physical addresses below 16 GiB. Memory above 64 MiB uses
 a supervisor-only direct map; holes in the firmware map are not mapped
@@ -320,13 +355,16 @@ catalog, gives the child a read-only argument block, and synchronously
 returns its exit status. Output goes to the console or the requested RAM
 file; diagnostics still go to the console. Negative results report
 rejected operations. Exit reclaims the current program's pages; init's
-exit ends the guest. Only the `shutdown` image can request power-off;
-that call reclaims all active address spaces before exiting QEMU.
+exit ends the guest. The catalog restricts guest power-off and reset to
+the platform-control images, and direct console input to the shell and
+authorized foreground tools. Shutdown reclaims all active address spaces
+before exiting QEMU.
 
 [`programs.inc`](programs.inc) is the boot catalog: the build and image
 embedding both read it, and the kernel looks up the resulting entries.
 To add an ordinary command, put its source in
-`src/userland/NAME/NAME.c` and add `program NAME, tool, 0` to the catalog.
+`src/userland/NAME/NAME.c` and add
+`PROGRAM(NAME, tool, 0, "NAME [ARGS]")` to the catalog.
 Use `net` for programs that need the networking runtime at link time;
 privileges still require explicit catalog flags.
 
@@ -383,6 +421,11 @@ The outbound profile uses QEMU's user-mode network, so DHCP configures the
 guest's **virtual** network, not the physical LAN or the host. Normal
 shell boots remain offline, and `KERNEL_NETWORK=docs` retains restricted,
 loopback-only forwarding.
+
+`netinfo` reports whether a PCI NIC is absent, unsupported, or handled
+by virtio-net. It shows link state when known, IPv4 configuration, and
+counters for interrupts, dropped endpoint packets, full TX queues, and TX
+resets. It does not acquire a lease or initialize the NIC.
 
 ### Docs
 
@@ -504,7 +547,9 @@ old tab still has an offline outbox for the same origin.
 ## Read-only GND guest
 
 `make kernel-gnd-run` builds a separate Multiboot image with GND in place
-of Docs and forwards GND only on host loopback. The profile includes a
+of Docs and forwards GND only on host loopback. This profile optimizes
+the shell for size and strips symbols from the embedded GND executable.
+The profile includes a
 legacy virtio block driver that accepts only one device advertising
 read-only media. It exposes bounded 64-bit offset reads only to the
 GND program. DMA targets belong to the kernel; failed transfers stop

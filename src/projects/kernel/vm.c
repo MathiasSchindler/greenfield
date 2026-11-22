@@ -7,7 +7,7 @@
 #include "acpi.h"
 #endif
 
-enum { BOOT_MAP_LIMIT = LARGE_PAGE, LOW_PAGES = PHYS_LOW_LIMIT / PAGE, CHUNK_PAGES = 4 * PAGE };
+enum { MULTIBOOT_INFO_LIMIT = LARGE_PAGE, LOW_PAGES = PHYS_LOW_LIMIT / PAGE, CHUNK_PAGES = 4 * PAGE };
 #define PHYS_PAGES (PHYS_LIMIT / PAGE)
 #define DIRECT_BASE 0xffff800000000000ull
 #define PTE_USER (1ull << 2)
@@ -68,13 +68,13 @@ static u32 boot_u32(const u8 *p) {
 }
 
 void pages_init(u32 info) {
-    if (info < PAGE || info > BOOT_MAP_LIMIT - 52) panic("invalid Multiboot info address");
+    if (info < PAGE || info > MULTIBOOT_INFO_LIMIT - 52) panic("invalid Multiboot info address");
     const u8 *boot = (const u8 *)(usize)info;
     u32 flags = boot_u32(boot);
     if (!(flags & (1u << 6))) panic("missing Multiboot memory map");
     if ((flags & (1u << 3)) && boot_u32(boot + 20)) panic("boot modules unsupported");
     usize size = boot_u32(boot + 44), addr = boot_u32(boot + 48);
-    if (!size || addr < PAGE || addr >= BOOT_MAP_LIMIT || size > BOOT_MAP_LIMIT - addr)
+    if (!size || addr < PAGE || addr >= MULTIBOOT_INFO_LIMIT || size > MULTIBOOT_INFO_LIMIT - addr)
         panic("invalid Multiboot memory map range");
     const u8 *map = (const u8 *)addr;
     const usize first = (usize)__image_end / PAGE;
@@ -242,7 +242,7 @@ UefiRam uefi_memory_init(const UefiBoot *boot) {
     if (!boot->map || !boot->map_size || boot->descriptor_size < sizeof(UefiMemory) ||
         boot->descriptor_size % 8 || boot->map_size % boot->descriptor_size)
         panic("invalid UEFI memory map");
-    next_free = BOOT_MAP_LIMIT / PAGE;
+    next_free = LARGE_PAGE / PAGE;
     UefiRam ram = {.first = PHYS_LIMIT};
     const usize high = (4ull << 30) / PAGE;
     for (usize i = 0; i < boot->map_size; i += boot->descriptor_size) {

@@ -134,10 +134,21 @@ bool acpi_discover(const UefiBoot *boot, AcpiInfo *info) {
         const u8 *head = acpi_range(boot, addr, 36);
         if (!head) continue;
         bool is_madt = sig(head, "APIC", 4), is_mcfg = sig(head, "MCFG", 4);
-        bool is_ivrs = sig(head, "IVRS", 4);
-        if (!is_madt && !is_mcfg && !is_ivrs) continue;
+        bool is_ivrs = sig(head, "IVRS", 4), is_fadt = sig(head, "FACP", 4);
+        if (!is_madt && !is_mcfg && !is_ivrs && !is_fadt) continue;
         usize size;
         const u8 *table = sdt(boot, addr, &size);
+        if (is_fadt) {
+            if (table && size >= 129 && (le32(table + 112) & (1u << 10)) &&
+                table[116] == 1 && table[117] == 8 && !table[118] && table[119] <= 1) {
+                u64 port = le64(table + 120);
+                if (port && port <= 65535) {
+                    info->reset_port = (u16)port;
+                    info->reset_value = table[128];
+                }
+            }
+            continue;
+        }
         if (is_ivrs) {
             info->ivrs_valid = !info->ivrs_present && table && size >= 48;
             info->ivrs_units_valid = info->ivrs_valid && ivrs_units(table, size, info);

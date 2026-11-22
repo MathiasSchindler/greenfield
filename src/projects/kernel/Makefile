@@ -80,7 +80,7 @@ KERNEL_FLAGS += -DGREENFIELD_GND
 QEMU_MEMORY := $(KERNEL_GND_RAM)
 endif
 BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
-programs = $(shell awk -F '[,[:space:]]+' '$$1 == "program" && ($(1)) { print $$2 }' programs.inc)
+programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)
 USER_COMMANDS := $(call programs,$$3 == "tool")
 NET_COMMANDS := $(call programs,$$3 == "net")
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(filter-out $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd gndworker),$(call programs,1))))
@@ -254,8 +254,8 @@ $(BUILD)/elf.o: elf.c elf.h $(ROOT)/src/shared/base.h Makefile | $(BUILD)
 $(BUILD)/init.user.o: $(ROOT)/src/system/init/init.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+$(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) boot_image.h programs.inc Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_GND)),-Oz -DGREENFIELD_GND) -c $< -o $@
 
 $(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -268,6 +268,8 @@ $(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/shared/base.h $(BOOT_HEAD
 
 $(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/probe.user.o: $(ROOT)/src/userland/commands.h
 
 $(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -334,7 +336,7 @@ $(BUILD)/guest/gnd_unicode.o: $(BUILD)/gnd_unicode.h
 $(BUILD)/guest/gnd_server.o: $(BUILD)/gnd_style.h
 
 $(BUILD)/gnd.user.elf: $(GND_OBJECTS) user.ld Makefile
-	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(GND_OBJECTS) -o $@
+	$(LD) --fatal-warnings --no-undefined --gc-sections --strip-all -z max-page-size=4096 -T user.ld $(GND_OBJECTS) -o $@
 
 $(BUILD)/gndworker.user.elf: $(GND_WORKER_OBJECTS) user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(GND_WORKER_OBJECTS) -o $@

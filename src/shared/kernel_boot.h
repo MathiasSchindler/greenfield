@@ -42,6 +42,12 @@
 #define BOOT_MEM_INFO 37
 #define BOOT_CPU_INFO 38
 #define BOOT_CLOCK_SCALE 39
+#define BOOT_FILE_STORE 40
+#define BOOT_CONSOLE_CLEAR 41
+#define BOOT_LOG_READ 42
+#define BOOT_UPTIME 43
+#define BOOT_REBOOT 44
+#define BOOT_NET_INFO 45
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -62,7 +68,7 @@ enum {
     BOOT_ARG_MAX = 8, BOOT_WORD = 65, BOOT_FILE_MAX = 1024, BOOT_FILE_SLOTS = 16,
     BOOT_INVALID = -1, BOOT_NOT_FOUND = -2, BOOT_NO_SPACE = -3, BOOT_NO_MEMORY = -4,
     BOOT_NET_LINK_CHANGED = -5,
-    BOOT_BLOCK_ERROR = -6,
+    BOOT_BLOCK_ERROR = -6, BOOT_UNSUPPORTED = -7,
     BOOT_JOB_RUNNING = 256, BOOT_BACKGROUND_MAX = 8, BOOT_FAULT_BASE = 128, BOOT_QUERY_TIMEOUT = 160
 };
 enum { BOOT_BLOCK_MAX = 64 * 1024 };
@@ -76,12 +82,15 @@ typedef struct BootPciInfo {
     u32 class_code;
     u16 vendor, device;
     u8 bus, slot, function, revision;
+    u8 driver;
 } BootPciInfo;
+enum { BOOT_PCI_UNCLAIMED, BOOT_PCI_XHCI, BOOT_PCI_VIRTIO_NET, BOOT_PCI_VIRTIO_BLOCK };
 
 typedef struct BootUsbInfo {
     u32 route;
     u16 vendor, product;
     u8 port, speed, interface_class, subclass, protocol, reserved[3];
+    u8 bus, slot, function;
 } BootUsbInfo;
 
 typedef struct BootMemInfo {
@@ -113,6 +122,7 @@ typedef struct BootArgs {
     u32 count;
     char word[BOOT_ARG_MAX][BOOT_WORD];
     char output[BOOT_WORD];
+    bool append;
 } BootArgs;
 
 typedef struct BootFile {
@@ -125,6 +135,17 @@ typedef struct BootNetConfig {
     u32 address, mask, gateway, dns, kind, server;
     u64 expires, renew_at, rebind_at;
 } BootNetConfig;
+enum { BOOT_NET_ABSENT, BOOT_NET_UNSUPPORTED, BOOT_NET_INACTIVE, BOOT_NET_UNKNOWN, BOOT_NET_DOWN, BOOT_NET_UP };
+typedef struct BootNetInfo {
+    BootNetConfig config;
+    u32 state;
+} BootNetInfo;
+
+enum { BOOT_LOG_TEXT = 112 };
+typedef struct BootLog {
+    u64 millis;
+    char text[BOOT_LOG_TEXT];
+} BootLog;
 
 enum { BOOT_NET_BATCH_MAX = 8, BOOT_NET_FRAME_MAX = 1514 };
 enum { BOOT_NET_ICMP = 1, BOOT_NET_TCP = 6, BOOT_NET_UDP = 17, BOOT_NET_ARP = 0x806 };
