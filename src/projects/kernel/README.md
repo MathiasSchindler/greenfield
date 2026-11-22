@@ -43,6 +43,8 @@ Display and networking options can be combined on Multiboot. UEFI requires
 `KERNEL_NETWORK=off` and rejects `QEMU_DISPLAY=curses`. Use `cocoa` for the
 GOP framebuffer on macOS, or `none` for serial in the current terminal.
 No native graphics driver or terminal emulator runs inside the guest.
+The GOP console displays printable ASCII in fixed 8x12 cells, including
+distinct lowercase letters.
 
 ### UEFI bring-up
 
@@ -54,6 +56,7 @@ Clang and `lld-link` build the loader; QEMU and OVMF are test tools only.
 make kernel KERNEL_BOOT=uefi         # build/kernel/x86_64/uefi/esp/EFI/BOOT/BOOTX64.EFI
 make kernel-check KERNEL_BOOT=uefi   # OVMF, ACPI, framebuffer, and USB keyboard
 make kernel-check KERNEL_BOOT=uefi KERNEL_UEFI_FAULT=1  # verify a pre-paging diagnostic
+make kernel-check KERNEL_BOOT=uefi KERNEL_UEFI_FAULT=trap  # verify a post-paging exception
 make kernel-run KERNEL_BOOT=uefi QEMU_DISPLAY=cocoa  # macOS VGA console
 ```
 
@@ -67,7 +70,8 @@ It passes the memory map, ACPI root, and graphics mode to the kernel.
 The kernel starts its GOP console before checking the memory map and ACPI,
 then keeps it when switching to its own page tables. The fault test builds
 a separate image with an invalid handoff memory map and checks the rendered
-diagnostic in QEMU.
+diagnostic in QEMU. The trap test checks the exception vector, instruction
+address, error code, and fault address on both the framebuffer and COM1.
 
 The kernel reports GOP resolution and stride, the amount and bounds of
 conventional RAM eligible for its allocator, and MADT CPU and I/O APIC
@@ -88,7 +92,7 @@ with an IOMMU.
 
 The supported target is QEMU q35 with OVMF, VGA, and emulated xHCI. Focus
 the VGA window (select VGA under **View** if needed), wait for the
-`GREENFIELD>` prompt, and type `echo usb`, then `shutdown`. QEMU routes
+`greenfield>` prompt, and type `echo usb`, then `shutdown`. QEMU routes
 host keystrokes to the emulated keyboard; no USB passthrough is needed.
 The guest scans connected USB 2 root ports and downstream hubs at boot
 for one HID boot keyboard. It powers switchable hub ports, resets
@@ -127,7 +131,7 @@ For a first physical smoke boot, copy the normal `BOOTX64.EFI` to
 `EFI/BOOT/BOOTX64.EFI` on a removable FAT32 USB drive. Use the firmware's
 one-time UEFI boot menu and an attached display. The loader is unsigned,
 so this requires firmware configured to permit it. The expected milestone
-is a visible inventory and `GREENFIELD>` prompt, not a working USB
+is a visible inventory and `greenfield>` prompt, not a working USB
 keyboard or network. Do not copy the image to the internal drive for
 this test. If the USB entry is missing, check that the firmware sees it as
 UEFI media; a USB drive with a FAT32 EFI System Partition is a useful
@@ -139,6 +143,8 @@ stops, record the last line and any EFI status shown. In particular,
 `kernel: kernel page tables active` confirms the kernel switched mappings
 and could still write to the display. If physical COM1 is accessible,
 it also carries the kernel log at 115200 baud, 8N1.
+If an exception occurs, record the full `exception` line (including RIP
+and error code) and the `page fault address` line if present.
 
 #### Experimental Lenovo keyboard
 
