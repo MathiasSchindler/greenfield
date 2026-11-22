@@ -68,6 +68,138 @@ static void paged(X86 *x, u8 *ram) {
     little_put(ram + 0x4008, 8, 0x6003);
 }
 
+static void address_override(Arena *a) {
+    static const u8 code[] = {
+        0x67, 0x48, 0x8b, 0x03,       // mov rax, [ebx]
+        0x67, 0xe3, 0x02,             // jecxz past ud2
+        0x0f, 0x0b,
+        0xf3, 0xc3,                   // rep ret
+        0xf4,
+    };
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    paged(&x, ram);
+    memcpy(ram + 0x5000, code, sizeof code);
+    little_put(ram + 0x6000, 8, 0x1122334455667788ull);
+    little_put(ram + 0x6008, 8, 0x400000 + sizeof code - 1);
+    x.gpr[X86_BX] = 0x100401000ull;
+    x.gpr[X86_CX] = 0x100000000ull;
+    x.gpr[X86_SP] = 0x401008;
+    CHECK(x86_run(&x, 8, 0) == X86_HALTED);
+    CHECK(x.gpr[X86_AX] == 0x1122334455667788ull && x.gpr[X86_SP] == 0x401010);
+}
+
+static void xmm_integer(Arena *a) {
+    static const u8 code[] = {
+        0x66, 0x0f, 0x6e, 0xc0,       // movd xmm0, eax
+        0x66, 0x48, 0x0f, 0x6e, 0xcb, // movq xmm1, rbx
+        0x66, 0x0f, 0x6c, 0xc1,       // punpcklqdq xmm0, xmm1
+        0xf3, 0x0f, 0x7e, 0xc8,       // movq xmm1, xmm0
+        0x66, 0x0f, 0x7e, 0xca,       // movd edx, xmm1
+        0x66, 0x0f, 0x70, 0xd0, 0x00, // pshufd xmm2, xmm0, 0
+        0x0f, 0xc6, 0xd0, 0xe4,       // shufps xmm2, xmm0, 0xe4
+        0x66, 0x0f, 0x72, 0xd2, 0x08, // psrld xmm2, 8
+        0x66, 0x0f, 0x73, 0xfa, 0x08, // pslldq xmm2, 8
+        0x66, 0x0f, 0xd4, 0xd9,       // paddq xmm3, xmm1
+        0x66, 0x0f, 0x76, 0xd9,       // pcmpeqd xmm3, xmm1
+        0x66, 0x0f, 0xd7, 0xcb,       // pmovmskb ecx, xmm3
+        0xf3, 0x0f, 0x70, 0xe0, 0x1b, // pshufhw xmm4, xmm0, 0x1b
+        0xf4,
+    };
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    paged(&x, ram);
+    memcpy(ram + 0x5000, code, sizeof code);
+    x.cr4 |= 1u << 9;
+    x.gpr[X86_AX] = 0x1111222233334444ull;
+    x.gpr[X86_BX] = 0xaaaabbbbccccddddull;
+    x.gpr[X86_DX] = USIZE_MAX;
+    x.fpu.xmm[0][1] = USIZE_MAX;
+    x.fpu.xmm[3][0] = USIZE_MAX;
+    CHECK(x86_run(&x, 15, 0) == X86_HALTED);
+    CHECK(x.fpu.xmm[0][0] == 0x33334444 && x.fpu.xmm[0][1] == x.gpr[X86_BX]);
+    CHECK(x.fpu.xmm[1][0] == 0x33334444 && !x.fpu.xmm[1][1] && x.gpr[X86_DX] == 0x33334444);
+    CHECK(!x.fpu.xmm[2][0] && x.fpu.xmm[2][1] == 0x0033334400333344ull);
+    CHECK(x.gpr[X86_CX] == 0xfff0);
+    CHECK(x.fpu.xmm[4][0] == 0x33334444 && x.fpu.xmm[4][1] == 0xddddccccbbbbaaaaull);
+}
+
+static void xmm_scalar_double(Arena *a) {
+    static const u8 code[] = {
+        0xf2, 0x48, 0x0f, 0x2a, 0xc0, // cvtsi2sd xmm0, rax
+        0xf2, 0x0f, 0x2a, 0xcb,       // cvtsi2sd xmm1, ebx
+        0xf2, 0x0f, 0x5e, 0xc1,       // divsd xmm0, xmm1
+        0x66, 0x0f, 0x2f, 0xc1,       // comisd xmm0, xmm1
+        0x41, 0x0f, 0x92, 0xc0,       // setb r8b
+        0xf2, 0x0f, 0x2c, 0xd0,       // cvttsd2si edx, xmm0
+        0xf2, 0x0f, 0x2c, 0xf2,       // cvttsd2si esi, xmm2
+        0xf3, 0x0f, 0x2a, 0xe1,       // cvtsi2ss xmm4, ecx
+        0xf3, 0x0f, 0x2c, 0xfc,       // cvttss2si edi, xmm4
+        0x0f, 0x2f, 0xe5,             // comiss xmm4, xmm5
+        0xf4,
+    };
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    paged(&x, ram);
+    memcpy(ram + 0x5000, code, sizeof code);
+    x.cr4 |= 1u << 9;
+    x.gpr[X86_AX] = (u64)-9;
+    x.gpr[X86_BX] = 2;
+    x.gpr[X86_CX] = (1u << 24) + 1;
+    x.fpu.xmm[0][1] = USIZE_MAX;
+    x.fpu.xmm[2][0] = 0xc1e0000000100000ull; // -2147483648.5
+    x.fpu.xmm[4][0] = 0xabcdef0100000000ull;
+    x.fpu.xmm[5][0] = 0x4b800000;
+    CHECK(x86_run(&x, 15, 0) == X86_HALTED);
+    CHECK(x.fpu.xmm[0][0] == 0xc012000000000000ull && x.fpu.xmm[0][1] == USIZE_MAX);
+    CHECK(x.gpr[X86_DX] == 0xfffffffcu && x.gpr[X86_SI] == 0x80000000u && x.gpr[8] == 1);
+    CHECK(x.fpu.xmm[4][0] == 0xabcdef014b800000ull && x.gpr[X86_DI] == (1u << 24));
+    CHECK((x.flags & 0x8d5) == 0x40 && x.fpu.mxcsr == 0x1fa0);
+}
+
+static void x87_binary80(Arena *a) {
+    static const u8 code[] = {
+        0xdb, 0x03,                   // fildl [rbx]
+        0xdf, 0x6b, 0x08,             // fildll [rbx+8]
+        0xde, 0xc9,                   // fmulp st(1), st(0)
+        0x0f, 0xae, 0x43, 0x20,       // fxsave [rbx+32]
+        0xdb, 0xe3,                   // fninit
+        0x0f, 0xae, 0x4b, 0x20,       // fxrstor [rbx+32]
+        0xdd, 0x5b, 0x18,             // fstpl [rbx+24]
+        0xd9, 0xe8,                   // fld1
+        0xdb, 0x03,                   // fildl [rbx]
+        0xde, 0xf9,                   // fdivp st(1), st(0)
+        0xdd, 0x5b, 0x10,             // fstpl [rbx+16]
+        0xdb, 0x03,                   // fildl [rbx]
+        0xdb, 0x83, 0x00, 0x02, 0x00, 0x00, // fildl [rbx+512]
+        0xde, 0xf9,                   // fdivp st(1), st(0)
+        0xd9, 0xc0,                   // fld st(0)
+        0xdf, 0x4b, 0x04,             // fisttpw [rbx+4]
+        0xdf, 0x7b, 0x08,             // fistpll [rbx+8]
+        0xf4,
+    };
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    paged(&x, ram);
+    memcpy(ram + 0x5000, code, sizeof code);
+    x.gpr[X86_BX] = 0x401000;
+    x.cr4 |= 1u << 9;
+    little_put(ram + 0x6000, 4, 3);
+    little_put(ram + 0x6008, 8, (1ull << 53) + 1);
+    little_put(ram + 0x6200, 4, 2);
+    CHECK(x86_run(&x, 7, 0) == X86_LIMIT);
+    CHECK(little_get(ram + 0x6040, 8) == (3 * ((1ull << 53) + 1)) << 9);
+    CHECK(little_get(ram + 0x6048, 2) == 16383 + 54);
+    CHECK(little_get(ram + 0x6018, 8) == 0x4358000000000001ull);
+    CHECK(!x.fpu.tags && (x.fpu.status & 0x3a3f) == 0x220);
+    CHECK(x86_run(&x, 4, 0) == X86_LIMIT);
+    CHECK(little_get(ram + 0x6010, 8) == 0x3fd5555555555555ull);
+    CHECK(!x.fpu.tags && (x.fpu.status & 0x3a3f) == 0x20);
+    CHECK(x86_run(&x, 8, 0) == X86_HALTED);
+    CHECK(little_get(ram + 0x6004, 2) == 1 && little_get(ram + 0x6008, 8) == 2);
+    CHECK(!x.fpu.tags && (x.fpu.status & 0x3a3f) == 0x220);
+}
+
 static void paging(Arena *a) {
     // RIP-relative store ends in the next page; the immediate is part of RIP's base.
     static const u8 code[] = {0x48, 0xc7, 0x05, 0xf1, 0x1f, 0, 0, 0x78, 0x56, 0x34, 0x92, 0xf4};
@@ -169,6 +301,15 @@ static void user_entry(Arena *a) {
     ram[0x5002] = 0xfa;
     CHECK(x86_run(&x, 2, 0) == X86_FAULT && x.cpl == 3 && x.fault_address == 0x400002);
     CHECK(text_equal(x.why, "user access to supervisor page"));
+
+    static const u8 sysret[] = {0x48, 0x0f, 0x07};
+    memcpy(ram + 0x5000, sysret, sizeof sysret);
+    x = initial;
+    x.star |= 0x10ull << 48;
+    x.gpr[X86_CX] = 1ull << 47;
+    x.gpr[11] = 0x202;
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == 13 && x.fault_error == 0);
+    CHECK(!x.cpl && x.seg[X86_CS] == initial.seg[X86_CS] && x.gpr[X86_SP] == initial.gpr[X86_SP]);
 }
 
 static void repeat_bounds(Arena *a) {
@@ -181,6 +322,39 @@ static void repeat_bounds(Arena *a) {
     CHECK(x.gpr[X86_CX] == 2 && x.gpr[X86_DI] == 31 && ram[30] == 0x5a && ram[31] == 0);
     CHECK(x86_run(&x, 2, 0) == X86_FAULT && x.fault_address == 32 && x.rip == 0);
     CHECK(x.gpr[X86_CX] == 1 && x.gpr[X86_DI] == 32 && ram[31] == 0x5a && x.ticks == 2);
+}
+
+static void string_compare(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    static const u8 scan[] = {0xf2, 0xae, 0xf4}; // repne scasb; hlt
+    X86 x;
+    paged(&x, ram);
+    memcpy(ram + 0x5000, scan, sizeof scan);
+    ram[0x6001] = 3;
+    x.gpr[X86_DI] = 0x401004; x.gpr[X86_CX] = 5; x.gpr[X86_AX] = 3;
+    x.flags |= 1u << 10;
+    CHECK(x86_run(&x, 5, 0) == X86_HALTED && x.gpr[X86_DI] == 0x401000 && x.gpr[X86_CX] == 1);
+    CHECK(x.flags & (1u << 6));
+
+    paged(&x, ram);
+    x.gpr[X86_DI] = 0x402000;
+    x.flags = 0x83;
+    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.gpr[X86_DI] == 0x402000 && x.flags == 0x83);
+
+    static const u8 compare[] = {0xf3, 0xa6, 0xf4}; // repe cmpsb; hlt
+    paged(&x, ram);
+    memcpy(ram + 0x5000, compare, sizeof compare);
+    x.gpr[X86_SI] = 0x401fff; x.gpr[X86_DI] = 0x401004; x.gpr[X86_CX] = 2;
+    x.flags = 0x83;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.gpr[X86_CX] == 1 && (x.flags & (1u << 6)));
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.cr2 == 0x402000 && x.rip == 0x400000);
+    CHECK(x.gpr[X86_CX] == 1 && x.gpr[X86_SI] == 0x402000 && x.gpr[X86_DI] == 0x401005 && x.flags == 0x83);
+
+    paged(&x, ram);
+    ram[0x6011] = 4; ram[0x6021] = 3;
+    x.gpr[X86_SI] = 0x401010; x.gpr[X86_DI] = 0x401020; x.gpr[X86_CX] = 3;
+    CHECK(x86_run(&x, 3, 0) == X86_HALTED && x.gpr[X86_CX] == 1 && !(x.flags & 0x41));
+    CHECK(x.gpr[X86_SI] == 0x401012 && x.gpr[X86_DI] == 0x401022);
 }
 
 static void interrupt_wake(Arena *a) {
@@ -235,10 +409,14 @@ static void timer_pic(Arena *a) {
     CHECK(x.out(x.bus, 0x21, 1, 0xfe) == X86_IO_OK && x.irq_pending);
     CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.ticks == 11 && x.rip == 0x400002);
     CHECK(pc_deliver(&pc) && pc.delivered[IRQ_PIT] == 1 && pc.pic[0].active == 1 && x.rip == 0x400080);
+    u32 pic;
+    CHECK(x.out(x.bus, 0x20, 1, 0x0b) == X86_IO_OK && x.in(x.bus, 0x20, 1, &pic) && pic == 1);
     x.ticks = 12;
     pc_tick(&pc);
     CHECK(!x.irq_pending && pc.pic[0].pending == 1 && x.event_at == 16);
-    CHECK(x.out(x.bus, 0x20, 1, 0x20) == X86_IO_OK && x.irq_pending && !pc.pic[0].active);
+    CHECK(x.out(x.bus, 0x20, 1, 0x61) == X86_IO_OK && !x.irq_pending && pc.pic[0].active == 1);
+    CHECK(x.out(x.bus, 0x20, 1, 0x60) == X86_IO_OK && x.irq_pending && !pc.pic[0].active);
+    CHECK(x.out(x.bus, 0x20, 1, 0x0a) == X86_IO_OK && x.in(x.bus, 0x20, 1, &pic) && pic == 1);
     CHECK(!pc_deliver(&pc) && pc.delivered[IRQ_PIT] == 1); // IF is clear inside the handler.
     CHECK(x.out(x.bus, 0x43, 1, 0x30) == X86_IO_OK);
     CHECK(x.out(x.bus, 0x40, 1, 0) == X86_IO_OK);
@@ -246,6 +424,16 @@ static void timer_pic(Arena *a) {
     x.ticks = x.event_at;
     pc_tick(&pc);
     CHECK(x.event_at == USIZE_MAX);
+    CHECK(x.out(x.bus, 0x20, 1, 0x11) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x43, 1, 0x38) == X86_IO_OK && x.event_at == USIZE_MAX);
+    CHECK(x.out(x.bus, 0x40, 1, 4) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x40, 1, 0) == X86_IO_OK && x.event_at == x.ticks + 5);
+    x.ticks += 4;
+    pc_tick(&pc);
+    CHECK(!pc.pic[0].pending);
+    x.ticks++;
+    pc_tick(&pc);
+    CHECK(pc.pic[0].pending == 1 && x.event_at == USIZE_MAX);
 }
 
 static void divide(Arena *a) {
@@ -260,6 +448,63 @@ static void divide(Arena *a) {
     x = initial;
     x.gpr[X86_CX] = 1;
     CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.rip == initial.rip && x.gpr[X86_DX] == 1 && !x.gpr[X86_AX]);
+
+    ram[0x5002] = 0xf9; // idiv rcx
+    x = initial;
+    x.gpr[X86_AX] = 0x8000000000000000ull; x.gpr[X86_DX] = USIZE_MAX; x.gpr[X86_CX] = USIZE_MAX;
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == 0 && x.gpr[X86_AX] == 0x8000000000000000ull);
+    x = initial;
+    x.gpr[X86_AX] = 0x8000000000000000ull; x.gpr[X86_DX] = USIZE_MAX; x.gpr[X86_CX] = 1;
+    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.gpr[X86_AX] == 0x8000000000000000ull && !x.gpr[X86_DX]);
+}
+
+static void atomics(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    static const u8 code[] = {0xf0, 0x0f, 0xb1, 0x0f, 0xf4}; // lock cmpxchg [rdi], ecx; hlt
+    memcpy(ram + 0x5000, code, sizeof code);
+    little_put(ram + 0x6000, 4, 42);
+    X86 x;
+    paged(&x, ram);
+    x.gpr[X86_DI] = 0x401000;
+    x.gpr[X86_AX] = 13; x.gpr[X86_CX] = 17; x.flags = 0x42;
+    const X86 initial = x;
+    little_put(ram + 0x4008, 8, 0x6001);
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_error == 3 && x.gpr[X86_AX] == 13 && x.flags == 0x42);
+    CHECK(little_get(ram + 0x6000, 4) == 42);
+    x = initial;
+    little_put(ram + 0x4008, 8, 0);
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_error == 2 && x.cr2 == 0x401000);
+    x = initial;
+    little_put(ram + 0x4008, 8, 0x6003);
+    ram[0x5003] = 0xc8; // Same operation with a register destination: invalid LOCK.
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == 6 && x.gpr[X86_AX] == 13);
+}
+
+static void segment_base(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    static const u8 code[] = {
+        0xf3, 0x48, 0x0f, 0xae, 0xd0, // wrfsbase rax
+        0xf3, 0x48, 0x0f, 0xae, 0xc1, // rdfsbase rcx
+        0x64, 0x8b, 0x14, 0x25, 0, 0, 0, 0, // mov edx, fs:[0]
+        0x0f, 0x01, 0x3f, 0xf4, // invlpg [rdi]; hlt
+    };
+    memcpy(ram + 0x5000, code, sizeof code);
+    little_put(ram + 0x6000, 4, 42);
+    X86 x;
+    paged(&x, ram);
+    x.gpr[X86_AX] = 0x401000;
+    x.gpr[X86_DI] = 0x402000; // An unmapped INVLPG operand is not dereferenced.
+    const X86 initial = x;
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == 6 && !x.fs_base);
+    x = initial;
+    x.cr4 |= 1ull << 16;
+    CHECK(x86_run(&x, 5, 0) == X86_HALTED && x.gpr[X86_CX] == 0x401000 && x.gpr[X86_DX] == 42);
+
+    static const u8 msr[] = {0x0f, 0x30, 0x0f, 0x32, 0xf4}; // wrmsr; rdmsr; hlt
+    memcpy(ram + 0x5000, msr, sizeof msr);
+    x = initial;
+    x.gpr[X86_CX] = 0xc0000100;
+    CHECK(x86_run(&x, 3, 0) == X86_HALTED && x.fs_base == 0x401000 && x.gpr[X86_AX] == 0x401000);
 }
 
 static void decoder_bounds(Arena *a) {
@@ -272,9 +517,9 @@ static void decoder_bounds(Arena *a) {
     memset(ram, 0x66, 16);
     x86_init(&x, ram, 16, 0);
     CHECK(x86_run(&x, 1, 0) == X86_FAULT && text_equal(x.why, "instruction exceeds 15 bytes"));
-    ram[0] = 0xcc;
+    ram[0] = 0xf1;
     x86_init(&x, ram, 16, 0);
-    CHECK(x86_run(&x, 1, 0) == X86_UNSUPPORTED && x.opcode == 0xcc && x.retired == 0);
+    CHECK(x86_run(&x, 1, 0) == X86_UNSUPPORTED && x.opcode == 0xf1 && x.retired == 0);
     ram[0] = 0x0f; ram[1] = 0x0b;
     x86_init(&x, ram, 16, 0);
     CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.opcode == 0x0f0b && x.retired == 0);
@@ -406,9 +651,177 @@ static void elf_loader(Arena *a) {
     CHECK(x86_run(&x, 1, 0) == X86_HALTED);
 }
 
+static void linux_loader(Arena *a) {
+    enum { RAM = 64 * MiB, KERNEL = 16 * MiB, PARAM = 0x9000, SETUP = 1024, CODE = 0x200 };
+    u8 *ram = arena_alloc(a, RAM, 1), image[SETUP + CODE + 15] = {0};
+    static const u8 initrd[] = {1, 2, 3};
+    static const u8 code[] = {
+        0x6a, 0x10,                             // push 0x10
+        0x48, 0x8d, 5, 5, 0, 0, 0,             // lea rax, [rip + 5]
+        0x50, 0x48, 0xcb, 0x0f, 0x0b, 0xf4,    // push rax; lretq; ud2; hlt
+    };
+    image[0x1f1] = 1; image[0x201] = 0x66; image[0x211] = 1; image[0x234] = 1;
+    little_put(image + 0x1fe, 2, 0xaa55);
+    memcpy(image + 0x202, "HdrS", 4);
+    little_put(image + 0x206, 2, 0x20f);
+    little_put(image + 0x22c, 4, RAM - 1);
+    little_put(image + 0x230, 4, 2 * MiB);
+    little_put(image + 0x236, 2, 1);
+    little_put(image + 0x238, 4, 32);
+    little_put(image + 0x258, 8, KERNEL);
+    little_put(image + 0x260, 4, 2 * MiB);
+    memcpy(image + SETUP + CODE, code, sizeof code);
+
+    X86 x;
+    ram[PARAM] = 91;
+    CHECK(linux_bzimage(image, sizeof image));
+    CHECK(text_equal(linux_load(&x, ram, RAM, image, SETUP + CODE, 0, 0, ""),
+        "truncated Linux protected-mode payload"));
+    CHECK(text_equal(linux_load(&x, ram, KERNEL, image, sizeof image, 0, 0, ""),
+        "Linux preferred load and initialization range does not fit guest RAM"));
+    little_put(image + 0x22c, 4, KERNEL + MiB - 1);
+    CHECK(text_equal(linux_load(&x, ram, RAM, image, sizeof image, initrd, sizeof initrd, ""),
+        "Linux initrd overlaps the kernel initialization range"));
+    CHECK(ram[PARAM] == 91);
+    little_put(image + 0x22c, 4, RAM - 1);
+    CHECK(!linux_load(&x, ram, RAM, image, sizeof image, initrd, sizeof initrd, "console=ttyS0"));
+    CHECK(x.rip == KERNEL + CODE && x.gpr[X86_SI] == PARAM && x.mode64 && x.cpl == 0);
+    CHECK(!memcmp(ram + KERNEL + CODE, code, sizeof code));
+    CHECK(little_get(ram + PARAM + 0x218, 4) == RAM - 4096 &&
+        little_get(ram + PARAM + 0x21c, 4) == sizeof initrd && !memcmp(ram + RAM - 4096, initrd, sizeof initrd));
+    CHECK(text_equal((const char *)ram + little_get(ram + PARAM + 0x228, 4), "console=ttyS0"));
+    CHECK(ram[PARAM + 0x1e8] == 3 && little_get(ram + PARAM + 0x2d0 + 48, 8) == RAM - MiB);
+    u64 stack = x.gpr[X86_SP];
+    CHECK(x86_run(&x, 5, 0) == X86_HALTED && x.gpr[X86_SP] == stack && x.seg[X86_CS] == 0x10);
+}
+
+static void legacy_ports(Arena *a) {
+    u8 *ram = new_array(a, u8, 4096);
+    X86 x;
+    x86_init(&x, ram, 4096, 0);
+    Pc pc;
+    pc_init(&pc, &x);
+    u32 value;
+    CHECK(x.out(x.bus, 0xcf8, 4, 0x80001234) == X86_IO_OK);
+    CHECK(x.in(x.bus, 0xcf8, 4, &value) && value == 0x80001234);
+    CHECK(x.in(x.bus, 0xcfc, 4, &value) && value == 0xffffffffu);
+    CHECK(x.in(x.bus, 0xcfe, 2, &value) && value == 0xffff);
+    CHECK(!x.in(x.bus, 0xcfd, 2, &value));
+    CHECK(x.out(x.bus, 0x43, 1, 0xb0) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x42, 1, 10) == X86_IO_OK && x.out(x.bus, 0x42, 1, 1) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x61, 1, 1) == X86_IO_OK);
+    x.ticks = 7;
+    CHECK(x.out(x.bus, 0x43, 1, 0x80) == X86_IO_OK);
+    x.ticks = 20;
+    CHECK(x.in(x.bus, 0x42, 1, &value) && value == 3);
+    CHECK(x.in(x.bus, 0x42, 1, &value) && value == 1);
+    CHECK(x.out(x.bus, 0x61, 1, 0) == X86_IO_OK);
+    x.ticks = 500;
+    CHECK(x.in(x.bus, 0x61, 1, &value) && !value);
+    CHECK(x.out(x.bus, 0x61, 1, 1) == X86_IO_OK);
+    x.ticks = 750;
+    CHECK(x.in(x.bus, 0x61, 1, &value) && value == 0x21);
+}
+
+static void rtc_vga(Arena *a) {
+    u8 *ram = new_array(a, u8, 4096);
+    X86 x;
+    x86_init(&x, ram, 4096, 0);
+    Pc pc;
+    pc_init(&pc, &x);
+    u32 value;
+    x.ticks = (59ull * 86400 + 59) * PIT_HZ;
+    CHECK(x.out(x.bus, 0x70, 1, 0x87) == X86_IO_OK && x.in(x.bus, 0x70, 1, &value) && value == 0x87);
+    CHECK(x.in(x.bus, 0x71, 1, &value) && value == 0x29); // February 29, 2000.
+    CHECK(x.out(x.bus, 0x70, 1, 0) == X86_IO_OK && x.in(x.bus, 0x71, 1, &value) && value == 0x59);
+    CHECK(x.out(x.bus, 0x70, 1, 0x0b) == X86_IO_OK && x.out(x.bus, 0x71, 1, 6) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x70, 1, 0) == X86_IO_OK && x.in(x.bus, 0x71, 1, &value) && value == 59);
+    CHECK(x.out(x.bus, 0x70, 1, 0x0c) == X86_IO_OK && x.in(x.bus, 0x71, 1, &value) && value == 0x10);
+    CHECK(x.in(x.bus, 0x71, 1, &value) && value == 0);
+
+    CHECK(x.out(x.bus, 0x3c0, 1, 4) == X86_IO_OK); // Abandon this index write.
+    CHECK(x.in(x.bus, 0x3da, 1, &value));
+    CHECK(x.out(x.bus, 0x3c0, 1, 0x21) == X86_IO_OK && x.out(x.bus, 0x3c0, 1, 0x0e) == X86_IO_OK);
+    CHECK(x.in(x.bus, 0x3c1, 1, &value) && value == 0x0e);
+    CHECK(x.out(x.bus, 0x3c8, 1, 255) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x3c9, 1, 0x7f) == X86_IO_OK && x.out(x.bus, 0x3c9, 1, 24) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0x3c9, 1, 0) == X86_IO_OK && x.in(x.bus, 0x3c8, 1, &value) && !value);
+    CHECK(x.out(x.bus, 0x3c7, 1, 255) == X86_IO_OK);
+    CHECK(x.in(x.bus, 0x3c9, 1, &value) && value == 63);
+    CHECK(x.in(x.bus, 0x3c9, 1, &value) && value == 24);
+    CHECK(x.out(x.bus, 0x3d4, 2, 0xa50e) == X86_IO_OK && x.in(x.bus, 0x3d5, 1, &value) && value == 0xa5);
+}
+
+static void disk_descriptor(u8 *p, u64 address, u32 bytes, u16 flags, u16 next) {
+    little_put(p, 8, address); little_put(p + 8, 4, bytes);
+    little_put(p + 12, 2, flags); little_put(p + 14, 2, next);
+}
+
+static void disk_write_register(X86 *x, u32 offset, u32 value) {
+    u64 n = value;
+    CHECK(x->mmio(x->bus, offset, 4, true, &n));
+}
+
+static void readonly_disk(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000), *image = new_array(a, u8, 1024);
+    image[512] = 0x42; image[1023] = 0xff;
+    X86 x;
+    x86_init(&x, ram, 0x8000, 0);
+    Pc pc;
+    pc_init(&pc, &x);
+    CHECK(!pc_attach_disk(&pc, image, 1023));
+    CHECK(pc_attach_disk(&pc, image, 1024));
+
+    static const u8 code[] = {0xa1, 8, 0, 0, 0xd0, 0xf4}; // mov eax, [0xd0000008]; hlt
+    memcpy(ram, code, sizeof code);
+    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.gpr[X86_AX] == 2);
+    u64 value;
+    CHECK(x.mmio(x.bus, 0x010, 4, false, &value) && value == 32);
+    CHECK(x.mmio(x.bus, 0x100, 8, false, &value) && value == 2);
+    disk_write_register(&x, 0x028, 4096);
+    disk_write_register(&x, 0x070, 0); // Linux sets the legacy transport page size before resetting the device.
+    disk_write_register(&x, 0x020, 32);
+    disk_write_register(&x, 0x038, 8);
+    disk_write_register(&x, 0x03c, 4096);
+    disk_write_register(&x, 0x040, 1);
+    disk_write_register(&x, 0x070, 7);
+
+    disk_descriptor(ram + 0x1000, 0x3000, 16, 1, 1);
+    disk_descriptor(ram + 0x1010, 0x4000, 256, 3, 2);
+    disk_descriptor(ram + 0x1020, 0x5000, 256, 3, 3);
+    disk_descriptor(ram + 0x1030, 0x3100, 1, 2, 0);
+    little_put(ram + 0x3008, 8, 1);
+    little_put(ram + 0x1082, 2, 1);
+    disk_write_register(&x, 0x050, 0);
+    CHECK(ram[0x4000] == 0x42 && ram[0x50ff] == 0xff && ram[0x3100] == 0);
+    CHECK(little_get(ram + 0x2002, 2) == 1 && little_get(ram + 0x2008, 4) == 513);
+    CHECK(pc.disk.requests == 1 && pc.disk.bytes_read == 512 && pc.pic[0].pending == 1u << IRQ_DISK);
+    disk_write_register(&x, 0x064, 1);
+    CHECK(x.mmio(x.bus, 0x060, 4, false, &value) && value == 0);
+
+    little_put(ram + 0x3000, 4, 1); // Guest write request must fail without modifying the media.
+    ram[0x4000] = 7;
+    little_put(ram + 0x1082, 2, 2);
+    disk_write_register(&x, 0x050, 0);
+    CHECK(ram[0x3100] == 1 && image[512] == 0x42 && pc.disk.bytes_read == 512);
+
+    little_put(ram + 0x3000, 4, 0);
+    little_put(ram + 0x3008, 8, 2);
+    little_put(ram + 0x1082, 2, 3);
+    disk_write_register(&x, 0x050, 0);
+    CHECK(ram[0x3100] == 1 && ram[0x4000] == 7);
+
+    disk_descriptor(ram + 0x1010, 0x8000, 256, 3, 2);
+    little_put(ram + 0x1082, 2, 4);
+    value = 0;
+    CHECK(!x.mmio(x.bus, 0x050, 4, true, &value) && little_get(ram + 0x2002, 2) == 3);
+}
+
 static void (*const tests[])(Arena *) = {
-    execution, arithmetic, paging, task_register, user_entry, repeat_bounds, interrupt_wake, timer_pic, divide,
-    decoder_bounds, fetch_boundary, page_memo, loader, elf_loader,
+    execution, arithmetic, paging, address_override, xmm_integer, xmm_scalar_double, x87_binary80,
+    task_register, user_entry, repeat_bounds, string_compare,
+    interrupt_wake, timer_pic, divide, atomics, segment_base,
+    decoder_bounds, fetch_boundary, page_memo, loader, elf_loader, linux_loader, legacy_ports, rtc_vga, readonly_disk,
 };
 
 static bool run_tests(void *arg, usize begin, usize end, Ctx *ctx) {

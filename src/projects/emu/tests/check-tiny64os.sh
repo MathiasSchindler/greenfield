@@ -50,3 +50,14 @@ if [ "$status" -ne 0 ] ||
     exit 1
 fi
 echo 'PASS: Tiny64OS handled real PIT/PS/2 IRQs and ran help and ticks in its VGA shell'
+
+status=0
+result=$("$timeout" 10 "$emu" "$image" --ps2-input 'panic
+' --vga-text 2>&1) || status=$?
+if [ "$status" -ne 1 ] ||
+    ! printf '%s\n' "$result" | grep -Fxq 'EXCEPTION: Invalid opcode (#6)' ||
+    ! printf '%s\n' "$result" | grep -Eq '^halted .*requested device input incomplete'; then
+    printf 'Tiny64OS check: expected guest #UD handler to halt before the keyboard release:\n%s\n' "$result" >&2
+    exit 1
+fi
+echo 'PASS: Tiny64OS handled its own #UD exception'

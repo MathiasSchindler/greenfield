@@ -8,9 +8,10 @@ typedef enum X86Stop {
     X86_RUNNING, X86_REACHED, X86_HALTED, X86_EXITED, X86_EVENT, X86_LIMIT, X86_UNSUPPORTED, X86_FAULT
 } X86Stop;
 
-typedef enum X86Io { X86_IO_MISSING, X86_IO_OK, X86_IO_EXIT } X86Io;
+typedef enum X86Io { X86_IO_MISSING, X86_IO_OK, X86_IO_EXIT, X86_IO_REACHED } X86Io;
 typedef bool X86In(void *bus, u16 port, u32 width, u32 *value);
 typedef X86Io X86Out(void *bus, u16 port, u32 width, u32 value);
+typedef bool X86Mmio(void *bus, u32 offset, u32 width, bool write, u64 *value);
 
 typedef struct X86Apic {
     u64 base_msr;
@@ -21,6 +22,14 @@ typedef struct X86PageMemo {
     u64 linear, physical, watch_start, watch_end;
     bool writable;
 } X86PageMemo;
+enum { X86_DATA_PAGES = 4 };
+
+typedef struct X86Fpu {
+    u64 st[8][2], xmm[16][2];
+    u32 mxcsr;
+    u16 control, status;
+    u8 tags;
+} X86Fpu;
 
 typedef struct X86 {
     u8 *ram;
@@ -29,16 +38,28 @@ typedef struct X86 {
     u16 gdt_limit, seg[6];
     bool mode64;
     u8 cpl, irq_shadow;
-    bool irq_pending;
-    u64 idt, tss, gs_base, kernel_gs_base, star, lstar, fmask;
+    bool irq_pending, in_repeat;
+    u64 repeat_flags;
+    u64 idt, tss, fs_base, gs_base, kernel_gs_base, star, lstar, cstar, fmask;
+    u64 sysenter_cs, sysenter_sp, sysenter_ip;
+    u64 cr2;
+    u64 dr[8];
+    u32 fault_error;
+    u8 fault_vector;
+    bool fault_pending;
     u32 tr_limit;
     u16 idt_limit, tr;
     X86Apic apic;
+    X86Fpu fpu;
     X86In *in;
     X86Out *out;
     void *bus;
+    X86Mmio *mmio;
+    u64 mmio_base;
+    u32 mmio_size;
     u64 retired, ticks, event_at, fault_address;
-    X86PageMemo code_page, data_page;
+    u64 watch_low, watch_high;
+    X86PageMemo code_page, data_pages[X86_DATA_PAGES];
     u16 opcode;
     X86Stop stop;
     const char *why;
@@ -51,8 +72,12 @@ void x86_init(X86 *x, u8 *ram, usize size, u32 entry);
 X86Stop x86_run(X86 *x, u64 budget, const u64 *until);
 bool x86_irq_ready(const X86 *x);
 bool x86_deliver_irq(X86 *x, u8 vector);
+bool x86_dma_write(X86 *x, u64 address, const void *source, usize size);
 const char *multiboot_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize image_size);
 const char *multiboot2_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize image_size);
+bool linux_bzimage(const u8 *image, usize bytes);
+const char *linux_load(X86 *x, u8 *ram, usize ram_size, const u8 *image, usize bytes,
+                      const u8 *initrd, usize initrd_bytes, const char *command);
 
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "emulator hosts are little endian");
 

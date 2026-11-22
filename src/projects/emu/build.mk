@@ -1,14 +1,16 @@
-.PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-differential-check
+.PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
+	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-login-check emu-differential-check
 
 ifeq ($(LTO),0)
 EMU_DIR := src/projects/emu
 EMU_BIN := $(BUILD)/emu
 EMU_TEST := $(BUILD)/emu_check
-EMU_OBJECTS := $(addprefix $(BUILD)/emu_,$(addsuffix .o,x86 pc multiboot multiboot2))
+EMU_OBJECTS := $(addprefix $(BUILD)/emu_,$(addsuffix .o,x86 pc multiboot multiboot2 linux_boot disk))
 EMU_MINI := $(BUILD)/emu_mini_guest.bin
 EMU_BENCH_IMAGE := $(BUILD)/emu_bench_guest.bin
 EMU_BENCH_PAGES := $(BUILD)/emu_bench_pages.bin
 EMU_DIFF_IMAGE := $(BUILD)/emu_differential_guest.bin
+EMU_SMALL_INITRD := $(BUILD)/emu_alpine_init.cpio
 
 $(BUILD)/emu_%.o: $(EMU_DIR)/%.c $(EMU_DIR)/x86.h $(EMU_DIR)/pc.h $(HEADERS) $(EMU_DIR)/build.mk Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -18,6 +20,15 @@ $(EMU_BIN): $(BUILD)/emu_main.o $(EMU_OBJECTS) $(SHARED) $(BUILD)/io_$(OS).o $(L
 
 $(EMU_TEST): $(BUILD)/emu_check.o $(EMU_OBJECTS) $(SHARED) $(LINKER)
 	$(DOCS_LINK)
+
+$(BUILD)/emu_alpine_init.o: $(EMU_DIR)/tests/alpine-init.S | $(BUILD)
+	$(CC) --target=x86_64-unknown-linux-gnu -c $< -o $@
+
+$(BUILD)/emu_alpine_init: $(BUILD)/emu_alpine_init.o
+	$(LD) -m elf_x86_64 -static --no-undefined -z noexecstack -e _start $< -o $@
+
+$(EMU_SMALL_INITRD): $(BUILD)/emu_alpine_init $(EMU_DIR)/tests/make-initramfs.mjs
+	node $(EMU_DIR)/tests/make-initramfs.mjs "$<" "$@"
 
 $(BUILD)/emu_mini_guest.o: $(EMU_DIR)/tests/mini-guest.S | $(BUILD)
 	$(CC) --target=x86_64-unknown-none-elf -c $< -o $@
@@ -50,6 +61,7 @@ emu-check: emu $(EMU_TEST) $(EMU_MINI) $(EMU_DIFF_IMAGE)
 	EMU_NM="$(NM)" sh "$(EMU_DIR)/check-boot.sh" "$(EMU_BIN)" build/kernel/x86_64 "$(TIMEOUT)"
 	node "$(EMU_DIR)/tests/check-stdin.mjs" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin
 	@output=$$("$(TIMEOUT)" 10 "$(EMU_BIN)" "$(EMU_MINI)") && test "$$output" = 'mini-guest: x86-64 ok'
+	@output=$$("$(TIMEOUT)" 10 "$(EMU_BIN)" "$(EMU_MINI)" --until-serial 'x86-64') && test "$$output" = 'mini-guest: x86-64'
 	@echo 'PASS: standalone Multiboot fixture'
 	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)"
 
@@ -66,7 +78,25 @@ emu-bench: emu $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES)
 EMU_TINY_ISO ?= data/emu/tiny64os-v0.1.0.iso
 emu-tiny64os-check: emu
 	EMU_NM="$(NM)" sh "$(EMU_DIR)/tests/check-tiny64os.sh" "$(EMU_BIN)" "$(EMU_TINY_ISO)" "$(TIMEOUT)"
+
+EMU_ALPINE_ISO ?= data/emu/alpine-virt-3.24.4-x86_64.iso
+EMU_ALPINE_RAM ?= 256
+EMU_ALPINE_RUNS ?= 3
+emu-alpine-check: emu
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)"
+emu-alpine-userspace-check: emu $(EMU_SMALL_INITRD)
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
+		--userspace "$(EMU_SMALL_INITRD)"
+emu-alpine-qemu-userspace-check: $(EMU_SMALL_INITRD)
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_QEMU)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
+		--qemu-userspace "$(EMU_SMALL_INITRD)"
+emu-alpine-login-check: emu
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" --login
+emu-alpine-bench: emu
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
+		--bench "$(EMU_ALPINE_RUNS)" $(if $(EMU_BASELINE),"$(EMU_BASELINE)")
 else
-emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-differential-check:
+emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
+emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-login-check emu-differential-check:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif

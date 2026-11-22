@@ -2,7 +2,9 @@
 #include "platform.h"
 #include "pc.h"
 
-enum { IMAGE_MAX = 8 * MiB, RAM_SIZE = 64 * MiB, MAX_KEYS = 4096 };
+enum { IMAGE_MAX = 64 * MiB, DISK_MAX = 128 * MiB, INPUT_CHUNK = 256 * KiB, MAX_KEYS = 4096 };
+
+typedef struct Image { u8 *data; usize size; } Image;
 
 typedef struct Keys { usize next, count; u8 *code; } Keys;
 
@@ -56,23 +58,36 @@ static void vga_snapshot(const X86 *x) {
     }
 }
 
-static usize read_image(Arena *a, const char *file, u8 *image) {
-    Io *io = io_create(a, 1);
+static void complete_image_io(Io *io, IoOp *op) {
+    IoOp *done;
+    if (!io_submit(io, op) || io_wait(io, &done, 1) != 1 || done != op)
+        die("emu: image I/O did not complete");
+    if (op->status) die_os("emu: guest image I/O", (u32)op->os[1]);
+    if (op->result > op->len) die("emu: invalid image I/O size");
+}
+
+static Image read_image(Arena *a, Io *io, const char *file, usize max) {
     i64 fd = io_open_read(file);
     if (fd < 0) die_os("emu: open guest image", (u32)-fd);
-    usize used = 0;
-    while (used <= IMAGE_MAX) {
-        IoOp *done;
+    usize used = 0, capacity = INPUT_CHUNK, start = arena_mark(a);
+    u8 *image = arena_alloc(a, capacity, 1);
+    for (;;) {
+        if (used == capacity) {
+            if (used > max) die("emu: input exceeds the guest image or disk size limit");
+            usize next = min_size(capacity + INPUT_CHUNK, max + 1);
+            image = arena_extend(a, image, capacity, next, 1);
+            capacity = next;
+        }
         IoOp op = {.kind = IO_READ, .handle = (u64)fd, .offset = used, .buf = image + used,
-                   .len = (u32)min_size(IMAGE_MAX + 1 - used, 64 * KiB)};
-        if (!io_submit(io, &op) || io_wait(io, &done, 1) != 1 || done != &op)
-            die("emu: image I/O did not complete");
-        if (op.status) die_os("emu: read guest image", (u32)op.os[1]);
-        if (op.result > op.len) die("emu: invalid image read size");
-        if (!op.result) return used;
+                   .len = (u32)(capacity - used)};
+        complete_image_io(io, &op);
+        if (!op.result) break;
         used += op.result;
     }
-    die("emu: guest image exceeds 8 MiB");
+    IoOp close = {.kind = IO_CLOSE, .handle = (u64)fd};
+    complete_image_io(io, &close);
+    arena_rewind(a, start + used);
+    return (Image){image, used};
 }
 
 static u64 address_arg(const char *s) {
@@ -101,15 +116,44 @@ static void hex(Out *o, u64 n) {
     while (size) out_char(o, b[--size]);
 }
 
+static void trace_cpu(const X86 *x, const Pc *pc, u64 steps) {
+    Out o = {0};
+    out_text(&o, "trace steps="); out_u64(&o, steps);
+    out_text(&o, " ticks="); out_u64(&o, x->ticks);
+    out_text(&o, " rip="); hex(&o, x->rip);
+    out_text(&o, " cr3="); hex(&o, x->cr3);
+    out_text(&o, " flags="); hex(&o, x->flags);
+    out_text(&o, " pit-irqs="); out_u64(&o, pc->delivered[IRQ_PIT]);
+    out_text(&o, " pic-mask="); hex(&o, pc->pic[0].mask);
+    out_text(&o, " pic-pending="); hex(&o, pc->pic[0].pending);
+    out_text(&o, " pic-active="); hex(&o, pc->pic[0].active);
+    out_text(&o, " pit-mode="); out_u64(&o, pc->pit.mode);
+    out_text(&o, " pit-period="); out_u64(&o, pc->pit.period);
+    out_text(&o, " event-at="); hex(&o, x->event_at);
+    out_char(&o, '\n');
+    out_flush(&o, 2);
+}
+
+static void timing(const char *label, u64 ns) {
+    Out o = {0};
+    out_text(&o, "timing "); out_text(&o, label);
+    out_text(&o, "-ns="); out_u64(&o, ns);
+    out_char(&o, '\n'); out_flush(&o, 2);
+}
+
 int tool_main(Ctx *ctx, int argc, char **argv) {
     (void)ctx;
     if (argc < 2) die("usage: emu IMAGE [--until HEX_ADDRESS] [--max-steps COUNT]"
-        " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]");
+        " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]"
+        " [--ram-mib COUNT] [--initrd FILE] [--cmdline TEXT] [--until-serial TEXT]"
+        " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE]");
     u64 target, budget = 1000000;
+    u64 trace = 0, handoff = 0, handoff_ns = 0;
     const u64 *until = 0;
-    const char *input = 0, *keyboard = 0;
+    const char *input = 0, *keyboard = 0, *initrd_path = 0, *command = 0, *serial_mark = 0, *disk_path = 0;
+    usize ram_mib = 0;
     u64 pit_goal = 0;
-    bool have_budget = false, stdin_mode = false, vga = false;
+    bool have_budget = false, stdin_mode = false, vga = false, timed = false;
     for (int i = 2; i < argc; i++) {
         if (text_equal(argv[i], "--stdin")) {
             if (stdin_mode || input) die("emu: duplicate --stdin or --serial-input");
@@ -122,7 +166,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
             continue;
         }
         if (i + 1 == argc) die("emu: option needs a value");
-        if (!until && text_equal(argv[i], "--until")) { target = address_arg(argv[++i]); until = &target; }
+        if (!until && !serial_mark && text_equal(argv[i], "--until")) { target = address_arg(argv[++i]); until = &target; }
         else if (!have_budget && text_equal(argv[i], "--max-steps")) {
             budget = parse_size(argv[++i], "emu: invalid instruction budget");
             if (!budget) die("emu: instruction budget is zero");
@@ -131,31 +175,102 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
             pit_goal = parse_size(argv[++i], "emu: invalid PIT wake count");
             if (!pit_goal) die("emu: PIT wake count is zero");
         } else if (!keyboard && text_equal(argv[i], "--ps2-input")) keyboard = argv[++i];
+        else if (!trace && text_equal(argv[i], "--trace-every")) {
+            trace = parse_size(argv[++i], "emu: invalid trace interval");
+            if (!trace) die("emu: trace interval is zero");
+        } else if (!timed && text_equal(argv[i], "--time-handoff")) {
+            handoff = address_arg(argv[++i]);
+            timed = true;
+        }
         else if (!input && !stdin_mode && text_equal(argv[i], "--serial-input")) input = argv[++i];
+        else if (!initrd_path && text_equal(argv[i], "--initrd")) initrd_path = argv[++i];
+        else if (!command && text_equal(argv[i], "--cmdline")) command = argv[++i];
+        else if (!disk_path && text_equal(argv[i], "--disk")) disk_path = argv[++i];
+        else if (!until && !serial_mark && text_equal(argv[i], "--until-serial")) serial_mark = argv[++i];
+        else if (!ram_mib && text_equal(argv[i], "--ram-mib")) {
+            ram_mib = parse_size(argv[++i], "emu: invalid RAM size");
+            if (ram_mib < 16 || ram_mib > 1024 || ram_mib % 2) die("emu: RAM must be 16..1024 MiB in 2 MiB units");
+        }
         else die("emu: unknown or duplicate option");
     }
 
-    Arena *a = arena_create(80 * MiB, 0);
+    usize serial_mark_size = 0;
+    if (serial_mark) {
+        while (serial_mark_size <= SERIAL_MARK_MAX && serial_mark[serial_mark_size]) serial_mark_size++;
+        if (!serial_mark_size || serial_mark_size > SERIAL_MARK_MAX) die("emu: serial marker must be 1..128 bytes");
+    }
+    if (timed && until) die("emu: --time-handoff requires a serial checkpoint or a full run");
+    u64 load_started = timed ? time_ns() : 0;
+    Arena *files = arena_create(2 * IMAGE_MAX + MiB, 0);
+    if (!files) die("emu: cannot reserve image input arena");
+    Io *io = io_create(files, 1);
+    Image image = read_image(files, io, argv[1], IMAGE_MAX), initrd = {0}, disk = {0};
+    bool is_linux = linux_bzimage(image.data, image.size);
+    if (is_linux && !have_budget) budget = 1500000000;
+    if (!is_linux && (initrd_path || command)) die("emu: --initrd and --cmdline require a Linux bzImage");
+    if (initrd_path) {
+        initrd = read_image(files, io, initrd_path, IMAGE_MAX);
+        if (!initrd.size) die("emu: empty Linux initrd");
+    }
+    if (disk_path) {
+        Arena *media = arena_create(DISK_MAX + MiB, 0);
+        if (!media) die("emu: cannot reserve read-only disk arena");
+        disk = read_image(media, io, disk_path, DISK_MAX);
+        if (!disk.size) die("emu: empty read-only disk image");
+    }
+    usize ram_size = (ram_mib ? ram_mib : is_linux ? 256 : 64) * MiB;
+    Arena *a = arena_create(ram_size + MiB, 0);
     if (!a) die("emu: cannot reserve machine arena");
-    u8 *ram = arena_alloc(a, RAM_SIZE, VM_GRANULE);
-    u8 *image = arena_alloc(a, IMAGE_MAX + 1, 1);
-    usize size = read_image(a, argv[1], image);
+    u8 *ram = arena_alloc(a, ram_size, VM_GRANULE);
     X86 cpu;
-    bool elf = size >= 4 && !memcmp(image, "\x7f" "ELF", 4);
-    const char *error = elf ? multiboot2_load(&cpu, ram, RAM_SIZE, image, size) :
-        multiboot_load(&cpu, ram, RAM_SIZE, image, size);
+    bool elf = image.size >= 4 && !memcmp(image.data, "\x7f" "ELF", 4);
+    if (!command) command = "console=ttyS0,115200 earlycon=uart8250,io,0x3f8,115200n8 debug nokaslr";
+    const char *error = is_linux ? linux_load(&cpu, ram, ram_size, image.data, image.size, initrd.data, initrd.size, command) :
+        elf ? multiboot2_load(&cpu, ram, ram_size, image.data, image.size) :
+        multiboot_load(&cpu, ram, ram_size, image.data, image.size);
     if (error) die(error);
+    arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
     Pc pc;
     pc_init(&pc, &cpu);
-    pc.uart.input = (const u8 *)input;
-    if (input) while (input[pc.uart.left]) pc.uart.left++;
+    if (disk_path && !pc_attach_disk(&pc, disk.data, disk.size))
+        die("emu: read-only disk image must be a multiple of 512 bytes");
+    if (is_linux) {
+        pc.pit_scale = LINUX_PIT_SCALE;
+        pc.keyboard_present = keyboard != 0;
+    }
+    if (input) {
+        usize bytes = 0;
+        while (input[bytes]) bytes++;
+        pc_serial_input(&pc, (const u8 *)input, bytes);
+    }
+    pc.serial_mark = serial_mark;
+    pc.mark_size = serial_mark_size;
     u8 stream[1024];
     X86Stop state;
+    bool handed_off = false;
+    u64 running_since = timed ? time_ns() : 0, trace_left = trace, steps = 0;
+    if (timed) timing("image-load", running_since - load_started);
     for (;;) {
-        u64 before = cpu.ticks;
-        state = x86_run(&cpu, budget, until);
-        budget -= cpu.ticks - before;
+        u64 before = cpu.ticks, limit = trace ? min_size(budget, trace_left) : budget;
+        state = x86_run(&cpu, limit, timed && !handed_off ? &handoff : until);
+        u64 consumed = cpu.ticks - before;
+        budget -= consumed;
+        steps += consumed;
+        if (trace) {
+            trace_left -= consumed;
+            if (!trace_left) {
+                trace_cpu(&cpu, &pc, steps);
+                trace_left = trace;
+            }
+            if (state == X86_LIMIT && budget) continue;
+        }
+        if (timed && !handed_off && state == X86_REACHED && cpu.stop == X86_RUNNING) {
+            handoff_ns = time_ns();
+            timing("guest-to-handoff", handoff_ns - running_since);
+            handed_off = true;
+            continue;
+        }
         if (state != X86_HALTED && state != X86_EVENT) break;
         pc_tick(&pc);
         if (state == X86_HALTED && x86_irq_ready(&cpu)) {
@@ -164,24 +279,26 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 pc.scan_code = keys.code[keys.next++];
                 pc_raise(&pc, IRQ_KEYBOARD);
             }
-            if (!cpu.irq_pending && pc.delivered[IRQ_PIT] < pit_goal && cpu.event_at != USIZE_MAX &&
+            bool serial_ready = pc_irq_unmasked(&pc, IRQ_SERIAL) && (pc.uart.regs[1] & 1);
+            bool advance_timer = pc.delivered[IRQ_PIT] < pit_goal || (is_linux && (!stdin_mode || !serial_ready));
+            if (!cpu.irq_pending && advance_timer && cpu.event_at != USIZE_MAX &&
                 pc_irq_unmasked(&pc, IRQ_PIT)) {
                 cpu.ticks = cpu.event_at;
                 pc_tick(&pc);
             }
             if (!cpu.irq_pending && stdin_mode) {
                 if (!budget) { state = X86_LIMIT; break; }
-                if (!pc_irq_unmasked(&pc, IRQ_SERIAL) || !(pc.uart.regs[1] & 1))
+                if (!serial_ready)
                     die("emu: halted without COM1 receive IRQ enabled");
                 if (!pc.uart.left) {
                     i64 n = platform_read_stdin(stream, sizeof stream);
                     if (n < 0) die_os("emu: read stdin", (u32)-n);
                     if (!n) die("emu: stdin reached EOF while the guest was waiting for input");
                     if ((u64)n > sizeof stream) die("emu: invalid stdin read size");
-                    pc.uart.input = stream;
-                    pc.uart.left = (usize)n;
+                    pc_serial_input(&pc, stream, (usize)n);
+                    // Preserve the direct Multiboot console wakeup when the guest leaves OUT2 clear.
+                    if (!is_linux && !(pc.uart.regs[4] & 8)) pc_raise(&pc, IRQ_SERIAL);
                 }
-                pc_raise(&pc, IRQ_SERIAL);
             }
         }
         if (cpu.irq_pending && x86_irq_ready(&cpu)) {
@@ -190,8 +307,19 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         } else if (state == X86_HALTED) break;
     }
     bool completed = keys.next == keys.count && !pc.scan_ready && pc.delivered[IRQ_PIT] >= pit_goal;
-    bool ok = completed && (state == X86_REACHED || (!until &&
-        ((state == X86_HALTED && !input && !stdin_mode) || (state == X86_EXITED && pc.exit_code == 0x10))));
+    bool ok = completed && (!timed || handed_off) && (state == X86_REACHED || (!until && !serial_mark &&
+        ((state == X86_HALTED && !is_linux && !input && !stdin_mode) || (state == X86_EXITED && pc.exit_code == 0x10))));
+    if (trace) trace_cpu(&cpu, &pc, steps);
+    if (timed) {
+        if (handed_off) timing("kernel-after-handoff", time_ns() - handoff_ns);
+        else warn("emu: guest did not reach timed handoff");
+    }
+    if (disk_path) {
+        Out stats = {0};
+        out_text(&stats, "disk requests="); out_u64(&stats, pc.disk.requests);
+        out_text(&stats, " read-bytes="); out_u64(&stats, pc.disk.bytes_read);
+        out_char(&stats, '\n'); out_flush(&stats, 2);
+    }
     if (vga) vga_snapshot(&cpu);
 #ifdef RT_DIAGNOSTICS
     Out counts = {0};
@@ -230,6 +358,10 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     } else if (cpu.why) {
         out_text(&o, " opcode="); hex(&o, cpu.opcode);
         out_text(&o, " address="); hex(&o, cpu.fault_address);
+        if (state == X86_FAULT && cpu.fault_pending) {
+            out_text(&o, " vector="); out_u64(&o, cpu.fault_vector);
+            out_text(&o, " error="); hex(&o, cpu.fault_error);
+        }
         out_text(&o, ": "); out_text(&o, cpu.why);
     }
     if (stdin_mode && state == X86_EXITED) { out_text(&o, " serial-irqs="); out_u64(&o, pc.delivered[IRQ_SERIAL]); }
@@ -239,6 +371,6 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if (!completed) out_text(&o, " (requested device input incomplete)");
     }
     out_char(&o, '\n');
-    out_flush(&o, state == X86_REACHED ? 1u : 2u);
+    out_flush(&o, state == X86_REACHED && !serial_mark ? 1u : 2u);
     return ok ? 0 : 1;
 }

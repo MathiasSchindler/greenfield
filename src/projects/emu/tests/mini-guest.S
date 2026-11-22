@@ -11,9 +11,13 @@
 #endif
 #ifdef EMU_DIFFERENTIAL
 .set irq_table, 0x106000
-.set irq0_gate, irq_table + 32 * 16
 .set ring3_stack, 0x108ff0
-.set ram_end, 0x10c000
+.set ring0_stack, 0x10b000
+.set ist_stack, 0x10d000
+.set task_state, irq_table + 0x300
+.set event_gdt, irq_table + 0x400
+.set tick_seen, 0x107080
+.set ram_end, ist_stack
 #endif
 .set flags, 0x10002
 .long 0x1badb002, flags, -(0x1badb002 + flags), load, load, image_end, ram_end, entry
@@ -34,7 +38,9 @@ entry:
     movl $0x109007, pt + 263 * 8
     movl $0x10b007, pt + 264 * 8
     movl $0x109003, pt + 265 * 8
+    movl $0x10a003, pt + 266 * 8
     movl $0x10b003, pt + 267 * 8
+    movl $0x10c003, pt + 268 * 8
 #else
     movl $(pdpt + 3), pml4
     movl $(pd + 3), pdpt

@@ -16,14 +16,21 @@ make emu-check     # CPU and loader checks, real shell commands, and a standalon
 make emu-fixture   # build and copy the standalone guest to data/emu/mini-guest.bin
 make emu-bench     # host launch-to-prompt and sustained guest execution
 make emu-differential-check  # run the same CPU probe in the emulator and QEMU
+make emu-alpine-check        # real Linux decompression and early kernel boot
+make emu-alpine-userspace-check       # diskless PID 1 answers a serial command
+make emu-alpine-qemu-userspace-check  # verify the same diskless fixture under QEMU
+make emu-alpine-login-check  # check stock /init, ISO reads, and the stock login prompt
+make emu-alpine-bench        # Alpine banner latency and phases through ttyS0 setup
 ```
 
 The integration test uses the kernel ELF only to resolve guest addresses.
 It checks the boot arguments at `kernel_main`, COM1 setup at `pages_init`,
 the switch to `kernel_root` in CR3 at `kernel_start`, then the task register,
 IDT limit, syscall entry, and interrupt controllers at `start_program`.
-It separately boots the flat image, executes `echo emulator-ok`, and checks
-that `exit` returns to `init` and all allocated pages are reclaimed.
+It separately boots the flat image, executes `echo emulator-ok` and `probe`,
+and checks that `exit` returns to `init` and all allocated pages are reclaimed.
+The ring-3 probe checks a zeroed stack with `REPE SCASQ` and reserves,
+commits, decommits, and releases guest virtual memory.
 It also sends commands over stdin only after observing each prompt and
 requires the guest to take two serial interrupts and exit cleanly.
 To reproduce a checkpoint manually, pass the address from `llvm-nm`
@@ -35,11 +42,13 @@ build/macos/aarch64/release/emu build/kernel/x86_64/kernel.bin \
     --until ADDRESS_FROM_NM --max-steps 1000000
 ```
 
-Use `build/ARCH/release/emu` for a Linux host. Without `--until`, the tool
+Use `build/ARCH/release/emu` for a Linux host. Without a checkpoint, the tool
 runs until guest exit, `HLT`, an unsupported instruction or device access,
 a machine fault, or the step limit. The limit also charges each iteration
 of a `REP` instruction. Faults and unsupported features produce a nonzero
 exit status and identify the guest address and opcode.
+Use `--until-serial TEXT` to stop successfully after an exact substring
+appears on the guest serial console, instead of breaking at an address.
 
 Preload serial input to run a script. Include the final newline:
 
@@ -62,7 +71,9 @@ The emulator reads stdin when the guest halts with COM1 receive interrupts
 enabled. It leaves the terminal's existing line buffering and echo
 unchanged; on a normal terminal, press Return to send a line. If stdin
 ends while the guest is waiting, the emulator reports EOF and fails.
-Without either option, execution stops at the first `HLT`.
+Without either option, Multiboot guests stop at `HLT` unless a device
+wakeup was requested. Linux boots advance idle time to an unmasked PIT
+deadline; with `--stdin`, they wait for input when COM1 receive IRQs are enabled.
 
 The CPU and bus state are explicit. One thread owns each machine and its
 arena-backed RAM; guest memory cannot become a host pointer without a
@@ -71,16 +82,45 @@ per-worker scratch, not to add concurrency within a virtual CPU. See the
 [memory](../../../docs/memory.md) and [threading](../../../docs/threading.md)
 specifications.
 
-The prototype supports the integer instructions used on the tested paths,
-four-level paging without hardware TLB staleness or accessed/dirty-bit updates, and ring-0/3
-transitions via `IRETQ` and `SYSCALL`. The master PIC delivers timer IRQ0,
-keyboard IRQ1, and COM1 IRQ4 through ring-zero interrupt gates. The PIC
-models masking, priority, and non-specific EOI. PIT channel 0 supports
-low/high byte programming in modes 0, 2, and 3. Each emulation step
-advances the virtual TSC and PIT by one unit; this is a deterministic test
-clock, not a model of wall time or a calibrated oscillator.
-Guest faults stop the interpreter rather than invoking an exception
-handler. There is no firmware, SMP, or virtual disk/network device.
+The prototype supports four-level paging without hardware TLB staleness
+or accessed/dirty-bit updates. `INVLPG` clears the translation cache.
+It supports common integer operations, including `ADC`/`SBB`, `MOVSXD`,
+`CWD`/`CDQ`/`CQO`, signed `IDIV`, rotates, and `BSF`/`BSR`. It supports
+`XCHG`, `XADD`, `CMPXCHG`, and `LOCK` on their valid memory forms and other
+supported lockable integer operations. They run indivisibly on the one
+virtual CPU. `SCAS` and `CMPS` support both `REPE` and `REPNE`; faults
+preserve completed index/count updates and restore the comparison flags
+from before the repeated instruction.
+
+Long-mode ring transitions use `IRETQ`, `SYSCALL`, and `SYSRETQ`. FS/GS
+overrides use their respective base MSRs; FSGSBASE instructions are
+available when enabled by CR4. The master PIC delivers timer IRQ0,
+keyboard IRQ1, and COM1 IRQ4 through the guest IDT. Long-mode delivery
+supports ring-3 entry on the TSS's ring-0 stack and IST stacks. Selected
+architectural faults (`#DE`, `#UD`, `#GP`, and `#PF`) enter the guest's
+handler, with error codes and CR2 where applicable. If delivery fails
+or a feature is not implemented, the emulator reports the stop rather
+than pretending to execute it.
+
+The PIC models masking, priority, IRR/ISR readback, and specific and
+non-specific EOI. PIT channel 0 supports low/high byte programming in
+modes 0, 2, 3, and 4. Each emulation step advances the virtual TSC by
+one tick. For Multiboot the PIT advances at the same rate; for Linux one
+PIT cycle takes 128 CPU ticks, leaving time for the guest to do work
+between timer interrupts. This is a deterministic clock, not wall time.
+PIT channel 2 supports mode-0 polling and the port `0x61` gate for Linux
+calibration. PCI configuration mechanism 1 models an empty bus.
+The CMOS RTC clock starts at 2000-01-01 and advances with virtual ticks.
+Calendar reads, BCD/binary mode, and CMOS storage are supported; clock
+adjustment and RTC interrupts are not. VGA models text-console register
+and palette access, not graphical rendering.
+The CPU implements x87 initialization, stack operations, selected binary80
+loads, stores and arithmetic, `FXSAVE`/`FXRSTOR`, MXCSR, and a subset of
+SSE/SSE2 moves, packed integer operations, and scalar binary32/binary64 operations.
+Floating-point arithmetic supports the default guest rounding and exception
+masks; this is not a complete FPU.
+Nested fault escalation, compatibility-mode `SYSRET`, firmware, SMP, and
+virtual networking are not implemented.
 This is a development tool, not an isolation boundary for untrusted guests.
 
 ### PIT and keyboard scripts
@@ -88,7 +128,7 @@ This is a development tool, not an isolation boundary for untrusted guests.
 `--pit-wakes N` allows a halted CPU to advance its clock to the next
 timer deadline until at least `N` timer IRQs have been delivered. Timers
 also fire when due during guest execution. Without the option, idle
-time is not advanced to deliver additional timer ticks.
+time for Multiboot guests is not advanced to deliver additional timer ticks.
 
 `--ps2-input TEXT` sends US-layout set-1 make and break codes through
 port `0x60` and IRQ1, one byte per idle wake. `--vga-text` dumps the final
@@ -106,12 +146,34 @@ Set `EMU_BASELINE` to an earlier emulator executable to alternate old
 and new runs using the same images and require matching guest instruction
 counts.
 
-The interpreter remembers one 4 KiB code translation and one data
-translation per CPU. Guest writes to the physical ranges containing their
-paging entries invalidate the affected translations, even through a
-virtual alias. Control-register, EFER, and privilege changes also clear
-them, as do new execution slices. A read-only data entry cannot authorize
-a write, and an access spanning two pages still checks both. This cache
+`make emu-alpine-bench` measures launch to the first `Linux version` text
+from the same bzImage, including in-guest decompression. It separately
+reports image loading/setup, guest execution through decompressed-kernel
+entry, and kernel initialization from that entry to normal `ttyS0` setup.
+The harness derives the entry from the embedded gzip-compressed ELF; it
+does not substitute it for the original bzImage. Set `EMU_ALPINE_RUNS`
+(default 3), `EMU_ALPINE_RAM`, or `EMU_BASELINE`. Alpine counts must be
+deterministic within each binary but may differ across revisions if guest
+timing or device behavior changed.
+
+One paired macOS ARM64 run measured median Alpine banner latency at
+13.19 s before this work and 10.51 s with the cached byte decoder. The
+new phase medians were 3.64 ms loading/setup, 10.16 s to the decompressed
+entry, and 2.76 s from there to normal `ttyS0` setup. Greenfield reached its
+prompt in 4.70 ms versus 5.51 ms; the two sustained loops improved from
+54.21 to 73.08 and 48.04 to 61.71 million guest instructions per second.
+These are host measurements, not VM clock timings.
+
+The interpreter remembers one 4 KiB code translation and four direct-mapped
+data translations per CPU. A code hit on a fully backed RAM page seeds
+the decoder directly. Cached opcode, prefix and addressing bytes can be
+read without the generic multi-byte decoder. Guest writes to the physical
+ranges containing paging entries invalidate the affected translations,
+even through a virtual alias. An aggregate range skips these checks on
+unrelated stores.
+Control-register, EFER, and privilege changes also clear the cache, as do
+new execution slices. A read-only data entry cannot authorize a write,
+and an access spanning two pages still checks both. This cache
 preserves immediate visibility of guest page-table updates; it does not
 model a hardware TLB or cache decoded instructions.
 
@@ -125,11 +187,12 @@ bytewise path.
 ## CPU comparison with QEMU
 
 `make emu-differential-check` runs the same [guest probe](tests/differential.inc)
-under both engines and compares its serial results. It covers signed
-overflow and carry, split accesses to two non-contiguous physical pages,
-a real PIT IRQ's saved IP/CS/flags/SP/SS and `IRETQ` return, followed by
-ring-3 entry and `SYSCALL` back to ring 0. Debug resume (RF) is excluded
-from the flag comparison; QEMU TCG can set it on the halt/interrupt path.
+under both engines and compares its serial results. It covers scalar
+arithmetic and atomic operations, split accesses to non-contiguous pages,
+PIT interrupt frames from rings 0 and 3, and the `IRETQ`/`SYSCALL`/`SYSRETQ`
+paths. It also exercises `#DE`, `#UD` on an IST stack, `#GP`, and `#PF`
+with its error code and CR2. Debug resume (RF) is excluded from the
+IRQ flag comparison; QEMU TCG can set it on the halt/interrupt path.
 `make emu-check` runs the probe against expected values without QEMU.
 
 ## Other guests
@@ -149,7 +212,8 @@ can directly load little-endian static x86-64 ELF executables with a
 Multiboot 2 header, identity-linked load segments, and no unsupported
 mandatory boot tags. The check verifies Tiny64OS's serial output and IDT/PIC setup, then timer
 wakeups and `help`/`ticks` entered via PS/2. It checks the responses in
-the guest's VGA text memory.
+the guest's VGA text memory, and tests that `panic` invokes Tiny64OS's
+own invalid-opcode handler.
 
 | Candidate | Fit |
 | --- | --- |
@@ -158,4 +222,74 @@ the guest's VGA text memory.
 | [ToaruOS](https://github.com/klange/toaruos/tree/master) | A real x86-64 OS with a [Multiboot bootstrap](https://github.com/klange/toaruos/blob/master/kernel/arch/x86_64/bootstrap.S). Its Multiboot 1 header requests graphics, and the full boot needs more than the current CPU and device models. |
 | [BareMetal OS](https://github.com/ReturnInfinity/BareMetal-OS) | A small x86-64 assembly OS, but it uses Pure64 rather than the current flat Multiboot launch path. It would need a compatible loader or entry adapter and more device support. |
 | [FreeDOS](https://github.com/FDOS/kernel) | Useful for testing 16-bit PC compatibility, not this long-mode implementation. It needs a real-mode BIOS and disk boot path. |
-| [Minimal Linux](https://www.kernel.org/doc/html/latest/arch/x86/boot.html) | A useful longer-term target with a serial console and tiny initramfs. Even a small kernel needs the Linux boot protocol and significantly more CPU and platform support. |
+| [Alpine Linux](https://alpinelinux.org/) | The original Alpine virt kernel boots directly and runs a diskless Linux userspace with interactive serial I/O. |
+
+### Alpine Linux
+
+`make emu-alpine-check` extracts `boot/vmlinuz-virt` and
+`boot/initramfs-virt` from the local `data/emu/alpine-virt-3.24.4-x86_64.iso`
+with `bsdtar`. It skips GRUB and firmware. The emulator builds
+`boot_params`, supplies an E820 memory map and initial identity mappings,
+and enters the unmodified bzImage through the
+[Linux 64-bit boot protocol](https://docs.kernel.org/arch/x86/boot.html#id1).
+The guest decompresses itself, so there can be a pause before the kernel
+opens its serial console. The check streams the guest output as it arrives
+and verifies the serial banner, RAM disk discovery, SLUB and RCU, VGA
+initialization, and handoff to the normal `ttyS0` console.
+
+Override the ISO with `EMU_ALPINE_ISO` or the test RAM with `EMU_ALPINE_RAM`.
+To work with extracted files directly:
+
+```sh
+build/macos/aarch64/release/emu vmlinuz-virt --initrd initramfs-virt \
+    --ram-mib 256 --until-serial 'legacy console [ttyS0] enabled'
+```
+
+The CLI accepts 16 to 1,024 MiB in 2 MiB increments and up to 64 MiB each
+for the kernel and initrd. Linux defaults to 256 MiB and a 1.5-billion-step
+budget; Multiboot defaults remain 64 MiB and one million steps.
+`--cmdline` overrides the Linux command line.
+
+`make emu-alpine-userspace-check` boots the unmodified Alpine kernel with
+a generated [minimal initramfs](tests/make-initramfs.mjs). It waits for
+the freestanding ring-3 [/init fixture](tests/alpine-init.S) to prompt,
+sends a command over COM1, then requires both a standalone reply and a
+second prompt. `make emu-alpine-qemu-userspace-check` repeats the round
+trip with the same kernel and fixture under QEMU TCG. Set `EMU_QEMU` to
+override the QEMU executable.
+
+`--disk FILE` attaches one read-only legacy virtio-mmio block device
+(512-byte sectors, up to 128 MiB). Add
+`virtio_mmio.device=4K@0xd0000000:5` to the Linux command line to discover
+it; the emulator does not add that argument automatically. Stop
+diagnostics include the request and byte counts. `make emu-alpine-login-check`
+uses the stock kernel and initramfs, attaches the original ISO, and
+requires package installation, nonzero disk reads, and the stock serial
+login prompt. At 256 MiB on macOS ARM64, Alpine 3.24.4 reached
+`localhost login:` in about 1 minute 48 seconds after 1,065 read requests
+transferred about 33 MB. The check has a 240-second host timeout and a
+9-billion-step guest budget; it stops at the prompt without signing in.
+
+To compare stock media boot against QEMU TCG, use the original extracted
+`vmlinuz-virt` and `initramfs-virt` and attach the same ISO as a CD-ROM:
+
+```sh
+timeout 45 qemu-system-x86_64 -machine pc,accel=tcg -m 256 \
+    -kernel vmlinuz-virt -initrd initramfs-virt \
+    -append 'console=ttyS0,115200 nokaslr' \
+    -drive file=data/emu/alpine-virt-3.24.4-x86_64.iso,media=cdrom,format=raw,readonly=on \
+    -nic none -display none -monitor none -serial stdio
+```
+
+The comparison point is the `localhost login:` serial prompt, not EFI
+or GRUB startup. QEMU supplies the CD-ROM device, while the interpreter
+uses a virtio block device.
+
+Use `--trace-every STEPS` to sample RIP, CR3, virtual time and PIT/PIC
+state. This helped distinguish the original post-console stall from a
+dead timer: the old clock gave Linux about 1,193 emulation steps between
+1 kHz interrupts. With the scaled clock, Alpine calibrates to roughly
+152,700 steps per interval and proceeds into userspace. Use
+`--time-handoff HEX_ADDRESS` with a serial checkpoint to report host
+nanoseconds for image loading, guest execution to that address, and
+execution from there to the checkpoint, without stopping at the address.

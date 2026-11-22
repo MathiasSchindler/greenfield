@@ -37,7 +37,8 @@ until_symbol start_program "$args" 1 kernel_root \
     "tr=0x28 idt-limit=0xfff lstar=0x$syscall apic-spurious=0x1ff pic-mask=0xffff"
 
 status=0
-result=$("$timeout" 10 "$emu" "$build/kernel.bin" --max-steps 1000000 --serial-input 'echo emulator-ok
+result=$("$timeout" 10 "$emu" "$build/kernel.bin" --max-steps 12000000 --serial-input 'echo emulator-ok
+probe
 exit
 ' 2>&1) || status=$?
 transcript=$(printf '%s\n' "$result" | tr -d '\r')
@@ -45,9 +46,11 @@ printf '%s\n' "$transcript"
 if [ "$status" -ne 0 ] ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'greenfield> echo emulator-ok' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'emulator-ok' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'probe: hello from ring 3 on CPU 0' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'exit status 7' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'kernel: init exited 0; all allocated pages reclaimed' ||
     ! printf '%s\n' "$transcript" | grep -Eq '^exited .* guest-code=0x10$'; then
-    echo 'emu boot check: expected a shell command, its output, and clean guest exit' >&2
+    echo 'emu boot check: expected shell commands, the user probe, and clean guest exit' >&2
     exit 1
 fi
-echo 'PASS: guest CPU setup, real shell command, and clean guest exit'
+echo 'PASS: guest CPU setup, shell commands, user VM probe, and clean guest exit'
