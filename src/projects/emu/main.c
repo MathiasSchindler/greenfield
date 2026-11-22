@@ -147,13 +147,15 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]"
         " [--ram-mib COUNT] [--initrd FILE] [--cmdline TEXT] [--until-serial TEXT]"
         " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE] [--apic] [--rtc-host]"
-        " [--net-local PORT --net-peer PORT]");
+        " [--net-local PORT --net-peer PORT] [--cpus COUNT]");
     u64 target, budget = 1000000;
     u64 trace = 0, handoff = 0, handoff_ns = 0;
     const u64 *until = 0;
     const char *input = 0, *keyboard = 0, *initrd_path = 0, *command = 0, *serial_mark = 0, *disk_path = 0;
     usize ram_mib = 0;
     u16 net_local = 0, net_peer = 0;
+    u8 cpu_count = 1;
+    bool have_cpu_count = false;
     u64 pit_goal = 0;
     bool have_budget = false, stdin_mode = false, vga = false, timed = false, apic = false, rtc_host = false;
     for (int i = 2; i < argc; i++) {
@@ -194,6 +196,12 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
             handoff = address_arg(argv[++i]);
             timed = true;
         }
+        else if (!have_cpu_count && text_equal(argv[i], "--cpus")) {
+            usize count = parse_size(argv[++i], "emu: invalid CPU count");
+            if (!count || count > PC_MAX_CPUS) die("emu: CPU count must be 1..4");
+            cpu_count = (u8)count;
+            have_cpu_count = true;
+        }
         else if (!input && !stdin_mode && text_equal(argv[i], "--serial-input")) input = argv[++i];
         else if (!initrd_path && text_equal(argv[i], "--initrd")) initrd_path = argv[++i];
         else if (!command && text_equal(argv[i], "--cmdline")) command = argv[++i];
@@ -226,7 +234,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     Io *io = io_create(files, 1);
     Image image = read_image(files, io, argv[1], IMAGE_MAX), initrd = {0}, disk = {0};
     bool is_linux = linux_bzimage(image.data, image.size);
-    if (is_linux && !have_budget) budget = 1500000000;
+    if (is_linux && cpu_count > 1) die("emu: SMP boot is currently supported only with Multiboot guests");
+    if (!have_budget) {
+        if (is_linux) budget = 1500000000;
+        else if (cpu_count > 1) budget = 100000000;
+    }
     if (!is_linux && (initrd_path || command || apic)) die("emu: --initrd, --cmdline and --apic require a Linux bzImage");
     if (initrd_path) {
         initrd = read_image(files, io, initrd_path, IMAGE_MAX);
@@ -242,18 +254,18 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     Arena *a = arena_create(ram_size + MiB, 0);
     if (!a) die("emu: cannot reserve machine arena");
     u8 *ram = arena_alloc(a, ram_size, VM_GRANULE);
-    X86 cpu;
+    X86 *cpus = arena_alloc_array(a, cpu_count, sizeof *cpus, _Alignof(X86));
     bool elf = image.size >= 4 && !memcmp(image.data, "\x7f" "ELF", 4);
     if (!command) command = "console=ttyS0,115200 earlycon=uart8250,io,0x3f8,115200n8 debug nokaslr";
-    const char *error = is_linux ? linux_load(&cpu, ram, ram_size, image.data, image.size, initrd.data, initrd.size, command) :
-        elf ? multiboot2_load(&cpu, ram, ram_size, image.data, image.size) :
-        multiboot_load(&cpu, ram, ram_size, image.data, image.size);
+    const char *error = is_linux ? linux_load(cpus, ram, ram_size, image.data, image.size, initrd.data, initrd.size, command) :
+        elf ? multiboot2_load(cpus, ram, ram_size, image.data, image.size) :
+        multiboot_load(cpus, ram, ram_size, image.data, image.size);
     if (error) die(error);
-    if (apic) linux_apic_tables(&cpu);
+    if (apic) linux_apic_tables(cpus);
     arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
     Pc pc;
-    pc_init(&pc, &cpu);
+    pc_init_cpus(&pc, cpus, cpu_count);
     i64 net_socket = -1;
     if (net_local) pc_attach_udp(&pc, net_local, net_peer, &net_socket);
     pc.acpi_power = apic;
@@ -281,16 +293,17 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     u64 running_since = timed ? time_ns() : 0, trace_left = trace, steps = 0;
     if (timed) timing("image-load", running_since - load_started);
     for (;;) {
-        u64 before = cpu.ticks, limit = trace ? min_size(budget, trace_left) : budget;
+        u64 before = cpus->ticks, limit = trace ? min_size(budget, trace_left) : budget;
         if (net_local) limit = min_size(limit, NET_SLICE);
-        state = x86_run(&cpu, limit, timed && !handed_off ? &handoff : until);
-        u64 consumed = cpu.ticks - before;
+        const u64 *checkpoint = timed && !handed_off ? &handoff : until;
+        state = cpu_count > 1 ? pc_run_cpus(&pc, limit, checkpoint) : x86_run(cpus, limit, checkpoint);
+        u64 consumed = cpus->ticks - before;
         budget -= consumed;
         steps += consumed;
         if (trace) {
             trace_left -= consumed;
             if (!trace_left) {
-                trace_cpu(&cpu, &pc, steps);
+                trace_cpu(pc.last, &pc, steps);
                 trace_left = trace;
             }
         }
@@ -298,7 +311,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if (net_local && (sliced || state == X86_EVENT || state == X86_HALTED) && !pc_net_service(&pc))
             die("emu: invalid virtio-net queue or packet");
         if (sliced) continue;
-        if (timed && !handed_off && state == X86_REACHED && cpu.stop == X86_RUNNING) {
+        if (timed && !handed_off && state == X86_REACHED && pc.last->stop == X86_RUNNING) {
             handoff_ns = time_ns();
             timing("guest-to-handoff", handoff_ns - running_since);
             handed_off = true;
@@ -306,24 +319,28 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         }
         if (state != X86_HALTED && state != X86_EVENT) break;
         pc_tick(&pc);
-        if (state == X86_HALTED && x86_irq_ready(&cpu)) {
-            if (!pc.scan_ready && keys.next < keys.count && pc_irq_unmasked(&pc, IRQ_KEYBOARD)) {
+        if (cpu_count > 1 && state == X86_HALTED && pc_cpu_wake_pending(&pc)) continue;
+        if (state == X86_HALTED && (cpu_count > 1 || x86_irq_ready(cpus))) {
+            bool bsp_eligible = x86_irq_ready(cpus);
+            if (bsp_eligible && !pc.scan_ready && keys.next < keys.count && pc_irq_unmasked(&pc, IRQ_KEYBOARD)) {
                 pc.scan_ready = true;
                 pc.scan_code = keys.code[keys.next++];
                 pc_raise(&pc, IRQ_KEYBOARD);
+                if (cpu_count > 1 && pc_cpu_wake_pending(&pc)) continue;
             }
-            bool serial_ready = pc_irq_unmasked(&pc, IRQ_SERIAL) && (pc.uart.regs[1] & 1);
+            bool serial_ready = bsp_eligible && pc_irq_unmasked(&pc, IRQ_SERIAL) && (pc.uart.regs[1] & 1);
             bool serial_wait = stdin_mode && serial_ready && !pc.uart.left &&
-                !cpu.irq_pending && !cpu.apic.ready && ((!is_linux && !net_local) || platform_stdin_ready());
+                !cpus->irq_pending && !cpus->apic.ready &&
+                ((!is_linux && !net_local && cpu_count == 1) || platform_stdin_ready());
             bool advance_timer = pc.delivered[IRQ_PIT] < pit_goal || (is_linux && !serial_wait);
-            u64 next = advance_timer && pc_irq_unmasked(&pc, IRQ_PIT) ? cpu.bus_deadline : USIZE_MAX;
-            if (!serial_wait && x86_apic_timer_unmasked(&cpu))
-                next = min_size(next, cpu.apic.timer_at);
-            if (!cpu.irq_pending && !cpu.apic.ready && next != USIZE_MAX) {
-                cpu.ticks = next;
+            u64 next = advance_timer && pc_irq_unmasked(&pc, IRQ_PIT) ? cpus->bus_deadline : USIZE_MAX;
+            if (!serial_wait) next = min_size(next, pc_apic_wake(&pc));
+            if ((!bsp_eligible || (!cpus->irq_pending && !cpus->apic.ready)) && next != USIZE_MAX) {
+                pc_advance(&pc, next);
+                if (cpu_count > 1) continue;
                 pc_tick(&pc);
             }
-            if (!cpu.irq_pending && !cpu.apic.ready && stdin_mode && (!net_local || serial_wait)) {
+            if (!cpus->irq_pending && !cpus->apic.ready && stdin_mode && (!net_local || serial_wait)) {
                 if (!budget) { state = X86_LIMIT; break; }
                 if (!serial_ready)
                     die("emu: halted without COM1 receive IRQ enabled");
@@ -338,18 +355,20 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 }
             }
         }
-        if ((cpu.irq_pending || cpu.apic.ready) && x86_irq_ready(&cpu)) {
+        if (cpu_count > 1 && state == X86_HALTED && pc_cpu_wake_pending(&pc)) continue;
+        if ((cpus->irq_pending || cpus->apic.ready) && x86_irq_ready(cpus)) {
             if (!budget) { state = X86_LIMIT; break; }
-            if (!pc_deliver(&pc)) { state = cpu.stop; break; }
+            if (!pc_deliver(&pc)) { state = cpus->stop; break; }
         } else if (state == X86_HALTED) {
-            if (!net_local || !budget || !x86_irq_ready(&cpu)) break;
+            if (!net_local || !budget || !x86_irq_ready(cpus)) break;
             sleep_ns(1000000);
         }
     }
     bool completed = keys.next == keys.count && !pc.scan_ready && pc.delivered[IRQ_PIT] >= pit_goal;
     bool ok = completed && (!timed || handed_off) && (state == X86_REACHED || (!until && !serial_mark &&
         ((state == X86_HALTED && !is_linux && !input && !stdin_mode) || (state == X86_EXITED && pc.exit_code == 0x10))));
-    if (trace) trace_cpu(&cpu, &pc, steps);
+    const X86 *report = pc.last;
+    if (trace) trace_cpu(report, &pc, steps);
     if (timed) {
         if (handed_off) timing("kernel-after-handoff", time_ns() - handoff_ns);
         else warn("emu: guest did not reach timed handoff");
@@ -366,22 +385,22 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         out_text(&stats, " received="); out_u64(&stats, pc.net.received);
         out_char(&stats, '\n'); out_flush(&stats, 2);
     }
-    if (vga) vga_snapshot(&cpu);
+    if (vga) vga_snapshot(report);
 #ifdef RT_DIAGNOSTICS
     Out counts = {0};
-    out_text(&counts, "page-walks fetch="); out_u64(&counts, cpu.fetch_walks);
-    out_text(&counts, " read="); out_u64(&counts, cpu.read_walks);
-    out_text(&counts, " write="); out_u64(&counts, cpu.write_walks);
-    out_text(&counts, " fetch-hits="); out_u64(&counts, cpu.fetch_hits);
-    out_text(&counts, " data-hits="); out_u64(&counts, cpu.data_hits);
+    out_text(&counts, "page-walks fetch="); out_u64(&counts, report->fetch_walks);
+    out_text(&counts, " read="); out_u64(&counts, report->read_walks);
+    out_text(&counts, " write="); out_u64(&counts, report->write_walks);
+    out_text(&counts, " fetch-hits="); out_u64(&counts, report->fetch_hits);
+    out_text(&counts, " data-hits="); out_u64(&counts, report->data_hits);
     out_char(&counts, '\n');
-    out_text(&counts, "execution warm-slices="); out_u64(&counts, cpu.warm_slices);
-    out_text(&counts, " warm-ring0-events="); out_u64(&counts, cpu.warm_ring0_events);
-    out_text(&counts, " rep-move-store-steps="); out_u64(&counts, cpu.string_steps);
-    out_text(&counts, " bulk-steps="); out_u64(&counts, cpu.bulk_steps);
-    out_text(&counts, " decode-lookups="); out_u64(&counts, cpu.decode_lookups);
-    out_text(&counts, " decode-hits="); out_u64(&counts, cpu.decode_hits);
-    out_text(&counts, " address-hits="); out_u64(&counts, cpu.address_hits);
+    out_text(&counts, "execution warm-slices="); out_u64(&counts, report->warm_slices);
+    out_text(&counts, " warm-ring0-events="); out_u64(&counts, report->warm_ring0_events);
+    out_text(&counts, " rep-move-store-steps="); out_u64(&counts, report->string_steps);
+    out_text(&counts, " bulk-steps="); out_u64(&counts, report->bulk_steps);
+    out_text(&counts, " decode-lookups="); out_u64(&counts, report->decode_lookups);
+    out_text(&counts, " decode-hits="); out_u64(&counts, report->decode_hits);
+    out_text(&counts, " address-hits="); out_u64(&counts, report->address_hits);
     out_char(&counts, '\n');
     out_flush(&counts, 2);
 #endif
@@ -389,40 +408,41 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     out_text(&o, state == X86_REACHED ? "reached" : state == X86_HALTED ? "halted" :
         state == X86_EXITED ? "exited" : state == X86_LIMIT ? "instruction budget exhausted" :
         state == X86_FAULT ? "fault" : "unsupported");
-    out_text(&o, " rip="); hex(&o, cpu.rip);
-    out_text(&o, " mode="); out_u64(&o, cpu.mode64 ? 64 : 32);
-    out_text(&o, " cpl="); out_u64(&o, cpu.cpl);
-    out_text(&o, " retired="); out_u64(&o, cpu.retired);
+    out_text(&o, " rip="); hex(&o, report->rip);
+    out_text(&o, " mode="); out_u64(&o, report->mode64 ? 64 : report->bootstrap16 ? 16 : 32);
+    out_text(&o, " cpl="); out_u64(&o, report->cpl);
+    out_text(&o, " retired="); out_u64(&o, report->retired);
+    if (cpu_count > 1) { out_text(&o, " cpu="); out_u64(&o, report->apic_id); }
     if (state == X86_EXITED) {
         out_text(&o, " guest-code="); hex(&o, pc.exit_code);
         if (pc.acpi_s5) out_text(&o, " acpi-s5");
     } else if (ok) {
-        out_text(&o, " rdi="); hex(&o, cpu.gpr[X86_DI]);
-        out_text(&o, " rsi="); hex(&o, cpu.gpr[X86_SI]);
-        out_text(&o, " rsp="); hex(&o, cpu.gpr[X86_SP]);
-        out_text(&o, " cr3="); hex(&o, cpu.cr3);
-        out_text(&o, " tr="); hex(&o, cpu.tr);
-        out_text(&o, " idt-limit="); hex(&o, cpu.idt_limit);
-        out_text(&o, " lstar="); hex(&o, cpu.lstar);
-        out_text(&o, " apic-spurious="); hex(&o, cpu.apic.spurious);
+        out_text(&o, " rdi="); hex(&o, report->gpr[X86_DI]);
+        out_text(&o, " rsi="); hex(&o, report->gpr[X86_SI]);
+        out_text(&o, " rsp="); hex(&o, report->gpr[X86_SP]);
+        out_text(&o, " cr3="); hex(&o, report->cr3);
+        out_text(&o, " tr="); hex(&o, report->tr);
+        out_text(&o, " idt-limit="); hex(&o, report->idt_limit);
+        out_text(&o, " lstar="); hex(&o, report->lstar);
+        out_text(&o, " apic-spurious="); hex(&o, report->apic.spurious);
         out_text(&o, " pic-mask="); hex(&o, (u32)pc.pic[0].mask | (u32)pc.pic[1].mask << 8);
         out_text(&o, " com1-configured=");
         const Uart *u = &pc.uart;
         out_u64(&o, u->divisor[0] == 1 && u->divisor[1] == 0 &&
             u->regs[1] == 0 && u->regs[2] == 7 && u->regs[3] == 3 && u->regs[4] == 3);
-    } else if (cpu.why) {
-        out_text(&o, " opcode="); hex(&o, cpu.opcode);
-        out_text(&o, " address="); hex(&o, cpu.fault_address);
-        if (state == X86_FAULT && cpu.fault_pending) {
-            out_text(&o, " vector="); out_u64(&o, cpu.fault_vector);
-            out_text(&o, " error="); hex(&o, cpu.fault_error);
+    } else if (report->why) {
+        out_text(&o, " opcode="); hex(&o, report->opcode);
+        out_text(&o, " address="); hex(&o, report->fault_address);
+        if (state == X86_FAULT && report->fault_pending) {
+            out_text(&o, " vector="); out_u64(&o, report->fault_vector);
+            out_text(&o, " error="); hex(&o, report->fault_error);
         }
-        out_text(&o, ": "); out_text(&o, cpu.why);
+        out_text(&o, ": "); out_text(&o, report->why);
     }
     if (stdin_mode && state == X86_EXITED) { out_text(&o, " serial-irqs="); out_u64(&o, pc.delivered[IRQ_SERIAL]); }
     if (apic) {
-        out_text(&o, " apic-irqs="); out_u64(&o, cpu.apic.delivered);
-        out_text(&o, " deadline-irqs="); out_u64(&o, cpu.apic.deadline_raised);
+        out_text(&o, " apic-irqs="); out_u64(&o, report->apic.delivered);
+        out_text(&o, " deadline-irqs="); out_u64(&o, report->apic.deadline_raised);
     }
     if (pit_goal || keyboard) {
         out_text(&o, " pit-irqs="); out_u64(&o, pc.delivered[IRQ_PIT]);

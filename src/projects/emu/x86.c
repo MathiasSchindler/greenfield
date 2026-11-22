@@ -302,10 +302,10 @@ static bool apic_access(X86 *x, u64 p, bool write, u64 *value) {
         return true;
     }
     switch (offset) {
-    case 0x20: // The only processor is the BSP, with APIC ID zero.
+    case 0x20:
     case 0x30: case 0xa0:
         if (write) return stop(x, X86_UNSUPPORTED, "write to read-only xAPIC register", p);
-        *value = offset == 0x30 ? 0x00050014u : offset == 0xa0 ? apic_priority(a) : 0;
+        *value = offset == 0x30 ? 0x00050014u : offset == 0xa0 ? apic_priority(a) : (u32)x->apic_id << 24;
         return true;
     case 0x80: reg = &a->priority; mask = 0xff; break;
     case 0xb0: {
@@ -316,7 +316,7 @@ static bool apic_access(X86 *x, u64 p, bool write, u64 *value) {
             a->isr[vector >> 5] &= ~bit;
             if (a->tmr[vector >> 5] & bit) {
                 a->tmr[vector >> 5] &= ~bit;
-                if (x->apic_eoi) x->apic_eoi(x->bus, (u8)vector);
+                if (x->apic_eoi) x->apic_eoi(x->bus, x->apic_id, (u8)vector);
             }
         }
         apic_refresh(a);
@@ -331,6 +331,8 @@ static bool apic_access(X86 *x, u64 p, bool write, u64 *value) {
     case 0x280: if (!write) *value = 0; return true;
     case 0x300:
         if (!write) { *value = 0; return true; }
+        if (x->ipi) return x->ipi(x->bus, x->apic_id, a->icr_high >> 24, data) ||
+            stop(x, X86_UNSUPPORTED, "unsupported SMP xAPIC IPI", p);
         if ((data & 0x700) || (data & 0x800))
             return stop(x, X86_UNSUPPORTED, "non-fixed or logical xAPIC IPI", p);
         if (((data >> 18) & 3) != 3 && (((data >> 18) & 3) || a->icr_high == 0))
@@ -417,7 +419,7 @@ static bool mem_read(X86 *x, u64 address, u32 size, u32 access, u64 *value) {
     return true;
 }
 
-static void ram_written(X86 *x, u64 p, usize size) {
+static void invalidate_ram(X86 *x, u64 p, usize size) {
     // Watch physical paging entries so writes through a virtual alias also invalidate.
     if (p < x->watch_high && p + size > x->watch_low) {
         if (p < x->code_page.watch_end && p + size > x->code_page.watch_start) x->code_page.watch_end = 0;
@@ -426,6 +428,16 @@ static void ram_written(X86 *x, u64 p, usize size) {
             if (p < memo->watch_end && p + size > memo->watch_start) memo->watch_end = 0;
         }
     }
+}
+
+static __attribute__((cold, noinline)) void invalidate_peer_ram(X86 *x, u64 p, usize size) {
+    for (u32 i = 0; i < x->cpu_count; i++)
+        if (&x->peers[i] != x) invalidate_ram(&x->peers[i], p, size);
+}
+
+static inline void ram_written(X86 *x, u64 p, usize size) {
+    invalidate_ram(x, p, size);
+    if (x->peers) invalidate_peer_ram(x, p, size);
 }
 
 static void ram_put(X86 *x, u64 p, u32 size, u64 value) {
@@ -464,7 +476,10 @@ typedef struct Decode {
     bool op16, addr32, lock, repeat, suppress_debug;
 } Decode;
 
-static u32 address_size(const Decode *d) { return d->x->mode64 && !d->addr32 ? 8u : 4u; }
+static u32 address_size(const Decode *d) {
+    if (d->x->mode64) return d->addr32 ? 4u : 8u;
+    return d->x->bootstrap16 && !d->addr32 ? 2u : 4u;
+}
 
 static bool fetch(Decode *d, u32 size, u64 *value) {
     X86 *x = d->x;
@@ -539,6 +554,10 @@ static bool cpuid(X86 *x) {
         d = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 15) |
             (1u << 24) | (1u << 25) | (1u << 26);
         if (x->apic.advertised) { d |= 1u << 9; c |= 1u << 24; }
+        if (x->cpu_count > 1) {
+            b = ((u32)x->apic_id << 24) | ((u32)x->cpu_count << 16);
+            d |= (1u << 28) | (1u << 9);
+        }
         break;
     case 7: if (!(u32)x->gpr[X86_CX]) b = 1; break; // FSGSBASE.
     case 0x80000000: a = 0x80000001; break;
@@ -565,7 +584,7 @@ static void write_reg(const Decode *d, u32 reg, u32 size, u64 value) {
     } else set_reg(d->x, reg, size, value);
 }
 
-typedef struct Operand { u64 address; u32 reg; bool is_reg, ip_relative; } Operand;
+typedef struct Operand { u64 address; u32 reg; bool is_reg, ip_relative, stack_segment; } Operand;
 typedef struct ModRM { Operand operand; u32 reg, group; } ModRM;
 enum { NO_REG = 16, FORM_REG = 1, FORM_IP = 2 };
 
@@ -598,6 +617,17 @@ static ModRM modrm(Decode *d) {
         return (ModRM){reg_operand(base), r, group};
     }
     Operand op = {0};
+    if (d->x->bootstrap16 && !d->addr32) {
+        static const u8 first[] = {X86_BX, X86_BX, X86_BP, X86_BP, X86_SI, X86_DI, X86_BP, X86_BX};
+        if (!mod && rm == 6) op.address = take(d, 2);
+        else {
+            op.address = d->x->gpr[first[rm]];
+            op.stack_segment = first[rm] == X86_BP;
+            if (rm < 4) op.address += d->x->gpr[rm & 1 ? X86_DI : X86_SI];
+            if (mod) op.address += sign_extend(take(d, mod == 1 ? 1u : 2u), mod == 1 ? 1u : 2u);
+        }
+        return (ModRM){op, r, group};
+    }
     u32 index = NO_REG, shift = 0;
     bool disp32 = mod == 0 && rm == 5;
     if (rm == 4) {
@@ -625,10 +655,23 @@ static ModRM modrm(Decode *d) {
 
 static u64 effective(const Decode *d, Operand op) {
     u64 result = op.address + (op.ip_relative ? d->next : 0);
-    return address_size(d) == 8 ? result : (u32)result;
+    if (d->x->mode64 && !d->addr32) return result;
+    return d->x->bootstrap16 && !d->addr32 ? (u16)result : (u32)result;
 }
 
 static u64 linear(const Decode *d, Operand op) {
+    if (d->x->bootstrap16) {
+        u32 segment = op.stack_segment ? X86_SS : X86_DS;
+        switch (d->segment) {
+        case 0x26: segment = X86_ES; break;
+        case 0x2e: segment = X86_CS; break;
+        case 0x36: segment = X86_SS; break;
+        case 0x3e: segment = X86_DS; break;
+        case 0x64: segment = X86_FS; break;
+        case 0x65: segment = X86_GS; break;
+        }
+        return effective(d, op) + ((u32)d->x->seg[segment] << 4);
+    }
     return effective(d, op) + (d->segment == 0x64 ? d->x->fs_base : d->segment == 0x65 ? d->x->gs_base : 0);
 }
 
@@ -1115,7 +1158,7 @@ static bool msr(X86 *x, bool write) {
         value = (value & ~LMA) | (x->efer & LMA);
         invalidate_pages(x);
     } else if (reg == &x->apic.base_msr) {
-        if ((value & ~LAPIC_ENABLE) != (LAPIC_BASE | (1ull << 8)))
+        if ((value & ~LAPIC_ENABLE) != (LAPIC_BASE | (x->apic_id ? 0 : 1ull << 8)))
             return unsupported(x, "other APIC base, BSP bit or x2APIC mode");
     } else if ((reg == &x->lstar || reg == &x->cstar || reg == &x->sysenter_sp || reg == &x->sysenter_ip ||
         reg == &x->fs_base || reg == &x->gs_base || reg == &x->kernel_gs_base) && !canonical(value)) {
@@ -2870,7 +2913,7 @@ static u32 string_bulk(Decode *d, u32 width, bool copy, u64 src, u64 dst, u64 co
     X86 *x = d->x;
     const X86PageMemo *code = &x->code_page;
     u64 page = x->rip & ~PAGE_MASK, offset = x->rip & PAGE_MASK;
-    if (!x->mode64 || d->addr32 || (x->flags & (DF | TF)) || x->debug_data || x->irq_shadow || count < 2 ||
+    if (!x->mode64 || x->peers || d->addr32 || (x->flags & (DF | TF)) || x->debug_data || x->irq_shadow || count < 2 ||
         (copy && (d->segment == 0x64 || d->segment == 0x65)) ||
         !code->watch_end || code->linear != page || offset + d->length > 4096) return 0;
     count = min_size(count, (4096 - (dst & PAGE_MASK)) / width);
@@ -2948,7 +2991,7 @@ static bool string_op(Decode *d, u32 width, u8 op, u64 budget) {
 static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 budget) {
     X86 *x = d->x;
     if (x->stop != X86_RUNNING) return false;
-    u32 size = (d->rex & 8) ? 8u : d->op16 ? 2u : 4u;
+    u32 size = (d->rex & 8) ? 8u : d->op16 != x->bootstrap16 ? 2u : 4u;
     u32 ext = (d->rex & 1) ? 8u : 0u;
     bool binary = op <= 0x3d && (op & 7) <= 5;
     if (d->lock && (d->rep || (!binary && op != 0x0f && op != 0x80 && op != 0x81 && op != 0x83 &&
@@ -3181,6 +3224,11 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
             if (m.group == X86_CS || m.group > X86_GS) return unsupported(x, "segment destination");
             u64 desc;
             if (!operand_read(d, m.operand, 2, &a)) return false;
+            if (x->bootstrap16 && !(x->cr0 & PE)) {
+                x->seg[m.group] = (u16)a;
+                if (m.group == X86_SS) x->irq_shadow = -2;
+                return true;
+            }
             if (x->mode64 && a < 4 && (m.group != X86_SS || (!x->cpl && !a))) {
                 x->seg[m.group] = (u16)a;
                 if (m.group == X86_FS) x->fs_base = 0;
@@ -3242,11 +3290,18 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
     }
     case 0xe9: case 0xeb: return relative(d, op == 0xe9 ? 4u : 1u, true);
     case 0xea: {
-        if (x->mode64 || d->op16) return unsupported(x, "far jump encoding");
-        u64 target = take(d, 4);
+        if (x->mode64 || (x->bootstrap16 && !(x->cr0 & PE))) return unsupported(x, "far jump encoding");
+        u64 target = take(d, size);
         u16 selector = (u16)take(d, 2);
         u64 desc;
         if (x->stop != X86_RUNNING || !descriptor(x, selector, 0, &desc)) return false;
+        if (x->bootstrap16 && !(x->efer & LMA) && ((desc >> 53) & 3) == 2 && (desc & (8ull << 40)) &&
+            !(desc & 0xff0000ffffff0000ull) && (desc & 0x008f00000000ffffull) == 0x008f00000000ffffull) {
+            x->bootstrap16 = false;
+            x->seg[X86_CS] = selector;
+            d->next = target;
+            return true;
+        }
         if (!(x->efer & LMA) || ((desc >> 53) & 3) != 1 || !(desc & (8ull << 40)))
             return unsupported(x, "far jump other than entry to ring-zero 64-bit code");
         x->mode64 = true;
@@ -3322,10 +3377,10 @@ static u8 decode_head(Decode *d) {
         op = take_byte(d);
         if (x->stop != X86_RUNNING) break;
         if (op == 0x66) { d->op16 = true; d->rex = 0; }
-        else if (op == 0x67 && x->mode64) { d->addr32 = true; d->rex = 0; }
+        else if (op == 0x67 && (x->mode64 || x->bootstrap16)) { d->addr32 = true; d->rex = 0; }
         else if (op == 0xf2 || op == 0xf3) { d->rep = op; d->rex = 0; }
         else if (op == 0xf0) { d->lock = true; d->rex = 0; }
-        else if (op == 0x2e || (x->mode64 && (op == 0x26 || op == 0x36 || op == 0x3e || op == 0x64 || op == 0x65))) {
+        else if (op == 0x2e || ((x->mode64 || x->bootstrap16) && (op == 0x26 || op == 0x36 || op == 0x3e || op == 0x64 || op == 0x65))) {
             d->segment = op; d->rex = 0;
         }
         else if (x->mode64 && op >= 0x40 && op <= 0x4f) d->rex = op;

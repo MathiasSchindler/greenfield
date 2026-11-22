@@ -12,7 +12,8 @@ typedef enum X86Io { X86_IO_MISSING, X86_IO_OK, X86_IO_EXIT, X86_IO_REACHED } X8
 typedef bool X86In(void *bus, u16 port, u32 width, u32 *value);
 typedef X86Io X86Out(void *bus, u16 port, u32 width, u32 value);
 typedef bool X86Mmio(void *bus, u32 offset, u32 width, bool write, u64 *value);
-typedef void X86Eoi(void *bus, u8 vector);
+typedef void X86Eoi(void *bus, u8 id, u8 vector);
+typedef bool X86Ipi(void *bus, u8 id, u32 destination, u32 command);
 #define X86_IOAPIC_BASE 0xfec00000ull
 
 typedef struct X86Apic {
@@ -54,8 +55,8 @@ typedef struct X86 {
     usize ram_size;
     u64 gpr[16], rip, flags, cr0, cr3, cr4, efer, gdt;
     u16 gdt_limit, seg[6];
-    bool mode64;
-    u8 cpl;
+    bool mode64, bootstrap16, wait_sipi;
+    u8 cpl, apic_id, cpu_count;
     signed char irq_shadow; // Negative for MOV SS, which also inhibits debug traps.
     bool irq_pending, in_repeat;
     u64 repeat_flags;
@@ -77,6 +78,8 @@ typedef struct X86 {
     void *bus;
     X86Mmio *mmio, *ioapic_mmio;
     X86Eoi *apic_eoi;
+    X86Ipi *ipi;
+    struct X86 *peers;
     u64 mmio_base;
     u32 mmio_size;
     u64 retired, ticks;

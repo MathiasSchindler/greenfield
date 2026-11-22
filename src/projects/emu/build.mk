@@ -1,6 +1,6 @@
 .PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-	emu-alpine-platform-check emu-net-check emu-differential-check
+	emu-alpine-platform-check emu-net-check emu-differential-check emu-smp-check
 
 ifeq ($(LTO),0)
 EMU_DIR := src/projects/emu
@@ -74,6 +74,11 @@ EMU_QEMU ?= qemu-system-x86_64
 emu-differential-check: emu $(EMU_DIFF_IMAGE)
 	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)" "$(EMU_QEMU)"
 
+emu-smp-check: emu
+	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
+	sh "$(EMU_DIR)/tests/check-smp.sh" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin "$(TIMEOUT)"
+	node "$(EMU_DIR)/tests/check-stdin.mjs" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin --cpus 2
+
 emu-net-check: emu
 	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
 	node "$(EMU_DIR)/tests/check-net.mjs" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin
@@ -112,6 +117,6 @@ emu-alpine-bench: emu
 else
 emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-emu-alpine-platform-check emu-net-check emu-differential-check:
+emu-alpine-platform-check emu-net-check emu-differential-check emu-smp-check:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif

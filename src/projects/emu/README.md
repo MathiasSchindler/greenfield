@@ -3,8 +3,8 @@
 This is a freestanding C11 interpreter that boots the Greenfield kernel to
 its serial shell. It does not use QEMU, libc, or an emulator library. It loads
 the unmodified flat Multiboot 1 image directly into 64 MiB of guest RAM,
-builds a memory map, and starts one virtual CPU in flat protected mode, as
-a Multiboot loader would. The guest builds its temporary page tables,
+builds a memory map, and starts the bootstrap CPU in flat protected mode,
+as a Multiboot loader would. The guest builds its temporary page tables,
 switches into 64-bit mode, installs permanent page tables, and enters
 ring 3 to run the embedded `init` and `shell` images.
 
@@ -13,6 +13,7 @@ From the repository root, with the usual Greenfield build tools:
 ```sh
 make emu           # build and audit the interpreter
 make emu-check     # CPU and loader checks, real shell commands, and a standalone guest
+make emu-smp-check # unmodified Greenfield boots with two, three and four vCPUs
 make emu-fixture   # build and copy the standalone guest to data/emu/mini-guest.bin
 make emu-bench     # host launch-to-prompt and sustained guest execution
 make emu-differential-check  # run the same CPU probe in the emulator and QEMU
@@ -46,7 +47,7 @@ build/macos/aarch64/release/emu build/kernel/x86_64/kernel.bin \
 ```
 
 Use `build/ARCH/release/emu` for a Linux host. Without a checkpoint, the tool
-runs until guest exit, `HLT`, an unsupported instruction or device access,
+runs until guest exit, all CPUs halt without a wakeup, an unsupported instruction or device access,
 a machine fault, or the step limit. The limit also charges each iteration
 of a `REP` instruction. Faults and unsupported features produce a nonzero
 exit status and identify the guest address and opcode.
@@ -83,7 +84,7 @@ deadline; if no timer can wake the guest, `--stdin` may wait for COM1 input.
 The CPU and bus state are explicit. One thread owns each machine and its
 arena-backed RAM; guest memory cannot become a host pointer without a
 bounds check. The tests use `par_for` to run independent cases with
-per-worker scratch, not to add concurrency within a virtual CPU. See the
+per-worker scratch. See the
 [memory](../../../docs/memory.md) and [threading](../../../docs/threading.md)
 specifications.
 
@@ -94,8 +95,8 @@ It supports common integer operations, including `ADC`/`SBB`, `MOVSXD`,
 `CWD`/`CDQ`/`CQO`, signed `IDIV`, rotates, and `BSF`/`BSR`. It supports
 `XCHG`, `XADD`, `CMPXCHG`, `CMPXCHG8B`, `CMPXCHG16B`, and `LOCK` on their
 valid memory forms. It also implements `POPCNT` and long-mode `LAHF`/`SAHF`.
-The atomics run indivisibly on the one
-virtual CPU. `SCAS` and `CMPS` support both `REPE` and `REPNE`; faults
+The atomics run indivisibly because virtual CPUs execute serially on their
+one host thread. `SCAS` and `CMPS` support both `REPE` and `REPNE`; faults
 preserve completed index/count updates and restore the comparison flags
 from before the repeated instruction.
 
@@ -130,10 +131,10 @@ subsequent elapsed time tied to virtual ticks.
 Calendar reads, BCD/binary mode, and CMOS storage are supported; clock
 adjustment and RTC interrupts are not. VGA models text-console register
 and palette access, not graphical rendering. The I/O APIC routes fixed
-edge- and level-triggered IRQs to the single local APIC, with level
+edge- and level-triggered IRQs to a physical local APIC ID, with level
 redelivery on EOI if the device still asserts its line. The local APIC
 models priority, pending/in-service vectors, and one-shot, periodic, and
-TSC-deadline timers. x2APIC and AP startup are not implemented.
+TSC-deadline timers. x2APIC and logical destination mode are not implemented.
 The CPU implements x87 initialization, stack operations, selected binary80
 loads, stores and arithmetic, `FXSAVE`/`FXRSTOR`, MXCSR, and a subset of
 SSE/SSE2 moves, packed integer operations, and scalar and packed
@@ -145,9 +146,36 @@ shuffle and horizontal operations, and SSE4.1/4.2 operations including
 rounding, blending, dot products, packed string comparisons and CRC32C.
 CPUID exposes the SSE3 through SSE4.2 features; legacy MMX forms,
 XSAVE/AVX and full x87 exception semantics are not implemented.
-Nested fault escalation, compatibility-mode `SYSRET`, firmware and SMP
-are not implemented.
+Nested fault escalation, compatibility-mode `SYSRET` and firmware are not
+implemented.
 This is a development tool, not an isolation boundary for untrusted guests.
+
+### Multiboot SMP
+
+Pass `--cpus COUNT` to select 1 to 4 virtual CPUs (default 1). The
+unmodified Greenfield Multiboot kernel discovers the count through
+fw_cfg, starts the secondary CPUs with xAPIC INIT/SIPI, and runs its
+16-bit to 32-bit to 64-bit trampoline. Multiboot SMP gets a default
+100-million-step machine budget; set `--max-steps` for longer workloads.
+For example:
+
+```sh
+build/macos/aarch64/release/emu build/kernel/x86_64/kernel.bin --cpus 4 --stdin
+```
+
+`make emu-smp-check` requires Greenfield's SMP self-check, ring-3 `probe`
+jobs on the expected secondary CPUs, clean exit, delayed serial input,
+and shell progress while a background CPU job runs.
+The CPU unit tests separately verify a fixed IPI waking a halted peer
+and page-table changes becoming visible after a peer store or DMA write.
+
+The vCPUs share RAM, devices and a deterministic clock. One host thread
+rotates through runnable CPUs in slices of up to 256 guest steps and
+checks device and APIC deadlines at boundaries. Each CPU has its own
+registers, LAPIC and translation caches. Peer writes invalidate watched
+page-table entries; REP strings use the scalar path in SMP mode. This
+models stronger memory ordering than hardware and does not provide host
+parallelism, general real-mode execution, or Linux SMP.
 
 ### PIT and keyboard scripts
 

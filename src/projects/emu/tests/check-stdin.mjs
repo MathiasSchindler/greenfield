@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
-const [emu, image] = process.argv.slice(2);
+const [emu, image, ...options] = process.argv.slice(2);
 
 async function run(eof) {
-    const guest = spawn(emu, [image, '--stdin'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const guest = spawn(emu, [image, '--stdin', ...options], { stdio: ['pipe', 'pipe', 'pipe'] });
     const done = once(guest, 'close');
     const timer = setTimeout(() => guest.kill('SIGKILL'), 8000);
     let stdout = '', stderr = '', inputError, phase = 0;

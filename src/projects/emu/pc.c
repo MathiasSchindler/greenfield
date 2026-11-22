@@ -47,7 +47,7 @@ static u8 rtc_calendar(const Pc *pc, u8 reg, u64 seconds) {
 static u8 rtc_read(Pc *pc) {
     Rtc *rtc = &pc->rtc;
     u8 reg = rtc->index & 0x7f;
-    u64 ticks = pc->cpu->ticks / pc->pit_scale, seconds = pc->rtc.seed_seconds + ticks / PIT_HZ;
+    u64 ticks = pc_now(pc) / pc->pit_scale, seconds = pc->rtc.seed_seconds + ticks / PIT_HZ;
     switch (reg) {
     case RTC_SECONDS: case RTC_MINUTES: case RTC_HOURS: case RTC_WEEKDAY:
     case RTC_DAY: case RTC_MONTH: case RTC_YEAR: case RTC_CENTURY:
@@ -127,7 +127,7 @@ static bool vga_read(Pc *pc, u16 port, u32 *value) {
     case 0x3da: {
         enum { PERIOD = PIT_HZ / 60, RETRACE = PIT_HZ / 1000 };
         vga->attr_data = false;
-        *value = (pc->cpu->ticks / pc->pit_scale) % PERIOD >= PERIOD - RETRACE ? 9u : 0u;
+        *value = (pc_now(pc) / pc->pit_scale) % PERIOD >= PERIOD - RETRACE ? 9u : 0u;
         return true;
     }
     default: return false;
@@ -209,9 +209,15 @@ static u8 uart_read(Pc *pc, u32 i) {
     return u->regs[i];
 }
 
+static X86 *ioapic_target(const Pc *pc, u64 entry) {
+    u32 id = (u32)(entry >> 56);
+    if ((entry & 0x10f00) || id >= pc->cpu_count || (u8)entry < 16) return 0;
+    X86 *target = &pc->cpu[id];
+    return !target->wait_sipi && (target->apic.base_msr & 0x800) && (target->apic.spurious & 0x100) ? target : 0;
+}
+
 bool pc_irq_unmasked(const Pc *pc, u32 irq) {
-    if (irq < IOAPIC_PINS && !(pc->redirection[irq] & 0x10000) && (pc->cpu->apic.base_msr & 0x800) &&
-        (pc->cpu->apic.spurious & 0x100)) return true;
+    if (irq < IOAPIC_PINS && ioapic_target(pc, pc->redirection[irq])) return true;
     if (irq >= 16) return false;
     const Pic *master = &pc->pic[0];
     u32 line = irq < 8 ? irq : 2;
@@ -239,17 +245,17 @@ static void ioapic_raise(Pc *pc, u32 irq, bool edge) {
     u64 entry = pc->redirection[irq];
     u32 pin = 1u << irq;
     bool level = (entry & 0x8000) != 0;
-    if ((entry & 0x10000) || (entry >> 56) || (entry & 0xf00) || (u8)entry < 16) return;
+    X86 *target = ioapic_target(pc, entry);
+    if (!target) return;
     if (level ? !(pc->io_lines & pin) || (pc->io_remote & pin) : !edge) return;
-    if (!(pc->cpu->apic.base_msr & 0x800) || !(pc->cpu->apic.spurious & 0x100)) return;
-    if (level) { pc->io_remote |= pin; pc->io_vector[irq] = (u8)entry; }
-    x86_apic_raise(pc->cpu, (u8)entry, level);
+    if (level) { pc->io_remote |= pin; pc->io_vector[irq] = (u8)entry; pc->io_target[irq] = target->apic_id; }
+    x86_apic_raise(target, (u8)entry, level);
 }
 
-static void ioapic_eoi(void *bus, u8 vector) {
+static void ioapic_eoi(void *bus, u8 id, u8 vector) {
     Pc *pc = bus;
     for (u32 irq = 0; irq < IOAPIC_PINS; irq++)
-        if ((pc->io_remote & (1u << irq)) && pc->io_vector[irq] == vector) {
+        if ((pc->io_remote & (1u << irq)) && pc->io_vector[irq] == vector && pc->io_target[irq] == id) {
             pc->io_remote &= ~(1u << irq);
             ioapic_raise(pc, irq, false);
         }
@@ -373,12 +379,12 @@ static bool pit_write(Pc *pc, u16 port, u8 value) {
     pit->period = divisor ? divisor : 65536;
     pit->phase = 1;
     // Mode 4 raises OUT again one cycle after the terminal-count strobe.
-    x86_set_bus_deadline(pc->cpu, deadline(pc->cpu->ticks, (pit->period + (pit->mode == 4)) * pc->pit_scale));
+    x86_set_bus_deadline(pc->cpu, deadline(pc_now(pc), (pit->period + (pit->mode == 4)) * pc->pit_scale));
     return true;
 }
 
 static u64 pit2_elapsed(const Pc *pc) {
-    return pc->pit2.elapsed + ((pc->pit2.port61 & 1) ? pc->cpu->ticks - pc->pit2.start : 0);
+    return pc->pit2.elapsed + ((pc->pit2.port61 & 1) ? pc_now(pc) - pc->pit2.start : 0);
 }
 
 static u16 pit2_count(const Pc *pc) {
@@ -410,7 +416,7 @@ static bool pit2_write(Pc *pc, u8 value) {
     pit->phase = 1;
     pit->reload = count ? count : 65536;
     pit->elapsed = 0;
-    pit->start = pc->cpu->ticks;
+    pit->start = pc_now(pc);
     pit->latched = pit->high = false;
     return true;
 }
@@ -429,7 +435,8 @@ static u8 pit2_read(Pc *pc) {
 
 void pc_tick(Pc *pc) {
     X86 *x = pc->cpu;
-    x86_apic_tick(x);
+    for (u32 i = 0; i < pc->cpu_count; i++)
+        if (!x[i].wait_sipi) x86_apic_tick(&x[i]);
     if (x->bus_deadline == USIZE_MAX || x->ticks < x->bus_deadline) return;
     u64 elapsed = x->ticks - x->bus_deadline;
     u32 period = pc->pit.period * pc->pit_scale;
@@ -497,7 +504,7 @@ static X86Io pc_write(void *bus, u16 port, u32 width, u32 value) {
     if (port == 0x40 || port == 0x43) return pit_write(pc, port, (u8)value) ? X86_IO_OK : X86_IO_MISSING;
     if (port == 0x61) {
         pc->pit2.elapsed = pit2_elapsed(pc);
-        pc->pit2.start = pc->cpu->ticks;
+        pc->pit2.start = pc_now(pc);
         pc->pit2.port61 = (u8)(value & 3);
         return X86_IO_OK;
     }
@@ -549,7 +556,7 @@ static bool pc_read(void *bus, u16 port, u32 width, u32 *value) {
     } else if (vga_read(pc, port, value)) return true;
     else if (port == FW_DATA) {
         static const u8 signature[] = {'Q', 'E', 'M', 'U'};
-        static const u8 cpus[] = {1, 0};
+        const u8 cpus[] = {pc->cpu_count, 0};
         u32 size = pc->fw_select == 0 ? sizeof signature : sizeof cpus;
         const u8 *bytes = pc->fw_select == 0 ? signature : cpus;
         *value = pc->fw_offset < size ? bytes[pc->fw_offset++] : 0;
@@ -557,14 +564,126 @@ static bool pc_read(void *bus, u16 port, u32 width, u32 *value) {
     return true;
 }
 
-void pc_init(Pc *pc, X86 *cpu) {
-    *pc = (Pc){.cpu = cpu, .pit_scale = 1, .pci_mode = 1, .keyboard_present = true,
-        .rtc.bytes = {[RTC_A] = 0x26, [RTC_B] = 2, [0x15] = 0x7f, [0x16] = 2},
-        .vga = {.palette_mask = 0xff, .misc = 0x67}};
+static bool pc_ipi(void *bus, u8 source, u32 destination, u32 command);
+
+static void bind_cpu(Pc *pc, X86 *cpu, u8 id) {
     cpu->in = pc_read;
     cpu->out = pc_write;
     cpu->bus = pc;
     cpu->ioapic_mmio = ioapic_access;
     cpu->apic_eoi = ioapic_eoi;
+    cpu->mmio = pc->cpu->mmio;
+    cpu->mmio_base = pc->cpu->mmio_base;
+    cpu->mmio_size = pc->cpu->mmio_size;
+    cpu->cpu_count = pc->cpu_count;
+    cpu->apic_id = id;
+    if (pc->cpu_count > 1) {
+        cpu->peers = pc->cpu;
+        cpu->ipi = pc_ipi;
+    }
+}
+
+static void reset_ap(Pc *pc, u8 id) {
+    X86 *cpu = &pc->cpu[id];
+    u64 now = pc_now(pc);
+    x86_init(cpu, pc->cpu->ram, pc->cpu->ram_size, 0);
+    bind_cpu(pc, cpu, id);
+    cpu->ticks = now;
+    cpu->cr0 &= ~1ull;
+    cpu->apic.base_msr &= ~(1ull << 8);
+    cpu->wait_sipi = true;
+    cpu->bootstrap16 = true;
+    memset(cpu->seg, 0, sizeof cpu->seg);
+}
+
+static bool pc_ipi(void *bus, u8 source, u32 destination, u32 command) {
+    Pc *pc = bus;
+    u32 delivery = (command >> 8) & 7, shorthand = (command >> 18) & 3;
+    if ((command & 0x800) || (delivery != 0 && delivery != 5 && delivery != 6)) return false;
+    if (delivery == 5 && !(command & 0x4000)) return true; // INIT deassert.
+    for (u8 id = 0; id < pc->cpu_count; id++) {
+        bool selected = shorthand == 1 ? id == source : shorthand == 2 ? true :
+            shorthand == 3 ? id != source : id == destination;
+        if (!selected) continue;
+        X86 *target = &pc->cpu[id];
+        if (!delivery) {
+            if (!target->wait_sipi) x86_apic_raise(target, (u8)command, false);
+        } else if (!id || id == source) return false;
+        else if (delivery == 5) reset_ap(pc, id);
+        else if (target->wait_sipi) {
+            u8 vector = (u8)command;
+            target->wait_sipi = false;
+            target->seg[X86_CS] = (u16)((u16)vector << 8);
+            target->rip = (u32)vector << 12;
+        }
+    }
+    return true;
+}
+
+void pc_init_cpus(Pc *pc, X86 *cpu, u8 count) {
+    if (!count || count > PC_MAX_CPUS) die("emu: invalid CPU count");
+    *pc = (Pc){.cpu = cpu, .running = cpu, .last = cpu, .ticks = cpu->ticks, .cpu_count = count,
+        .pit_scale = 1, .pci_mode = 1, .keyboard_present = true,
+        .rtc.bytes = {[RTC_A] = 0x26, [RTC_B] = 2, [0x15] = 0x7f, [0x16] = 2},
+        .vga = {.palette_mask = 0xff, .misc = 0x67}};
+    bind_cpu(pc, cpu, 0);
+    for (u8 id = 1; id < count; id++) reset_ap(pc, id);
     for (u32 irq = 0; irq < IOAPIC_PINS; irq++) pc->redirection[irq] = 0x10000;
+}
+
+void pc_init(Pc *pc, X86 *cpu) { pc_init_cpus(pc, cpu, 1); }
+
+u64 pc_now(const Pc *pc) { return pc->running->ticks; }
+
+void pc_advance(Pc *pc, u64 ticks) {
+    pc->ticks = ticks;
+    for (u32 i = 0; i < pc->cpu_count; i++) pc->cpu[i].ticks = ticks;
+}
+
+u64 pc_apic_wake(const Pc *pc) {
+    u64 earliest = USIZE_MAX;
+    for (u32 i = 0; i < pc->cpu_count; i++) {
+        const X86 *cpu = &pc->cpu[i];
+        if (!cpu->wait_sipi && x86_irq_ready(cpu) && x86_apic_timer_unmasked(cpu))
+            earliest = min_size(earliest, cpu->apic.timer_at);
+    }
+    return earliest;
+}
+
+bool pc_cpu_wake_pending(const Pc *pc) {
+    for (u32 i = 0; i < pc->cpu_count; i++) {
+        const X86 *cpu = &pc->cpu[i];
+        if (!cpu->wait_sipi && (cpu->apic.ready || cpu->irq_pending) && x86_irq_ready(cpu)) return true;
+    }
+    return false;
+}
+
+X86Stop pc_run_cpus(Pc *pc, u64 budget, const u64 *until) {
+    pc_tick(pc);
+    // A pending interrupt wakes its target even when all CPUs are halted.
+    for (u8 offset = 0; offset < pc->cpu_count; offset++) {
+        u8 id = (u8)((pc->next_cpu + offset) % pc->cpu_count);
+        X86 *cpu = &pc->cpu[id];
+        if (cpu->wait_sipi) continue;
+        pc->last = cpu;
+        if ((cpu->apic.ready || cpu->irq_pending) && x86_irq_ready(cpu)) {
+            if (!budget) return X86_LIMIT;
+            if (!(id ? x86_apic_deliver(cpu) : pc_deliver(pc))) return cpu->stop;
+        }
+        if (cpu->stop == X86_HALTED) continue;
+        u64 slice = min_size(budget, PC_CPU_SLICE);
+        for (u32 i = 0; i < pc->cpu_count; i++) {
+            const X86 *peer = &pc->cpu[i];
+            if (!peer->wait_sipi && peer->event_at > pc->ticks)
+                slice = min_size(slice, peer->event_at - pc->ticks);
+        }
+        pc->running = cpu;
+        X86Stop state = x86_run(cpu, slice, until);
+        pc_advance(pc, cpu->ticks);
+        pc->next_cpu = (u8)((id + 1) % pc->cpu_count);
+        if (state == X86_EVENT || state == X86_HALTED) return X86_LIMIT;
+        return state;
+    }
+    pc->last = pc->cpu;
+    return X86_HALTED;
 }

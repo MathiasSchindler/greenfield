@@ -698,6 +698,64 @@ static void apic_interrupts(Arena *a) {
     CHECK(x.apic.ready && x.apic.deadline_raised == 1 && !x.apic.tsc_deadline && x.apic.timer_at == USIZE_MAX);
 }
 
+static void smp_shared_memory(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 *cpus = new_array(a, X86, 2), *bsp = cpus, *ap = cpus + 1;
+    debug_setup(bsp, ram);
+    Pc pc;
+    pc_init_cpus(&pc, cpus, 2);
+    CHECK(ap->wait_sipi && ap->apic_id == 1 && bsp->ram == ap->ram);
+    little_put(ram + 0x4010, 8, 0xfee00003);
+    little_put(ram + 0x4020, 8, 0x4003);
+    little_put(ram + 0x6000, 8, 41);
+    little_put(ram + 0x7000, 8, 42);
+    static const u8 read[] = {0x48, 0x8b, 0x03}, write[] = {0x48, 0x89, 0x03}, halt[] = {0xf4};
+    memcpy(ram + 0x5000, read, sizeof read);
+    memcpy(ram + 0x5010, write, sizeof write);
+    ram[0x5020] = halt[0];
+
+    const u64 lapic = 0x402000;
+    apic_store(bsp, lapic + 0x310, 1u << 24);
+    apic_store(bsp, lapic + 0x300, 0xc500); // INIT assert.
+    CHECK(ap->wait_sipi && !ap->mode64);
+    apic_store(bsp, lapic + 0x300, 0x4607);
+    CHECK(!ap->wait_sipi && ap->bootstrap16 && ap->rip == 0x7000 && ap->seg[X86_CS] == 0x700);
+    apic_store(bsp, lapic + 0x300, 0x4608);
+    CHECK(ap->rip == 0x7000); // An AP that left wait-for-SIPI ignores a retry.
+
+    // Start the protected-mode fixture directly; the guest integration checks the real trampoline.
+    ap->mode64 = true; ap->bootstrap16 = false;
+    ap->cr0 = bsp->cr0; ap->cr3 = bsp->cr3; ap->cr4 = bsp->cr4; ap->efer = bsp->efer;
+    memcpy(ap->seg, bsp->seg, sizeof ap->seg);
+    CHECK(x86_dma_write(bsp, 0x5000, read, sizeof read));
+    ap->rip = 0x400000; ap->gpr[X86_BX] = 0x401000;
+    CHECK(x86_run(ap, 1, 0) == X86_LIMIT && ap->gpr[X86_AX] == 41);
+    bsp->rip = 0x400010; bsp->gpr[X86_BX] = 0x404008; bsp->gpr[X86_AX] = 0x7003;
+    CHECK(x86_run(bsp, 1, 0) == X86_LIMIT);
+    ap->rip = 0x400000;
+    CHECK(x86_run(ap, 1, 0) == X86_LIMIT && ap->gpr[X86_AX] == 42);
+    u8 pte[8];
+    little_put(pte, 8, 0x6003);
+    CHECK(x86_dma_write(bsp, 0x4008, pte, sizeof pte));
+    ap->rip = 0x400000;
+    CHECK(x86_run(ap, 1, 0) == X86_LIMIT && ap->gpr[X86_AX] == 41);
+
+    ap->gdt = bsp->gdt; ap->gdt_limit = bsp->gdt_limit;
+    ap->idt = 0x401100; ap->idt_limit = 0x41f;
+    ap->gpr[X86_SP] = 0x401f00;
+    little_put(ram + 0x6500, 8, 0x00408e0000080080ull);
+    apic_store(ap, lapic + 0xf0, 0x1ff);
+    ap->flags |= 0x200; ap->rip = 0x400020;
+    CHECK(x86_run(ap, 1, 0) == X86_HALTED);
+    apic_store(bsp, lapic + 0x300, 0x40);
+    CHECK(!bsp->apic.ready && ap->apic.ready);
+    bsp->stop = X86_HALTED;
+    pc_advance(&pc, max_size(bsp->ticks, ap->ticks));
+    u64 handler = 0x400080;
+    CHECK(pc_run_cpus(&pc, 1, &handler) == X86_REACHED && pc.last == ap && ap->apic.delivered == 1);
+    CHECK(little_get(ram + 0x6ed8, 8) == 0x400021);
+}
+
 static void divide(Arena *a) {
     u8 *ram = new_array(a, u8, 0x8000);
     X86 x;
@@ -1186,7 +1244,7 @@ static void (*const tests[])(Arena *) = {
     execution, arithmetic, paging, address_override, xmm_integer, xmm_scalar_double, simd_environment, x87_binary80,
     debug_exceptions, atomic_pair_faults,
     task_register, user_entry, repeat_bounds, repeat_bulk, string_compare,
-    interrupt_wake, timer_pic, apic_interrupts, divide, atomics, segment_base,
+    interrupt_wake, timer_pic, apic_interrupts, smp_shared_memory, divide, atomics, segment_base,
     decoder_bounds, fetch_boundary, page_memo, decoded_coherence, large_page_bits, loader, elf_loader,
     linux_loader, legacy_ports, rtc_vga, readonly_disk, virtio_net_bounds,
 };

@@ -171,5 +171,10 @@ bool pc_attach_disk(Pc *pc, const u8 *image, usize size) {
     pc->cpu->mmio = disk_access;
     pc->cpu->mmio_base = PC_DISK_BASE;
     pc->cpu->mmio_size = DISK_REGS;
+    for (u32 i = 1; i < pc->cpu_count; i++) {
+        pc->cpu[i].mmio = disk_access;
+        pc->cpu[i].mmio_base = PC_DISK_BASE;
+        pc->cpu[i].mmio_size = DISK_REGS;
+    }
     return true;
 }
