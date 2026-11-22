@@ -22,6 +22,8 @@
 #define NXE (1ull << 11)
 #define PAGE_ADDRESS 0x000ffffffffff000ull
 #define PAGE_MASK 4095ull
+#define PTE_ACCESSED (1ull << 5)
+#define PTE_DIRTY (1ull << 6)
 #define LAPIC_BASE 0xfee00000ull
 #define LAPIC_ENABLE (1ull << 11)
 #define CF (1ull << 0)
@@ -112,6 +114,7 @@ static bool translate(X86 *x, u64 address, u32 access, u64 *physical) {
         if (!canonical(address)) return gp(x, "noncanonical linear address", address);
         u64 table = x->cr3 & PAGE_ADDRESS;
         u64 watch_start = USIZE_MAX, watch_end = 0, rights = 2;
+        bool dirty;
         bool protect = (x->cr0 & WP) || x->cpl == 3;
         for (u32 shift = 39;; shift -= 9) {
             u64 slot = table + ((address >> shift) & 511) * 8;
@@ -130,15 +133,20 @@ static bool translate(X86 *x, u64 address, u32 access, u64 *physical) {
                 u64 mask = (1ull << shift) - 1;
                 if (shift != 12 && (pte & PAGE_ADDRESS & mask & ~(1ull << 12)))
                     return page_fault(x, address, access, 9, "misaligned large page");
+                u64 updated = pte | PTE_ACCESSED | (access == WRITE ? PTE_DIRTY : 0);
+                if (updated != pte) little_put(x->ram + slot, 8, updated);
+                dirty = (updated & PTE_DIRTY) != 0;
                 p = (pte & PAGE_ADDRESS & ~mask) | (address & mask);
                 break;
             }
             if (pte & 128) return page_fault(x, address, access, 9, "large page in PML4");
+            if (!(pte & PTE_ACCESSED)) little_put(x->ram + slot, 8, pte | PTE_ACCESSED);
             table = pte & PAGE_ADDRESS;
         }
         u64 physical_page = p & ~PAGE_MASK;
         if (phys(x, physical_page, 4096) && physical_page != LAPIC_BASE) {
-            *memo = (X86PageMemo){page, physical_page, watch_start, watch_end, !protect || rights};
+            // A write to a clean leaf must walk once more to set its dirty bit.
+            *memo = (X86PageMemo){page, physical_page, watch_start, watch_end, dirty && (!protect || rights)};
             x->watch_low = min_size(x->watch_low, watch_start);
             x->watch_high = max_size(x->watch_high, watch_end);
         }
@@ -340,7 +348,12 @@ static bool apic_access(X86 *x, u64 p, bool write, u64 *value) {
         return true;
     }
     case 0x330: case 0x340: case 0x350: case 0x360: case 0x370:
-        reg = &a->lvt[(offset - 0x330) >> 4]; mask = 0x1a7ff; break;
+        reg = &a->lvt[(offset - 0x330) >> 4];
+        mask = offset == 0x350 || offset == 0x360 ? 0x1a7ff : 0x107ff;
+        if (write) data &= mask; // Delivery status and remote IRR are read-only.
+        if (write) *reg = data;
+        else *value = *reg;
+        return true;
     case 0x3e0: reg = &a->timer_divide; mask = 0x0b; break;
     case 0x380:
         if (apic_timer_mode(a) == 2) { if (!write) *value = 0; return true; }
@@ -523,7 +536,7 @@ static bool cpuid(X86 *x) {
     case 1:
         a = 0x600;
         c = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
-        d = (1u << 0) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 15) |
+        d = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 15) |
             (1u << 24) | (1u << 25) | (1u << 26);
         if (x->apic.advertised) { d |= 1u << 9; c |= 1u << 24; }
         break;

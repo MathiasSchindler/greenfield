@@ -21,6 +21,8 @@ make emu-alpine-userspace-check       # diskless PID 1 answers a serial command
 make emu-alpine-qemu-userspace-check  # verify the same diskless fixture under QEMU
 make emu-alpine-apic-check   # Linux I/O APIC serial round trip and TSC-deadline interrupts
 make emu-alpine-login-check  # check stock /init, ISO reads, and the stock login prompt
+make emu-alpine-platform-check  # delayed serial login, RTC, huge pages and ACPI shutdown
+make emu-net-check           # real Greenfield PCI virtio-net ARP and HTTP exchange
 make emu-alpine-bench        # Alpine banner latency and phases through ttyS0 setup
 ```
 
@@ -69,12 +71,14 @@ build/macos/aarch64/release/emu build/kernel/x86_64/kernel.bin --stdin
 ```
 
 The emulator reads stdin when the guest halts with COM1 receive interrupts
-enabled. It leaves the terminal's existing line buffering and echo
+enabled. On Linux guests it checks for ready stdin before blocking, so
+idle PIT and APIC deadlines can still wake the guest when no input is
+available. It leaves the terminal's existing line buffering and echo
 unchanged; on a normal terminal, press Return to send a line. If stdin
 ends while the guest is waiting, the emulator reports EOF and fails.
 Without either option, Multiboot guests stop at `HLT` unless a device
 wakeup was requested. Linux boots advance idle time to an unmasked PIT
-deadline; with `--stdin`, they wait for input when COM1 receive IRQs are enabled.
+deadline; if no timer can wake the guest, `--stdin` may wait for COM1 input.
 
 The CPU and bus state are explicit. One thread owns each machine and its
 arena-backed RAM; guest memory cannot become a host pointer without a
@@ -83,8 +87,9 @@ per-worker scratch, not to add concurrency within a virtual CPU. See the
 [memory](../../../docs/memory.md) and [threading](../../../docs/threading.md)
 specifications.
 
-The prototype supports four-level paging without hardware TLB staleness
-or accessed/dirty-bit updates. `INVLPG` clears the translation cache.
+The prototype supports four-level paging and updates accessed bits on
+page walks and dirty bits on writes. It advertises 2 MiB pages and does
+not model hardware TLB staleness. `INVLPG` clears the translation cache.
 It supports common integer operations, including `ADC`/`SBB`, `MOVSXD`,
 `CWD`/`CDQ`/`CQO`, signed `IDIV`, rotates, and `BSF`/`BSR`. It supports
 `XCHG`, `XADD`, `CMPXCHG`, `CMPXCHG8B`, `CMPXCHG16B`, and `LOCK` on their
@@ -117,8 +122,11 @@ one tick. For Multiboot the PIT advances at the same rate; for Linux one
 PIT cycle takes 128 CPU ticks, leaving time for the guest to do work
 between timer interrupts. This is a deterministic clock, not wall time.
 PIT channel 2 supports mode-0 polling and the port `0x61` gate for Linux
-calibration. PCI configuration mechanism 1 models an empty bus.
+calibration. PCI configuration mechanism 1 exposes a host bridge and
+legacy virtio-net PCI function when the loopback backend is enabled.
 The CMOS RTC clock starts at 2000-01-01 and advances with virtual ticks.
+`--rtc-host` seeds the initial UTC epoch from the host once, while keeping
+subsequent elapsed time tied to virtual ticks.
 Calendar reads, BCD/binary mode, and CMOS storage are supported; clock
 adjustment and RTC interrupts are not. VGA models text-console register
 and palette access, not graphical rendering. The I/O APIC routes fixed
@@ -137,8 +145,8 @@ shuffle and horizontal operations, and SSE4.1/4.2 operations including
 rounding, blending, dot products, packed string comparisons and CRC32C.
 CPUID exposes the SSE3 through SSE4.2 features; legacy MMX forms,
 XSAVE/AVX and full x87 exception semantics are not implemented.
-Nested fault escalation, compatibility-mode `SYSRET`, firmware, SMP, and
-virtual networking are not implemented.
+Nested fault escalation, compatibility-mode `SYSRET`, firmware and SMP
+are not implemented.
 This is a development tool, not an isolation boundary for untrusted guests.
 
 ### PIT and keyboard scripts
@@ -293,6 +301,20 @@ own invalid-opcode handler.
 | [FreeDOS](https://github.com/FDOS/kernel) | Useful for testing 16-bit PC compatibility, not this long-mode implementation. It needs a real-mode BIOS and disk boot path. |
 | [Alpine Linux](https://alpinelinux.org/) | The original Alpine virt kernel boots directly and runs a diskless Linux userspace with interactive serial I/O. |
 
+### Loopback PCI networking
+
+`--net-local PORT --net-peer PORT` attaches one legacy PCI virtio-net
+device with separate transmit and receive split queues. The emulator
+binds and connects only to `127.0.0.1`; each UDP datagram carries one
+Ethernet frame without a footer or virtio header. The peer must bind its
+port before the guest transmits. This is a link to an explicit host peer,
+not TCP port forwarding, DHCP, NAT, or a connection to the LAN.
+
+`make emu-net-check` boots the unmodified Greenfield kernel and uses its
+guest `netprobe` to answer ARP and an HTTP request. Browsers need a
+separate Ethernet-to-host networking backend; the UDP peer is not a
+browser endpoint.
+
 ### Alpine Linux
 
 `make emu-alpine-check` extracts `boot/vmlinuz-virt` and
@@ -323,8 +345,11 @@ budget; Multiboot defaults remain 64 MiB and one million steps.
 I/O APIC to a direct Linux boot. Without it, Linux uses the original
 PIC/PIT profile. `make emu-alpine-apic-check` requires Linux to select
 symmetric I/O mode, generate TSC-deadline interrupts, and answer a live
-serial command. The tables are for interrupt discovery, not full ACPI
-firmware or power management. The original Alpine 3.24.4 ISO also reached
+serial command. The ACPI tables also supply fixed PM registers and an
+S5 power-off method; suspend, hotplug and full firmware are not modeled.
+`make emu-alpine-platform-check` boots the stock ISO with stdin idle until
+login, checks the host-seeded RTC, allocates a 2 MiB huge page from the
+guest shell and powers off via ACPI. The original Alpine 3.24.4 ISO also reached
 its stock serial login with `--apic`: the run read about 33 MB over
 virtio and generated 28,826 TSC-deadline interrupts.
 

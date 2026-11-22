@@ -826,7 +826,7 @@ static void page_memo(Arena *a) {
     paged(&x, ram);
     little_put(ram + 0x4008, 8, 0x4001);
     CHECK(x86_run(&x, 4, 0) == X86_FAULT && x.retired == 1 && x.fault_address == 0x401008);
-    CHECK(text_equal(x.why, "write to read-only page") && little_get(ram + 0x4008, 8) == 0x4001);
+    CHECK(text_equal(x.why, "write to read-only page") && little_get(ram + 0x4008, 8) == 0x4021);
 
     static const u8 remap_code[] = {
         0x48, 0xb8, 3, 0x50, 0, 0, 0, 0, 0, 0x80,                // movabs rax, NX | 0x5003
@@ -885,6 +885,30 @@ static void decoded_coherence(Arena *a) {
     CHECK(x86_run(&x, 2, 0) == X86_LIMIT && x.gpr[X86_AX] == 43);
     x.rip = 0x400010;
     CHECK(x86_run(&x, 3, 0) == X86_LIMIT && x.gpr[X86_AX] == 44);
+}
+
+static void large_page_bits(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    static const u8 code[] = {0x48, 0x8b, 0x03, 0x48, 0x89, 0x03}; // mov rax, [rbx]; mov [rbx], rax
+    X86 x;
+    paged(&x, ram);
+    memcpy(ram + 0x5000, code, sizeof code);
+    little_put(ram + 0x3018, 8, 0x83);
+    little_put(ram + 0x700, 8, 42);
+    x.gpr[X86_BX] = 0x600700;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.gpr[X86_AX] == 42);
+    CHECK(little_get(ram + 0x1000, 8) == 0x2023 && little_get(ram + 0x2000, 8) == 0x3023);
+    CHECK(little_get(ram + 0x3018, 8) == 0xa3);
+    x.gpr[X86_AX] = 43;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && little_get(ram + 0x700, 8) == 43);
+    CHECK(little_get(ram + 0x3018, 8) == 0xe3);
+
+    u8 entry[8];
+    little_put(entry, 8, 0x81);
+    CHECK(x86_dma_write(&x, 0x3018, entry, sizeof entry));
+    x.rip = 0x400003;
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_error == 3 && x.cr2 == 0x600700);
+    CHECK(!(little_get(ram + 0x3018, 8) & 0x40) && little_get(ram + 0x700, 8) == 43);
 }
 
 static void loader(Arena *a) {
@@ -1056,6 +1080,48 @@ static void disk_descriptor(u8 *p, u64 address, u32 bytes, u16 flags, u16 next) 
     little_put(p + 12, 2, flags); little_put(p + 14, 2, next);
 }
 
+static bool reject_net_send(void *arg, const u8 *frame, u32 size) {
+    (void)arg;
+    (void)frame;
+    (void)size;
+    die("emu check: invalid virtio-net descriptor reached host send");
+}
+
+static u32 empty_net_receive(void *arg, u8 *frame) {
+    (void)arg;
+    (void)frame;
+    return 0;
+}
+
+static void virtio_net_bounds(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x9000);
+    X86 x;
+    x86_init(&x, ram, 0x9000, 0);
+    Pc pc;
+    pc_init(&pc, &x);
+    pc_attach_net(&pc, reject_net_send, empty_net_receive, 0);
+    u32 value;
+    CHECK(x.out(x.bus, 0xcf8, 4, 0x80000800) == X86_IO_OK);
+    CHECK(x.in(x.bus, 0xcfc, 4, &value) && value == 0x10001af4);
+    CHECK(x.out(x.bus, 0xcf8, 4, 0x80000900) == X86_IO_OK);
+    CHECK(x.in(x.bus, 0xcfc, 4, &value) && value == 0xffffffffu);
+    CHECK(x.out(x.bus, 0xcf8, 4, 0x80000810) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xcfc, 4, 0xffffffffu) == X86_IO_OK);
+    CHECK(x.in(x.bus, 0xcfc, 4, &value) && value == 0xffffffe1u);
+    CHECK(x.out(x.bus, 0xcfc, 4, 0xc001) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xcf8, 4, 0x80000804) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xcfc, 2, 5) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xc004, 4, 1u << 5) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xc008, 4, 1) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xc00e, 2, 1) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xc008, 4, 4) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xc012, 1, 7) == X86_IO_OK);
+    disk_descriptor(ram + 0x4000, 0x8ff0, 24, 0, 0);
+    little_put(ram + 0x5002, 2, 1);
+    CHECK(!pc_net_service(&pc));
+    CHECK(!little_get(ram + 0x6002, 2) && !pc.net.sent);
+}
+
 static void disk_write_register(X86 *x, u32 offset, u32 value) {
     u64 n = value;
     CHECK(x->mmio(x->bus, offset, 4, true, &n));
@@ -1121,7 +1187,8 @@ static void (*const tests[])(Arena *) = {
     debug_exceptions, atomic_pair_faults,
     task_register, user_entry, repeat_bounds, repeat_bulk, string_compare,
     interrupt_wake, timer_pic, apic_interrupts, divide, atomics, segment_base,
-    decoder_bounds, fetch_boundary, page_memo, decoded_coherence, loader, elf_loader, linux_loader, legacy_ports, rtc_vga, readonly_disk,
+    decoder_bounds, fetch_boundary, page_memo, decoded_coherence, large_page_bits, loader, elf_loader,
+    linux_loader, legacy_ports, rtc_vga, readonly_disk, virtio_net_bounds,
 };
 
 static bool run_tests(void *arg, usize begin, usize end, Ctx *ctx) {

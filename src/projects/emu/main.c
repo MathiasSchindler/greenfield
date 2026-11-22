@@ -2,7 +2,7 @@
 #include "platform.h"
 #include "pc.h"
 
-enum { IMAGE_MAX = 64 * MiB, DISK_MAX = 128 * MiB, INPUT_CHUNK = 256 * KiB, MAX_KEYS = 4096 };
+enum { IMAGE_MAX = 64 * MiB, DISK_MAX = 128 * MiB, INPUT_CHUNK = 256 * KiB, MAX_KEYS = 4096, NET_SLICE = 65536 };
 
 typedef struct Image { u8 *data; usize size; } Image;
 
@@ -146,14 +146,16 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     if (argc < 2) die("usage: emu IMAGE [--until HEX_ADDRESS] [--max-steps COUNT]"
         " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]"
         " [--ram-mib COUNT] [--initrd FILE] [--cmdline TEXT] [--until-serial TEXT]"
-        " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE] [--apic]");
+        " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE] [--apic] [--rtc-host]"
+        " [--net-local PORT --net-peer PORT]");
     u64 target, budget = 1000000;
     u64 trace = 0, handoff = 0, handoff_ns = 0;
     const u64 *until = 0;
     const char *input = 0, *keyboard = 0, *initrd_path = 0, *command = 0, *serial_mark = 0, *disk_path = 0;
     usize ram_mib = 0;
+    u16 net_local = 0, net_peer = 0;
     u64 pit_goal = 0;
-    bool have_budget = false, stdin_mode = false, vga = false, timed = false, apic = false;
+    bool have_budget = false, stdin_mode = false, vga = false, timed = false, apic = false, rtc_host = false;
     for (int i = 2; i < argc; i++) {
         if (text_equal(argv[i], "--stdin")) {
             if (stdin_mode || input) die("emu: duplicate --stdin or --serial-input");
@@ -168,6 +170,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if (text_equal(argv[i], "--apic")) {
             if (apic) die("emu: duplicate --apic");
             apic = true;
+            continue;
+        }
+        if (text_equal(argv[i], "--rtc-host")) {
+            if (rtc_host) die("emu: duplicate --rtc-host");
+            rtc_host = true;
             continue;
         }
         if (i + 1 == argc) die("emu: option needs a value");
@@ -191,6 +198,12 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         else if (!initrd_path && text_equal(argv[i], "--initrd")) initrd_path = argv[++i];
         else if (!command && text_equal(argv[i], "--cmdline")) command = argv[++i];
         else if (!disk_path && text_equal(argv[i], "--disk")) disk_path = argv[++i];
+        else if ((!net_local && text_equal(argv[i], "--net-local")) || (!net_peer && text_equal(argv[i], "--net-peer"))) {
+            u16 *port = text_equal(argv[i], "--net-local") ? &net_local : &net_peer;
+            usize value = parse_size(argv[++i], "emu: invalid loopback Ethernet UDP port");
+            if (!value || value > 65535) die("emu: loopback Ethernet UDP port must be 1..65535");
+            *port = (u16)value;
+        }
         else if (!until && !serial_mark && text_equal(argv[i], "--until-serial")) serial_mark = argv[++i];
         else if (!ram_mib && text_equal(argv[i], "--ram-mib")) {
             ram_mib = parse_size(argv[++i], "emu: invalid RAM size");
@@ -205,6 +218,8 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if (!serial_mark_size || serial_mark_size > SERIAL_MARK_MAX) die("emu: serial marker must be 1..128 bytes");
     }
     if (timed && until) die("emu: --time-handoff requires a serial checkpoint or a full run");
+    if ((net_local == 0) != (net_peer == 0) || (net_local && net_local == net_peer))
+        die("emu: --net-local and --net-peer require two distinct UDP ports");
     u64 load_started = timed ? time_ns() : 0;
     Arena *files = arena_create(2 * IMAGE_MAX + MiB, 0);
     if (!files) die("emu: cannot reserve image input arena");
@@ -239,6 +254,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
     Pc pc;
     pc_init(&pc, &cpu);
+    i64 net_socket = -1;
+    if (net_local) pc_attach_udp(&pc, net_local, net_peer, &net_socket);
+    pc.acpi_power = apic;
+    if (rtc_host) {
+        u64 now = platform_unix_seconds();
+        if (now < 946684800) die("emu: --rtc-host requires a host date from 2000 onward");
+        pc.rtc.seed_seconds = now - 946684800;
+    }
     if (disk_path && !pc_attach_disk(&pc, disk.data, disk.size))
         die("emu: read-only disk image must be a multiple of 512 bytes");
     if (is_linux) {
@@ -259,6 +282,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     if (timed) timing("image-load", running_since - load_started);
     for (;;) {
         u64 before = cpu.ticks, limit = trace ? min_size(budget, trace_left) : budget;
+        if (net_local) limit = min_size(limit, NET_SLICE);
         state = x86_run(&cpu, limit, timed && !handed_off ? &handoff : until);
         u64 consumed = cpu.ticks - before;
         budget -= consumed;
@@ -269,8 +293,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 trace_cpu(&cpu, &pc, steps);
                 trace_left = trace;
             }
-            if (state == X86_LIMIT && budget) continue;
         }
+        bool sliced = state == X86_LIMIT && budget;
+        if (net_local && (sliced || state == X86_EVENT || state == X86_HALTED) && !pc_net_service(&pc))
+            die("emu: invalid virtio-net queue or packet");
+        if (sliced) continue;
         if (timed && !handed_off && state == X86_REACHED && cpu.stop == X86_RUNNING) {
             handoff_ns = time_ns();
             timing("guest-to-handoff", handoff_ns - running_since);
@@ -286,15 +313,17 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 pc_raise(&pc, IRQ_KEYBOARD);
             }
             bool serial_ready = pc_irq_unmasked(&pc, IRQ_SERIAL) && (pc.uart.regs[1] & 1);
-            bool advance_timer = pc.delivered[IRQ_PIT] < pit_goal || (is_linux && (!stdin_mode || !serial_ready));
+            bool serial_wait = stdin_mode && serial_ready && !pc.uart.left &&
+                !cpu.irq_pending && !cpu.apic.ready && ((!is_linux && !net_local) || platform_stdin_ready());
+            bool advance_timer = pc.delivered[IRQ_PIT] < pit_goal || (is_linux && !serial_wait);
             u64 next = advance_timer && pc_irq_unmasked(&pc, IRQ_PIT) ? cpu.bus_deadline : USIZE_MAX;
-            if ((!stdin_mode || !serial_ready) && x86_apic_timer_unmasked(&cpu))
+            if (!serial_wait && x86_apic_timer_unmasked(&cpu))
                 next = min_size(next, cpu.apic.timer_at);
             if (!cpu.irq_pending && !cpu.apic.ready && next != USIZE_MAX) {
                 cpu.ticks = next;
                 pc_tick(&pc);
             }
-            if (!cpu.irq_pending && !cpu.apic.ready && stdin_mode) {
+            if (!cpu.irq_pending && !cpu.apic.ready && stdin_mode && (!net_local || serial_wait)) {
                 if (!budget) { state = X86_LIMIT; break; }
                 if (!serial_ready)
                     die("emu: halted without COM1 receive IRQ enabled");
@@ -312,7 +341,10 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         if ((cpu.irq_pending || cpu.apic.ready) && x86_irq_ready(&cpu)) {
             if (!budget) { state = X86_LIMIT; break; }
             if (!pc_deliver(&pc)) { state = cpu.stop; break; }
-        } else if (state == X86_HALTED) break;
+        } else if (state == X86_HALTED) {
+            if (!net_local || !budget || !x86_irq_ready(&cpu)) break;
+            sleep_ns(1000000);
+        }
     }
     bool completed = keys.next == keys.count && !pc.scan_ready && pc.delivered[IRQ_PIT] >= pit_goal;
     bool ok = completed && (!timed || handed_off) && (state == X86_REACHED || (!until && !serial_mark &&
@@ -326,6 +358,12 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         Out stats = {0};
         out_text(&stats, "disk requests="); out_u64(&stats, pc.disk.requests);
         out_text(&stats, " read-bytes="); out_u64(&stats, pc.disk.bytes_read);
+        out_char(&stats, '\n'); out_flush(&stats, 2);
+    }
+    if (net_local) {
+        Out stats = {0};
+        out_text(&stats, "net sent="); out_u64(&stats, pc.net.sent);
+        out_text(&stats, " received="); out_u64(&stats, pc.net.received);
         out_char(&stats, '\n'); out_flush(&stats, 2);
     }
     if (vga) vga_snapshot(&cpu);
@@ -357,6 +395,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     out_text(&o, " retired="); out_u64(&o, cpu.retired);
     if (state == X86_EXITED) {
         out_text(&o, " guest-code="); hex(&o, pc.exit_code);
+        if (pc.acpi_s5) out_text(&o, " acpi-s5");
     } else if (ok) {
         out_text(&o, " rdi="); hex(&o, cpu.gpr[X86_DI]);
         out_text(&o, " rsi="); hex(&o, cpu.gpr[X86_SI]);

@@ -107,6 +107,26 @@ void vm_advise_huge(void *p, usize size) {
 
 typedef struct Timespec { i64 sec, nsec; } Timespec;
 
+bool platform_stdin_ready(void) {
+    for (;;) {
+        struct { i32 fd; short events, returned; } input = {0, 1, 0};
+        Timespec timeout = {0};
+        i64 r = sys6(SYS_PPOLL, (usize)&input, 1, (usize)&timeout, 0, 0, 0);
+        if (r == -4) continue;
+        if (failed(r)) die_os("poll stdin", (u32)-r);
+        if (input.returned & 32) die("poll stdin: invalid descriptor");
+        return r != 0;
+    }
+}
+
+u64 platform_unix_seconds(void) {
+    Timespec t = {-1, -1};
+    i64 r = sys6(SYS_CLOCK, 0, (usize)&t, 0, 0, 0, 0);
+    if (failed(r)) die_os("clock_gettime realtime", (u32)-r);
+    if (r || t.sec < 0) die("invalid host wall clock");
+    return (u64)t.sec;
+}
+
 u64 time_ns(void) {
     Timespec t = {-1, -1};
     i64 r = sys6(SYS_CLOCK, 4, (usize)&t, 0, 0, 0, 0);

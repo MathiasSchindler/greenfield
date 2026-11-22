@@ -1,4 +1,4 @@
-#include "x86.h"
+#include "pc.h"
 
 enum {
     PAGE = 4096, LARGE_PAGE = 2 * MiB, PML4 = 0x1000, PDPT = 0x2000, PD = 0x3000,
@@ -41,8 +41,13 @@ static void acpi_header(u8 *table, const char *signature, u32 length, u8 revisio
 }
 
 void linux_apic_tables(X86 *x) {
-    enum { TABLES = 0x9e000, ROOT = TABLES + 0x40, MADT = TABLES + 0x80 };
+    enum {
+        TABLES = 0x9e000, ROOT = TABLES + 0x40, MADT = TABLES + 0x80,
+        FADT = TABLES + 0x100, DSDT = TABLES + 0x240,
+    };
     u8 *r = x->ram + TABLES, *root = x->ram + ROOT, *madt = x->ram + MADT;
+    u8 *fadt = x->ram + FADT, *dsdt = x->ram + DSDT;
+    static const u8 s5[] = {0x08, '_', 'S', '5', '_', 0x12, 6, 2, 0x0a, ACPI_S5, 0x0a, ACPI_S5};
     memset(r, 0, PAGE);
     memcpy(r, "RSD PTR ", 8);
     memcpy(r + 9, "GRNFLD", 6);
@@ -51,9 +56,10 @@ void linux_apic_tables(X86 *x) {
     little_put(r + 24, 8, ROOT);
     acpi_checksum(r, 20, 8);
     acpi_checksum(r, 36, 32);
-    acpi_header(root, "XSDT", 44, 1);
+    acpi_header(root, "XSDT", 52, 1);
     little_put(root + 36, 8, MADT);
-    acpi_checksum(root, 44, 9);
+    little_put(root + 44, 8, FADT);
+    acpi_checksum(root, 52, 9);
     acpi_header(madt, "APIC", 64, 1);
     little_put(madt + 36, 4, 0xfee00000);
     little_put(madt + 40, 4, 1); // PC/AT-compatible dual PIC.
@@ -63,6 +69,18 @@ void linux_apic_tables(X86 *x) {
     madt[53] = 12;
     little_put(madt + 56, 4, X86_IOAPIC_BASE);
     acpi_checksum(madt, 64, 9);
+    acpi_header(fadt, "FACP", 276, 5);
+    little_put(fadt + 40, 4, DSDT);
+    little_put(fadt + 46, 2, 9); // SCI; the minimal board generates no ACPI runtime events.
+    little_put(fadt + 56, 4, ACPI_PM_EVT);
+    little_put(fadt + 64, 4, ACPI_PM_CTL);
+    fadt[88] = 4;
+    fadt[89] = 2;
+    little_put(fadt + 140, 8, DSDT);
+    acpi_checksum(fadt, 276, 9);
+    acpi_header(dsdt, "DSDT", 36 + sizeof s5, 2);
+    memcpy(dsdt + 36, s5, sizeof s5);
+    acpi_checksum(dsdt, 36 + sizeof s5, 9);
 
     u8 *p = x->ram + PARAMS;
     little_put(p + 0x70, 8, TABLES);

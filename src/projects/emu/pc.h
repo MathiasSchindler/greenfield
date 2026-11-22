@@ -2,7 +2,8 @@
 #define GREENFIELD_EMU_PC_H
 #include "x86.h"
 
-enum { IRQ_PIT = 0, IRQ_KEYBOARD = 1, IRQ_SERIAL = 4, IRQ_DISK = 5 };
+enum { IRQ_PIT = 0, IRQ_KEYBOARD = 1, IRQ_SERIAL = 4, IRQ_DISK = 5, IRQ_NET = 11 };
+enum { ACPI_PM_EVT = 0x600, ACPI_PM_CTL = 0x604, ACPI_S5 = 5 };
 #define PC_DISK_BASE 0xd0000000ull
 enum { SERIAL_MARK_MAX = 128, PIT_HZ = 1193182, LINUX_PIT_SCALE = 128 };
 enum { IOAPIC_PINS = 24 };
@@ -22,7 +23,7 @@ typedef struct Pit2 {
     bool high, latched;
 } Pit2;
 typedef struct Rtc {
-    u64 last_status;
+    u64 last_status, seed_seconds;
     u8 index, bytes[128];
 } Rtc;
 typedef struct Vga {
@@ -39,6 +40,21 @@ typedef struct VirtioDisk {
     bool driver_ro;
     u64 requests, bytes_read;
 } VirtioDisk;
+enum { PC_FRAME_MIN = 14, PC_FRAME_MAX = 1514, PC_NET_PORTS = 32 };
+typedef bool PcNetSend(void *arg, const u8 *frame, u32 size);
+typedef u32 PcNetReceive(void *arg, u8 *frame);
+typedef struct NetQueue { u32 pfn; u16 available, used; } NetQueue;
+typedef struct VirtioNet {
+    PcNetSend *send;
+    PcNetReceive *receive;
+    void *arg;
+    NetQueue queue[2];
+    u16 command, port, selected;
+    u8 status, isr, irq;
+    bool sizing;
+    u32 features;
+    u64 sent, received;
+} VirtioNet;
 typedef struct Pc {
     X86 *cpu;
     Uart uart;
@@ -48,15 +64,16 @@ typedef struct Pc {
     Rtc rtc;
     Vga vga;
     VirtioDisk disk;
+    VirtioNet net;
     u64 redirection[IOAPIC_PINS];
     u32 io_lines, io_remote, io_index, io_id;
     u8 io_vector[IOAPIC_PINS];
     const char *serial_mark;
     usize mark_size, output_size;
     char output_tail[SERIAL_MARK_MAX];
-    u16 fw_select;
+    u16 fw_select, acpi_control, acpi_enable;
     u8 scan_code, pci_mode;
-    bool scan_ready, keyboard_present;
+    bool scan_ready, keyboard_present, acpi_power, acpi_s5;
     u32 fw_offset, exit_code, pci_address, pit_scale;
     u64 delivered[16];
 } Pc;
@@ -68,5 +85,10 @@ void pc_irq_line(Pc *pc, u32 irq, bool asserted);
 void pc_tick(Pc *pc);
 bool pc_deliver(Pc *pc);
 bool pc_attach_disk(Pc *pc, const u8 *image, usize size);
+void pc_attach_net(Pc *pc, PcNetSend *send, PcNetReceive *receive, void *arg);
+void pc_attach_udp(Pc *pc, u16 local, u16 peer, i64 *socket);
+bool pc_net_service(Pc *pc);
+bool pc_net_register(Pc *pc, u32 offset, u32 width, bool write, u32 *value);
+bool pc_pci_config(Pc *pc, u32 byte, u32 width, bool write, u32 *value);
 void pc_serial_input(Pc *pc, const u8 *data, usize size);
 #endif

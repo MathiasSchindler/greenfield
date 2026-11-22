@@ -47,7 +47,7 @@ static u8 rtc_calendar(const Pc *pc, u8 reg, u64 seconds) {
 static u8 rtc_read(Pc *pc) {
     Rtc *rtc = &pc->rtc;
     u8 reg = rtc->index & 0x7f;
-    u64 ticks = pc->cpu->ticks / pc->pit_scale, seconds = ticks / PIT_HZ;
+    u64 ticks = pc->cpu->ticks / pc->pit_scale, seconds = pc->rtc.seed_seconds + ticks / PIT_HZ;
     switch (reg) {
     case RTC_SECONDS: case RTC_MINUTES: case RTC_HOURS: case RTC_WEEKDAY:
     case RTC_DAY: case RTC_MONTH: case RTC_YEAR: case RTC_CENTURY:
@@ -440,6 +440,24 @@ void pc_tick(Pc *pc) {
 
 static X86Io pc_write(void *bus, u16 port, u32 width, u32 value) {
     Pc *pc = bus;
+    if (pc->acpi_power && port >= ACPI_PM_EVT && port <= ACPI_PM_CTL) {
+        if (width == 2 && port == ACPI_PM_CTL) {
+            if (value & 0x2000) {
+                if (((value >> 10) & 7) != ACPI_S5) return X86_IO_MISSING;
+                pc->exit_code = 0x10;
+                pc->acpi_s5 = true;
+                return X86_IO_EXIT;
+            }
+            pc->acpi_control = (u16)value | 1; // SCI_EN: ACPI mode is already enabled at boot.
+            return X86_IO_OK;
+        }
+        if (width == 2 && port == ACPI_PM_EVT) return X86_IO_OK;
+        if ((width == 2 && port == ACPI_PM_EVT + 2) || (width == 4 && port == ACPI_PM_EVT)) {
+            pc->acpi_enable = (u16)(value >> (width == 4 ? 16 : 0));
+            return X86_IO_OK;
+        }
+        return X86_IO_MISSING;
+    }
     if (port == DEBUG_EXIT && width == 4) {
         pc->exit_code = value;
         return X86_IO_EXIT;
@@ -455,7 +473,10 @@ static X86Io pc_write(void *bus, u16 port, u32 width, u32 value) {
     }
     if (port == 0xcfb && width == 1 && value <= 1) { pc->pci_mode = (u8)value; return X86_IO_OK; }
     if (!pc->pci_mode && width == 1 && (port == 0xcf8 || port == 0xcfa)) return X86_IO_OK;
-    if (pci_data_port(port, width)) return X86_IO_OK; // No PCI functions are attached.
+    if (pci_data_port(port, width))
+        return pc_pci_config(pc, port - PCI_DATA, width, true, &value) ? X86_IO_OK : X86_IO_MISSING;
+    if ((pc->net.command & 1) && pc->net.port && port >= pc->net.port && port - pc->net.port < PC_NET_PORTS)
+        return pc_net_register(pc, port - pc->net.port, width, true, &value) ? X86_IO_OK : X86_IO_MISSING;
     if (width == 2 && port == 0x3d4) {
         u32 index = value & 31;
         if (index >= sizeof pc->vga.crtc) return X86_IO_MISSING;
@@ -489,16 +510,23 @@ static X86Io pc_write(void *bus, u16 port, u32 width, u32 value) {
 
 static bool pc_read(void *bus, u16 port, u32 width, u32 *value) {
     Pc *pc = bus;
+    if (pc->acpi_power && port >= ACPI_PM_EVT && port <= ACPI_PM_CTL) {
+        if (width == 2 && port == ACPI_PM_CTL) *value = pc->acpi_control | 1u;
+        else if (width == 2 && port == ACPI_PM_EVT) *value = 0;
+        else if (width == 2 && port == ACPI_PM_EVT + 2) *value = pc->acpi_enable;
+        else if (width == 4 && port == ACPI_PM_EVT) *value = (u32)pc->acpi_enable << 16;
+        else return false;
+        return true;
+    }
     if (port == PCI_ADDRESS && width == 4) {
         *value = pc->pci_address;
         return true;
     }
     if (port == 0xcfb && width == 1) { *value = pc->pci_mode; return true; }
     if (!pc->pci_mode && width == 1 && (port == 0xcf8 || port == 0xcfa)) { *value = 0xff; return true; }
-    if (pci_data_port(port, width)) {
-        *value = width == 4 ? 0xffffffffu : (1u << (width * 8)) - 1;
-        return true;
-    }
+    if (pci_data_port(port, width)) return pc_pci_config(pc, port - PCI_DATA, width, false, value);
+    if ((pc->net.command & 1) && pc->net.port && port >= pc->net.port && port - pc->net.port < PC_NET_PORTS)
+        return pc_net_register(pc, port - pc->net.port, width, false, value);
     if (width != 1) return false;
     if (port >= COM1 && port < COM1 + 8) *value = uart_read(pc, port - COM1);
     else if (absent_uart(port)) *value = 0xff;

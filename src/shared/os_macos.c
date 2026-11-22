@@ -34,6 +34,25 @@ i64 platform_read_stdin(void *buf, usize size) {
     return r;
 }
 
+bool platform_stdin_ready(void) {
+    for (;;) {
+        u32 input[32] = {1};
+        struct { i64 sec; i32 usec; i32 pad; } timeout = {0};
+        i64 r = darwin_call(D_SELECT, 1, (usize)input, 0, 0, (usize)&timeout, 0);
+        if (r == -4) continue;
+        if (r < 0) die_os("select stdin", (u32)-r);
+        return r != 0;
+    }
+}
+
+u64 platform_unix_seconds(void) {
+    struct { i64 sec; i32 usec; i32 pad; } t = {.sec = -1};
+    i64 r = darwin_call(D_GETTIMEOFDAY, (usize)&t, 0, 0, 0, 0, 0);
+    if (r < 0) die_os("gettimeofday", (u32)-r);
+    if (r || t.sec < 0) die("invalid host wall clock");
+    return (u64)t.sec;
+}
+
 void write_all(u32 fd, const void *data, usize size) {
     const u8 *p = data;
     while (size) {

@@ -10,5 +10,7 @@ u32 platform_width(void);
 u64 platform_thread_id(void);
 int platform_random_bytes(u8 *out, usize len);
 i64 platform_read_stdin(void *buf, usize size);
+bool platform_stdin_ready(void);
+u64 platform_unix_seconds(void);
 
 #endif

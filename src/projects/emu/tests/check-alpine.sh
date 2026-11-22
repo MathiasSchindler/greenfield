@@ -17,6 +17,10 @@ if [ "${5-}" = --userspace ] || [ "${5-}" = --qemu-userspace ] || [ "${5-}" = --
 fi
 printf 'Alpine check: extracting the stock initramfs.\n' >&2
 bsdtar -xOf "$iso" boot/initramfs-virt >"$work/initrd"
+if [ "${5-}" = --platform ]; then
+    node "$(dirname "$0")/check-alpine-platform.mjs" "$emu" "$work/kernel" "$work/initrd" "$iso" "$ram"
+    exit
+fi
 if [ "${5-}" = --bench ]; then
     node "$(dirname "$0")/bench.mjs" "$6" "$emu" --alpine "$work/kernel" "$work/initrd" "$ram" "${7-}"
     exit

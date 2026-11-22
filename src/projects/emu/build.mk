@@ -1,11 +1,12 @@
 .PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
-	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check emu-differential-check
+	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
+	emu-alpine-platform-check emu-net-check emu-differential-check
 
 ifeq ($(LTO),0)
 EMU_DIR := src/projects/emu
 EMU_BIN := $(BUILD)/emu
 EMU_TEST := $(BUILD)/emu_check
-EMU_OBJECTS := $(addprefix $(BUILD)/emu_,$(addsuffix .o,x86 pc multiboot multiboot2 linux_boot disk))
+EMU_OBJECTS := $(addprefix $(BUILD)/emu_,$(addsuffix .o,x86 pc multiboot multiboot2 linux_boot disk net net_host))
 EMU_MINI := $(BUILD)/emu_mini_guest.bin
 EMU_BENCH_IMAGE := $(BUILD)/emu_bench_guest.bin
 EMU_BENCH_PAGES := $(BUILD)/emu_bench_pages.bin
@@ -73,6 +74,10 @@ EMU_QEMU ?= qemu-system-x86_64
 emu-differential-check: emu $(EMU_DIFF_IMAGE)
 	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)" "$(EMU_QEMU)"
 
+emu-net-check: emu
+	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
+	node "$(EMU_DIR)/tests/check-net.mjs" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin
+
 EMU_BENCH_RUNS ?= 15
 emu-bench: emu $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES) $(EMU_BENCH_REP)
 	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
@@ -99,11 +104,14 @@ emu-alpine-apic-check: emu $(EMU_SMALL_INITRD)
 		--apic-userspace "$(EMU_SMALL_INITRD)"
 emu-alpine-login-check: emu
 	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" --login
+emu-alpine-platform-check: emu
+	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" --platform
 emu-alpine-bench: emu
 	sh "$(EMU_DIR)/tests/check-alpine.sh" "$(EMU_BIN)" "$(EMU_ALPINE_ISO)" "$(TIMEOUT)" "$(EMU_ALPINE_RAM)" \
 		--bench "$(EMU_ALPINE_RUNS)" $(if $(EMU_BASELINE),"$(EMU_BASELINE)")
 else
 emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
-emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check emu-differential-check:
+emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
+emu-alpine-platform-check emu-net-check emu-differential-check:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif
