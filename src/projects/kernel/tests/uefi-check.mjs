@@ -9,8 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 const [timeout, seconds, cpus, fault, ...qemu] = process.argv.slice(2);
 const duration = Number(seconds);
 assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
-const hub = fault === "1" ? "" : process.env.KERNEL_UEFI_USB_HUB ?? "";
-const iommu = fault === "1" ? "" : process.env.KERNEL_UEFI_XHCI_AMDVI ?? "";
+const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
+const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? "" : "";
 assert(["", "active", "inactive"].includes(iommu));
 assert(["", "1", "empty"].includes(hub), "expected KERNEL_UEFI_USB_HUB=1 or empty");
 if (hub === "1") {
@@ -31,7 +31,7 @@ if (hub === "1") {
 const dir = await mkdtemp("/tmp/greenfield-uefi-");
 const monitor = join(dir, "qmp"), image = join(dir, "screen.ppm"), qtest = join(dir, "qtest");
 const deadline = AbortSignal.timeout(duration * 1000);
-const downstream = fault === "1" ? [] : [
+const downstream = fault !== "0" ? [] : [
     "-device", "usb-mouse,bus=xhci.0,port=1",
     "-device", "pcie-root-port,id=inventory-net,chassis=1,slot=1", "-device", "e1000e,bus=inventory-net",
     "-device", "pcie-root-port,id=inventory-disk,chassis=2,slot=2",
@@ -112,21 +112,27 @@ async function checkConsoleLine(command, text, columns) {
     assert(header, "expected a QEMU PPM screen capture");
     const width = Number(header[1]), height = Number(header[2]);
     const start = output.indexOf("kernel: UEFI GOP console\n");
-    const line = output.indexOf(text, start);
-    assert(start >= 0 && line >= start, text);
+    const line = output.indexOf(`\n${text}`, start) + 1;
+    assert(start >= 0 && line > start, text);
     const rows = Math.floor(height / 12), chars = Math.floor(width / 8);
     const row = Math.min(rows - 1, output.slice(start, line).split("\n").slice(0, -1)
         .reduce((n, value) => n + Math.max(1, Math.ceil(value.length / chars)), 0));
     assert(width >= columns * 8 && height >= (row + 1) * 12 &&
            bytes.length === header[0].length + width * height * 3);
+    const isInk = (x, y) => {
+        const at = header[0].length + (y * width + x) * 3;
+        return bytes[at] === 238 && bytes[at + 1] === 238 && bytes[at + 2] === 238;
+    };
     let ink = 0, paper = 0;
     for (let y = row * 12; y < (row + 1) * 12; y++)
         for (let x = 0; x < columns * 8; x++) {
             const at = header[0].length + (y * width + x) * 3;
-            if (bytes[at] === 238 && bytes[at + 1] === 238 && bytes[at + 2] === 238) ink++;
+            if (isInk(x, y)) ink++;
             if (bytes[at] === 24 && bytes[at + 1] === 24 && bytes[at + 2] === 24) paper++;
         }
     assert(ink > columns * 6 && paper > columns * 40, `${text} was not drawn to GOP`);
+    return column => Array.from({ length: 12 }, (_, y) =>
+        Array.from({ length: 8 }, (_, x) => isInk(column * 8 + x, row * 12 + y)));
 }
 
 async function checkShell(command) {
@@ -167,9 +173,7 @@ async function checkShell(command) {
         assert.match(output, /experimental xHCI DMA preflight passed/);
     }
     assert.match(output, /kernel: USB HID boot keyboard ready\n/);
-    const tsc = /kernel: TSC calibrated to (\d+) kHz using PIT\n/.exec(output);
-    assert(tsc && Number(tsc[1]) >= 950000 && Number(tsc[1]) <= 1050000,
-        "expected the calibrated TCG clock to be within 5% of 1 GHz");
+    assert.match(output, /kernel: TSC calibrated to [1-9]\d* kHz using PIT\n/);
     await checkConsoleLine(command, "greenfield> ", 10);
 
     const key = async (...codes) => {
@@ -191,6 +195,15 @@ async function checkShell(command) {
 
     guest.stdin.write("echo SERIAL\n");
     await waitFor("greenfield> echo SERIAL\nSERIAL\ngreenfield> ");
+    const mixed = "GgPpYy";
+    guest.stdin.write(`echo ${mixed}\n`);
+    await waitFor(`\n${mixed}\ngreenfield> `);
+    const glyph = await checkConsoleLine(command, mixed, mixed.length);
+    for (let column = 0; column < mixed.length; column += 2) {
+        const upper = glyph(column), lower = glyph(column + 1);
+        assert(!upper.slice(9).flat().some(Boolean) && lower.slice(9).flat().some(Boolean),
+            `expected ${mixed[column + 1]} to descend below ${mixed[column]}'s baseline`);
+    }
     const shell = async line => {
         const start = output.length;
         guest.stdin.write(line + "\n");
@@ -204,6 +217,7 @@ async function checkShell(command) {
     const usb = await shell("lsusb");
     if (hub === "1") assert.equal(usb, "Root port 6.2.3: ID 0627:0001 interface=03:01:01 (12 Mb/s)");
     else assert.match(usb, new RegExp(`^Root port ${hub === "empty" ? 7 : 6}: ID 0627:0001 interface=03:01:01 \\((?:12|480) Mb/s\\)$`));
+    // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.
     const started = performance.now();
     assert.equal(await shell("cpuburn 250"), "exit status 10");
     const elapsed = performance.now() - started;
@@ -234,9 +248,32 @@ try {
         await resume("qmp_capabilities");
         await resume("cont");
     }
-    await waitFor(fault === "1" ? "kernel: invalid UEFI memory map\n" : "greenfield> ");
-    assert.match(output, /Greenfield: leaving UEFI boot services\n/);
-    assert.match(output, /kernel: UEFI GOP console\n/);
+    const pageFault = "kernel: page fault address 0x0000000000001000";
+    await waitFor(fault === "1" ? "kernel: invalid UEFI memory map\n" :
+        fault === "trap" ? `${pageFault}\n` : "greenfield> ");
+    const stages = [
+        "Greenfield: UEFI loader entered",
+        "Greenfield: leaving UEFI boot services",
+        "kernel: UEFI GOP console",
+        "kernel: validating UEFI memory map",
+    ];
+    if (fault !== "1") stages.push(
+        "kernel: checking ACPI tables",
+        "kernel: switching to kernel page tables",
+        "kernel: kernel page tables active",
+        "kernel: calibrating TSC against PIT",
+        "kernel: initializing boot CPU and exceptions",
+    );
+    if (fault === "0") stages.push(
+        "kernel: initializing local APIC",
+        "kernel: probing USB keyboard",
+    );
+    let previous = -1;
+    for (const stage of stages) {
+        const index = output.indexOf(`${stage}\n`);
+        assert(index > previous, `missing or out-of-order boot stage: ${stage}`);
+        previous = index;
+    }
     const gop = /kernel: GOP ([1-9]\d*)x([1-9]\d*) stride=([1-9]\d*)\n/.exec(output);
     assert(gop && Number(gop[3]) >= Number(gop[1]));
     if (iommu === "active") {
@@ -250,9 +287,17 @@ try {
         const command = controller(qmp);
         await command("qmp_capabilities");
         if (fault === "1") {
+            assert(!output.includes("kernel: switching to kernel page tables"));
             assert(!output.includes("kernel: x86-64 booted"));
             await checkConsoleLine(command, "kernel: invalid UEFI memory map", 31);
             console.log("PASS: early memory-map rejection visible on GOP before kernel paging");
+        } else if (fault === "trap") {
+            const exception = /^kernel: exception 0x0e at RIP=0x00000000020[0-9a-f]{5} error=0x0000000000000000$/m.exec(output);
+            assert(exception, "expected the page-fault vector, kernel RIP and hardware error code");
+            assert(!output.includes("kernel: initializing local APIC"));
+            await checkConsoleLine(command, exception[0], exception[0].length);
+            await checkConsoleLine(command, pageFault, pageFault.length);
+            console.log("PASS: fatal exception vector, RIP, error code, and fault address visible on GOP");
         } else await checkShell(command);
     }
 } finally {

@@ -69,7 +69,7 @@ _Noreturn void stop(u32 code) {
 #ifdef GREENFIELD_UEFI
     if (efi_booted) xhci_keyboard_stop();
 #endif
-#ifdef UEFI_FAULT_TEST
+#if defined(UEFI_FAULT_TEST) || defined(UEFI_TRAP_TEST)
     if (efi_booted && code == 0x11) for (;;) __asm__ volatile("cli; hlt");
 #endif
 #ifdef GREENFIELD_UEFI
@@ -116,6 +116,11 @@ void console_byte(u8 byte) {
 
 void serial_text(const char *text) {
     while (*text) console_byte((u8)*text++);
+}
+
+static void console_hex(u64 value, u32 width) {
+    static const char digits[] = "0123456789abcdef";
+    while (width) console_byte((u8)digits[(value >> (--width * 4)) & 15u]);
 }
 
 #ifdef BOOT_TIMING
@@ -203,11 +208,6 @@ static void uefi_framebuffer(const UefiBoot *boot) {
         if (i % 512 == 0) fb_pd[i / 512] = (u64)&fb_pt[i] | PTE_WRITE | PTE_PRESENT;
         fb_pt[i] = (physical + i * PAGE) | PTE_PRESENT | PTE_WRITE | PTE_NX | PTE_UNCACHED;
     }
-}
-
-static void console_hex(u64 value, u32 width) {
-    static const char digits[] = "0123456789abcdef";
-    while (width) console_byte((u8)digits[(value >> (--width * 4)) & 15u]);
 }
 
 static void console_decimal(u32 value) {
@@ -455,6 +455,12 @@ static void wrmsr(u32 reg, u64 value) {
     __asm__ volatile("wrmsr" :: "c"(reg), "a"((u32)value), "d"((u32)(value >> 32)) : "memory");
 }
 
+static u64 rdmsr(u32 reg) {
+    u32 lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(reg));
+    return (u64)hi << 32 | lo;
+}
+
 static void cpu_init(Cpu *cpu) {
     cpu->self = cpu;
     traps_init(cpu);
@@ -463,7 +469,8 @@ static void cpu_init(Cpu *cpu) {
     wrmsr(0xc0000081, 8ull << 32);
     wrmsr(0xc0000082, (u64)syscall_entry);
     wrmsr(0xc0000084, 0x44700);  /* Clear AC, NT, DF, IF and TF on entry. */
-    wrmsr(0xc0000080, 0x901);    /* Long mode, NX and SYSCALL enable. */
+    /* The entry code has enabled long mode and NX. Preserve firmware EFER bits. */
+    wrmsr(0xc0000080, rdmsr(0xc0000080) | 1);
 }
 
 static u32 qemu_cpu_count(void) {
@@ -480,11 +487,9 @@ static u32 lapic_id(void) {
 }
 
 static void lapic_enable(void) {
-    u32 lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1bu));
-    u64 base = (u64)hi << 32 | lo;
-    if ((base & PTE_ADDR) != LAPIC_BASE || (lo & (1u << 10))) panic("expected QEMU xAPIC");
-    if (!(lo & (1u << 11))) wrmsr(0x1b, base | (1u << 11));
+    u64 base = rdmsr(0x1b);
+    if ((base & PTE_ADDR) != LAPIC_BASE || (base & (1u << 10))) panic("unsupported local APIC mode or base");
+    if (!(base & (1u << 11))) wrmsr(0x1b, base | (1u << 11));
     *lapic_reg(0x80) = 0;
     *lapic_reg(0xf0) = (1u << 8) | LAPIC_SPURIOUS;
 }
@@ -683,16 +688,25 @@ _Noreturn void exit_secondary(Cpu *cpu, u32 status) {
     ap_resume(cpu);
 }
 
-_Noreturn void kernel_trap(u32 vector) {
-    static const char hex[] = "0123456789abcdef";
+_Noreturn void kernel_trap(const TrapFrame *frame) {
+    u64 address = 0;
+    if (frame->vector == 14) __asm__ volatile("mov %%cr2, %0" : "=r"(address));
     serial_text("kernel: exception 0x");
-    serial_byte((u8)hex[(vector >> 4) & 15]);
-    serial_byte((u8)hex[vector & 15]);
+    console_hex(frame->vector, 2);
+    serial_text(" at RIP=0x");
+    console_hex(frame->ip, 16);
+    serial_text(" error=0x");
+    console_hex(frame->error, 16);
+    if (frame->vector == 14) {
+        serial_text("\nkernel: page fault address 0x");
+        console_hex(address, 16);
+    }
     console_byte('\n');
     stop(0x11);
 }
 
-SysFrame *kernel_user_fault(u32 vector, Cpu *cpu) {
+SysFrame *kernel_user_fault(const TrapFrame *frame, Cpu *cpu) {
+    u32 vector = (u32)frame->vector;
     switch (vector) {
     case 0: case 1: case 3: case 4: case 5: case 6: case 7:
     case 10: case 11: case 12: case 13: case 14: case 16: case 17:
@@ -700,7 +714,7 @@ SysFrame *kernel_user_fault(u32 vector, Cpu *cpu) {
         if (cpu->current) return process_exit_status(cpu, BOOT_FAULT_BASE + vector);
         break;
     }
-    kernel_trap(vector);
+    kernel_trap(frame);
 }
 
 SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
@@ -857,11 +871,24 @@ static _Noreturn void kernel_start(void) {
     boot_cpu.syscall_stack = (usize)__kernel_stack_top;
     boot_cpu.trap_stack = (usize)__trap_stack_top;
     boot_cpu.chain = &boot_chain;
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) serial_text("kernel: initializing boot CPU and exceptions\n");
+#endif
     cpu_init(&boot_cpu);
+#ifdef UEFI_TRAP_TEST
+    /* UEFI leaves the page at 4 KiB unmapped once the kernel owns CR3. */
+    __asm__ volatile("mov (%0), %%rax" :: "r"((usize)PAGE) : "rax", "memory");
+#endif
     pic_init();
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) serial_text("kernel: initializing local APIC\n");
+#endif
     smp_start();
 #ifdef GREENFIELD_UEFI
-    if (efi_booted) uefi_keyboard_init();
+    if (efi_booted) {
+        serial_text("kernel: probing USB keyboard\n");
+        uefi_keyboard_init();
+    }
 #endif
     boot_mark(BOOT_CPU_READY);
     check_page_reuse();
@@ -901,6 +928,7 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     serial_text(" stride=");
     console_decimal(boot->pitch);
     console_byte('\n');
+    serial_text("kernel: validating UEFI memory map\n");
 #ifdef UEFI_FAULT_TEST
     UefiBoot broken = *boot;
     broken.map_size = 0;
@@ -918,10 +946,12 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     console_hex(ram.end, 16);
     serial_text(")\n");
     AcpiInfo *info = &uefi_devices;
-    bool acpi_ok = acpi_discover(boot, info);
+    serial_text("kernel: checking ACPI tables\n");
+    if (!acpi_discover(boot, info)) panic("invalid or unsupported ACPI tables");
+    serial_text("kernel: switching to kernel page tables\n");
     paging_init();
     framebuffer_rebind((volatile u32 *)(FB_VIRTUAL + offset));
-    if (!acpi_ok) panic("invalid or unsupported ACPI tables");
+    serial_text("kernel: kernel page tables active\n");
     serial_text("kernel: ACPI MADT CPUs=0x");
     console_hex(info->cpus, 8);
     serial_text(" IOAPICs=0x");
@@ -931,6 +961,7 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
                 info->ivrs_present ? "kernel: ACPI IVRS invalid; DMA remapping not configured\n" :
                 "kernel: ACPI IVRS not found\n");
     uefi_pci_init(&info->ecam);
+    serial_text("kernel: calibrating TSC against PIT\n");
     uefi_clock_init();
     kernel_start();
 }

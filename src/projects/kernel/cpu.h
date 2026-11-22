@@ -16,6 +16,12 @@ typedef struct SysFrame {
 _Static_assert(sizeof(SysFrame) == 160 && __builtin_offsetof(SysFrame, ip) == 120,
                "syscall frame layout");
 
+/* The vector and error code followed by the hardware return frame in entry.S. */
+typedef struct TrapFrame {
+    u64 vector, error, ip, cs;
+} TrapFrame;
+_Static_assert(__builtin_offsetof(TrapFrame, cs) == 24, "exception frame layout");
+
 typedef struct __attribute__((packed)) Tss {
     u32 reserved0;
     u64 rsp[3], reserved1, ist[7], reserved2;

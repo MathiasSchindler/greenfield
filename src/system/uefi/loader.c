@@ -13,9 +13,13 @@ typedef struct BootServices {
     Status (*allocate_pages)(u32 policy, u32 type, usize pages, u64 *address);
     Status (*free_pages)(u64 address, usize pages);
     Status (*get_memory_map)(usize *size, void *map, usize *key, usize *stride, u32 *version);
-    void *before_exit[21];
+    void *before_handle[11];
+    Status (*handle_protocol)(Handle handle, const Guid *guid, void **interface);
+    void *before_exit[9];
     Status (*exit_boot_services)(Handle image, usize key);
-    void *before_locate[10];
+    void *next_monotonic_count;
+    Status (*stall)(usize microseconds);
+    void *before_locate[8];
     Status (*locate_protocol)(const Guid *guid, void *registration, void **interface);
 } BootServices;
 
@@ -58,12 +62,15 @@ typedef struct Graphics {
     const GraphicsMode *mode;
 } Graphics;
 
-_Static_assert(__builtin_offsetof(BootServices, exit_boot_services) == 232 &&
+_Static_assert(__builtin_offsetof(BootServices, handle_protocol) == 152 &&
+               __builtin_offsetof(BootServices, exit_boot_services) == 232 &&
+               __builtin_offsetof(BootServices, stall) == 248 &&
                __builtin_offsetof(BootServices, locate_protocol) == 320 &&
                __builtin_offsetof(SystemTable, boot) == 96, "x64 UEFI table layout");
 
 typedef void (__attribute__((sysv_abi)) *KernelEntry)(const UefiBoot *);
-extern const u8 payload[], payload_end[];
+extern const u8 *const payload_base;
+extern const usize payload_size;
 static UefiBoot handoff;
 static _Alignas(8) u8 memory_map[64 * 1024];
 
@@ -85,28 +92,29 @@ static void report(SystemTable *st, const u16 *message) {
 
 static Status fail(SystemTable *st, const u16 *message) {
     report(st, message);
+    if (st->output) (void)st->boot->stall(5000000);
     return (1ull << 63) | 1;
 }
 
-static _Noreturn void handoff_failed(const char *message) {
-    /* Boot services can be partially shut down; write directly to GOP memory. */
-    framebuffer_init((volatile u32 *)(usize)handoff.framebuffer, handoff.width, handoff.height, handoff.pitch);
+static void screen_text(const char *message) {
     for (; *message; message++) framebuffer_byte((u8)*message);
+}
+
+static _Noreturn void boot_failed(const char *message, Status status) {
+    screen_text(message);
+    if (status) {
+        static const char digits[] = "0123456789abcdef";
+        screen_text(" (EFI status 0x");
+        for (u32 i = 0; i < 16; i++) framebuffer_byte((u8)digits[(status >> (60 - 4 * i)) & 15]);
+        framebuffer_byte(')');
+    }
+    framebuffer_byte('\n');
     for (;;) __asm__ volatile("cli; hlt");
 }
 
-static void report_number(SystemTable *st, u64 value) {
-    static const u16 digits[] = L"0123456789abcdef";
-    u16 text[19];
-    for (u32 i = 0; i < 16; i++) text[i] = digits[(value >> (60 - 4 * i)) & 15];
-    text[16] = '\r';
-    text[17] = '\n';
-    text[18] = 0;
-    report(st, text);
-}
-
 static KernelEntry load_kernel(BootServices *bs, Status *allocation) {
-    usize size = (usize)payload_end - (usize)payload;
+    const u8 *payload = payload_base;
+    usize size = payload_size;
     if (size < 64 || read_le(payload, 7) != 0x010102464c457full ||
         read_le(payload + 16, 8) != 0x00000001003e0002ull ||
         read_le(payload + 52, 2) != 64 || read_le(payload + 54, 2) != 56)
@@ -155,12 +163,10 @@ Status efi_main(Handle image, SystemTable *st) {
     static const Guid acpi = {0x8868e871, 0xe4f1, 0x11d3, {0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81}};
     static const Guid gop = {0x9042a9de, 0x23dc, 0x4a38, {0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
     BootServices *bs = st->boot;
-    for (usize i = 0; i < st->count; i++)
-        if (guid_equal(&st->tables[i].guid, &acpi)) handoff.rsdp = (usize)st->tables[i].table;
-    if (!handoff.rsdp) return fail(st, L"Greenfield: ACPI 2 RSDP unavailable\r\n");
-
-    void *protocol;
-    if (bs->locate_protocol(&gop, 0, &protocol))
+    report(st, L"Greenfield: UEFI loader entered\r\n");
+    void *protocol = 0;
+    if ((!st->output_handle || bs->handle_protocol(st->output_handle, &gop, &protocol) || !protocol) &&
+        (bs->locate_protocol(&gop, 0, &protocol) || !protocol))
         return fail(st, L"Greenfield: graphics output protocol unavailable\r\n");
     const GraphicsMode *mode = ((const Graphics *)protocol)->mode;
     if (!mode || !mode->info || mode->info_size < sizeof *mode->info ||
@@ -178,33 +184,41 @@ Status efi_main(Handle image, SystemTable *st) {
     handoff.height = mode->info->height;
     handoff.pitch = mode->info->pitch;
     handoff.pixel_format = mode->info->format;
+    framebuffer_init((volatile u32 *)(usize)handoff.framebuffer, handoff.width, handoff.height, handoff.pitch);
+    screen_text("Greenfield: UEFI loader entered\nGreenfield: GOP ready; checking ACPI root\n");
 
+    for (usize i = 0; i < st->count; i++)
+        if (guid_equal(&st->tables[i].guid, &acpi)) handoff.rsdp = (usize)st->tables[i].table;
+    if (!handoff.rsdp) boot_failed("Greenfield: ACPI 2 RSDP unavailable", 0);
+
+    screen_text("Greenfield: loading kernel at 32 MiB\n");
     Status allocation = 0;
     KernelEntry entry = load_kernel(bs, &allocation);
-    if (!entry) {
-        if (allocation) {
-            report(st, L"Greenfield: AllocatePages status 0x");
-            report_number(st, allocation);
-        }
-        return fail(st, allocation ? L"Greenfield: kernel load address unavailable\r\n" :
-                                     L"Greenfield: invalid embedded kernel ELF\r\n");
-    }
+    if (!entry)
+        boot_failed(allocation ? "Greenfield: kernel load address unavailable" :
+                                 "Greenfield: invalid embedded kernel ELF", allocation);
+
     report(st, L"Greenfield: leaving UEFI boot services\r\n");
+    screen_text("Greenfield: leaving UEFI boot services\n");
     handoff.map = memory_map;
-    for (u32 attempt = 0; attempt < 4; attempt++) {
+    for (u32 attempt = 1;; attempt++) {
         usize key, stride, size = sizeof memory_map;
         u32 version;
         Status status = bs->get_memory_map(&size, memory_map, &key, &stride, &version);
-        if (status || version != 1 || stride < sizeof(UefiMemory) || size > sizeof memory_map ||
-            size % stride) handoff_failed("Greenfield: invalid UEFI memory map");
+        if (status) boot_failed("Greenfield: GetMemoryMap failed", status);
+        if (version != 1 || stride < sizeof(UefiMemory) || stride % _Alignof(UefiMemory) ||
+            !size || size > sizeof memory_map || size % stride)
+            boot_failed("Greenfield: invalid UEFI memory map", 0);
         handoff.map_size = size;
         handoff.descriptor_size = stride;
         status = bs->exit_boot_services(image, key);
         if (!status) {
+            screen_text("Greenfield: boot services exited; entering kernel\n");
             entry(&handoff);
-            handoff_failed("Greenfield: kernel entry returned");
+            boot_failed("Greenfield: kernel entry returned", 0);
         }
-        if (status != ((1ull << 63) | 2)) break; /* Stale map key. */
+        /* Retry only for a stale map key. */
+        if (status != ((1ull << 63) | 2) || attempt == 4)
+            boot_failed("Greenfield: ExitBootServices failed", status);
     }
-    handoff_failed("Greenfield: ExitBootServices failed");
 }

@@ -295,7 +295,7 @@ trap_\n:
 .endr
 trap_common:
     cld
-    mov (%rsp), %edi
+    mov %rsp, %rdi
     testb $3, 24(%rsp)
     jnz .Luser_fault
     and $-16, %rsp

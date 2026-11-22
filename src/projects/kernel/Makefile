@@ -36,11 +36,11 @@ endif
 ifeq ($(KERNEL_BOOT),uefi)
 EFI_DIR ?= $(dir $(shell command -v "$(QEMU)"))../share/qemu
 KERNEL_UEFI_FAULT ?= 0
-ifeq ($(filter 0 1,$(KERNEL_UEFI_FAULT)),)
-$(error KERNEL_UEFI_FAULT must be 0 or 1)
+ifeq ($(filter 0 1 trap,$(KERNEL_UEFI_FAULT)),)
+$(error KERNEL_UEFI_FAULT must be 0, 1 or trap)
 endif
 ifneq ($(words $(KERNEL_UEFI_FAULT)),1)
-$(error KERNEL_UEFI_FAULT must be a single number)
+$(error KERNEL_UEFI_FAULT must have a single value)
 endif
 else ifneq ($(KERNEL_BOOT),multiboot)
 $(error KERNEL_BOOT must be multiboot or uefi)
@@ -53,7 +53,7 @@ $(error KERNEL_CPUS must be a single number)
 endif
 
 ROOT := ../../..
-BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
+BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
@@ -63,6 +63,7 @@ ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
 OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o)
 KERNEL_FLAGS := -DGREENFIELD_UEFI $(if $(filter 1,$(KERNEL_UEFI_FAULT)),-DUEFI_FAULT_TEST)
+KERNEL_FLAGS += $(if $(filter trap,$(KERNEL_UEFI_FAULT)),-DUEFI_TRAP_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),-DUEFI_LENOVO_XHCI)
 KERNEL_LINK := --defsym=kernel_load_base=0x2000000 -e uefi_entry
 QEMU_BOOT := sh uefi-qemu.sh "$(EFI_DIR)" "$(BUILD)/esp" "$(QEMU)"
