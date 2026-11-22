@@ -1,0 +1,78 @@
+#include "kernel_boot.h"
+
+static volatile u64 initialized = 27;
+static volatile u64 zeroed;
+
+_Noreturn void probe_fail(const char *stage, usize size) {
+    BOOT_WARN("probe: FAIL ");
+    boot_call(BOOT_ERROR, (usize)stage, size);
+    BOOT_WARN("\n");
+    boot_exit(1);
+}
+
+#define FAIL(stage) probe_fail(stage, sizeof(stage) - 1)
+
+static _Noreturn void probe_fault(void) {
+    i64 base = boot_call(BOOT_VM_RESERVE, 0, 2 * VM_GRANULE);
+    if (base <= 0) FAIL("fault/reserve");
+    usize start = (usize)base;
+    if (boot_call(BOOT_VM_COMMIT, start, 2 * VM_GRANULE)) FAIL("fault/commit");
+    volatile u8 *live = (volatile u8 *)start;
+    volatile u8 *page = (volatile u8 *)(start + VM_GRANULE);
+    *live = 42;
+    *page = 42;
+    if (boot_call(BOOT_VM_DECOMMIT, (usize)page, VM_GRANULE)) FAIL("fault/decommit");
+    BOOT_WARN("probe: expecting a page fault on decommitted memory\n");
+    (void)*page;
+    FAIL("fault/read-did-not-fault");
+}
+
+static void probe_vm(void) {
+    enum { COMMITTED = 32 * MiB, RESERVED = COMMITTED + VM_GRANULE };
+    i64 base = boot_call(BOOT_VM_RESERVE, 0, RESERVED);
+    if (base <= 0) FAIL("vm/reserve");
+    usize start = (usize)base;
+    if (boot_call(BOOT_VM_COMMIT, start, COMMITTED)) FAIL("vm/commit");
+    volatile u8 *last = (volatile u8 *)(start + COMMITTED - 1);
+    *last = 42;
+    usize tail = start + COMMITTED - VM_GRANULE;
+    if (boot_call(BOOT_VM_DECOMMIT, tail, VM_GRANULE)) FAIL("vm/decommit");
+    if (boot_call(BOOT_VM_COMMIT, tail, VM_GRANULE)) FAIL("vm/recommit");
+    if (*last) FAIL("vm/recommit-zero");
+    if (boot_call(BOOT_VM_RELEASE, start, RESERVED)) FAIL("vm/release");
+}
+
+static void report_cpu(u32 cpu) {
+    static char message[sizeof("probe: hello from ring 3 on CPU ") + 10] =
+        "probe: hello from ring 3 on CPU ";
+    char digits[10];
+    usize n = 0, end = sizeof("probe: hello from ring 3 on CPU ") - 1;
+    do { digits[n++] = (char)('0' + cpu % 10); } while (cpu /= 10);
+    while (n) message[end++] = digits[--n];
+    message[end++] = '\n';
+    if (boot_call(BOOT_WRITE, (usize)message, end) != (i64)end) FAIL("syscall/write");
+}
+
+_Noreturn void probe_main(const BootArgs *args) {
+    if (args->count != 1) {
+        const char *mode = args->word[1];
+        if (args->count == 2 && mode[0] == 'f' && mode[1] == 'a' && mode[2] == 'u' &&
+            mode[3] == 'l' && mode[4] == 't' && !mode[5]) probe_fault();
+        BOOT_WARN("usage: probe [fault]\n");
+        boot_exit(1);
+    }
+
+    if (initialized != 27) FAIL("startup/data");
+    if (zeroed) FAIL("startup/bss");
+    initialized = 8;
+    zeroed = 9;
+    probe_vm();
+
+    if (boot_call(BOOT_WRITE, 0, 1) != BOOT_INVALID) FAIL("syscall/write-null");
+    if (boot_call(BOOT_SHUTDOWN, 0, 0) != BOOT_INVALID) FAIL("syscall/shutdown-permission");
+    if (boot_call(BOOT_RUN, (usize)"probe", 5) != BOOT_INVALID) FAIL("syscall/run-arguments");
+    i64 cpu = boot_call(BOOT_CPU_ID, 0, 0);
+    if (cpu < 0 || (u64)cpu > (u32)-1) FAIL("syscall/cpu-id");
+    report_cpu((u32)cpu);
+    boot_exit(7);
+}

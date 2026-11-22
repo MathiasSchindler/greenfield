@@ -188,9 +188,14 @@ reimplementations. Their sources are in [`src/userland`](../../userland).
 
 ### Using the shell
 
-At the `greenfield>` prompt, use `help`, `probe` (prints a greeting and
-exits with status 7), or `shutdown` to power off the guest only. `exit`
-returns from the shell to init, which currently also ends the guest. The
+At the `greenfield>` prompt, use `help`, `probe`, or `shutdown` to power
+off the guest only. `probe` checks ring-3 startup, virtual memory, and
+system calls. It prints the logical CPU ID and exits with status 7 on
+success, or prints `probe: FAIL <stage>` and exits with status 1.
+`probe fault` deliberately reads a decommitted page. The expected
+result is `exit status 142` (128 + page-fault vector 14), followed by a
+usable shell. Exiting the guest checks that no pages were leaked.
+`exit` returns from the shell to init, which currently also ends the guest. The
 shell supports arguments, single and double quotes, and `>` to create or
 truncate a file from command output. It does not support pipelines,
 expansion, append redirection, or input redirection.

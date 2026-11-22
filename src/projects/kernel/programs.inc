@@ -1,7 +1,7 @@
 /* Name, build rule (special/tool/net), launch roles and privileges. */
 program init,       special, IMAGE_INITIAL
 program shell,      special, IMAGE_INIT_CHILD
-program probe,      special, IMAGE_NO_ARGS | IMAGE_AP
+program probe,      special, IMAGE_AP
 program netprobe,   special, IMAGE_NET
 program shutdown,   special, IMAGE_NO_ARGS | IMAGE_SHUTDOWN
 #ifdef GREENFIELD_GND

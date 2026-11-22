@@ -260,13 +260,13 @@ $(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/shared/bas
 $(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/probe.user.o: tests/probe.S $(BOOT_HEADER) Makefile | $(BUILD)
-	$(CC) $(TARGET) -I$(ROOT)/src/shared -c $< -o $@
+$(BUILD)/probe_start.user.o: tests/probe.S Makefile | $(BUILD)
+	$(CC) $(TARGET) -c $< -o $@
 
 $(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/memprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+$(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
@@ -274,6 +274,9 @@ $(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h
 
 $(BUILD)/%.user.elf: $(BUILD)/%.user.o user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined -z max-page-size=4096 -T user.ld $< -o $@
+
+$(BUILD)/probe.user.elf: $(BUILD)/probe_start.user.o $(BUILD)/probe.user.o user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@
 
 $(BUILD)/queryprobe.user.elf: $(BUILD)/queryprobe.user.o $(BUILD)/guest/arch.o user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@

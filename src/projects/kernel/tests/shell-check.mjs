@@ -142,6 +142,15 @@ await check(files.map(([line]) => line + "\n"), [
     ...boot, ...files.flatMap(([line, ...output]) => [prompt + line, ...output]),
 ]);
 await check(exitCommands, exitTranscript);
+await check(["meminfo\n", "probe fault\n", "meminfo\n", "probe\n", "probe invalid\n", "exit\n"], output => {
+    const memory = [...output.matchAll(/^MemFree: (\d+) KiB$/gm)];
+    assert.equal(memory.length, 2);
+    assert.equal(memory[0][1], memory[1][1], "probe fault leaked committed pages");
+    assert.match(output, /^greenfield> probe fault\nprobe: expecting a page fault on decommitted memory\nexit status 142\ngreenfield> meminfo$/m);
+    assert(output.includes(`greenfield> probe\nprobe: hello from ring 3 on CPU ${probeCpu(1)}\nexit status 7\n`));
+    assert.match(output, /^greenfield> probe invalid\nusage: probe \[fault\]\nexit status 1$/m);
+    assert.match(output, /all allocated pages reclaimed/);
+});
 await check(jobTable.map(([line]) => line + "\n"), [
     ...boot, ...jobTable.flatMap(([line, ...output]) => [prompt + line, ...output]),
 ]);
@@ -157,7 +166,7 @@ await check(["lspci\n", "lsusb\n", "meminfo\n", "cpuinfo\n", "lspci extra\n", "e
 });
 const lowMemoryQemu = [...qemu];
 lowMemoryQemu[lowMemoryQemu.indexOf("-m") + 1] = "2560K";
-await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "exit\n"], [
+await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "probe\n", "exit\n"], [
     ...boot,
     prompt + "echo keep > saved",
     prompt + "docs > saved",
@@ -166,10 +175,14 @@ await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "
     "cannot run command: out of physical memory",
     prompt + "cat saved",
     "keep",
+    prompt + "probe",
+    "probe: FAIL vm/commit",
+    "exit status 1",
     prompt + "exit",
     "init: shell exited",
     "kernel: init exited 0; all allocated pages reclaimed",
 ], lowMemoryQemu);
 console.log("PASS: userland commands, RAM filesystem, non-persistence, and guest shutdown");
+console.log("PASS: probe page fault isolated to userland with no memory leak, and commit failure named");
 console.log("PASS: multiple jobs, selected and oldest waits, capacity, and task record reuse");
 console.log("PASS: failed launches under physical memory pressure reclaimed pages and kept redirection targets intact");

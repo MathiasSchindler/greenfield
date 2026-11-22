@@ -38,6 +38,7 @@ until_symbol start_program "$args" 1 kernel_root \
 
 status=0
 result=$("$timeout" 10 "$emu" "$build/kernel.bin" --max-steps 12000000 --serial-input 'echo emulator-ok
+probe fault
 probe
 exit
 ' 2>&1) || status=$?
@@ -46,11 +47,35 @@ printf '%s\n' "$transcript"
 if [ "$status" -ne 0 ] ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'greenfield> echo emulator-ok' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'emulator-ok' ||
-    ! printf '%s\n' "$transcript" | grep -Fxq 'probe: hello from ring 3 on CPU 0' ||
-    ! printf '%s\n' "$transcript" | grep -Fxq 'exit status 7' ||
+    ! printf '%s\n' "$transcript" | awk '
+        /^greenfield> probe fault$/ { stage = 1; next }
+        stage == 1 && /^probe: expecting a page fault on decommitted memory$/ { stage = 2; next }
+        stage == 2 && /^exit status 142$/ { stage = 3; next }
+        stage == 3 && /^greenfield> probe$/ { stage = 4; next }
+        stage == 4 && /^probe: hello from ring 3 on CPU 0$/ { stage = 5; next }
+        stage == 5 && /^exit status 7$/ { stage = 6; next }
+        stage > 0 && stage < 6 { stage = 0 }
+        END { exit stage != 6 }
+    ' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'kernel: init exited 0; all allocated pages reclaimed' ||
     ! printf '%s\n' "$transcript" | grep -Eq '^exited .* guest-code=0x10$'; then
     echo 'emu boot check: expected shell commands, the user probe, and clean guest exit' >&2
     exit 1
 fi
-echo 'PASS: guest CPU setup, shell commands, user VM probe, and clean guest exit'
+echo 'PASS: guest CPU setup, shell commands, user fault isolation and VM probe, and clean guest exit'
+
+status=0
+result=$("$timeout" 10 "$emu" "$build/kernel.bin" --ram-mib 16 --max-steps 12000000 \
+    --serial-input 'probe
+exit
+' 2>&1) || status=$?
+transcript=$(printf '%s\n' "$result" | tr -d '\r')
+printf '%s\n' "$transcript"
+if [ "$status" -ne 0 ] ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'probe: FAIL vm/commit' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'exit status 1' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'kernel: init exited 0; all allocated pages reclaimed'; then
+    echo 'emu boot check: expected a named probe failure and clean exit under memory pressure' >&2
+    exit 1
+fi
+echo 'PASS: probe named its commit failure under memory pressure'
