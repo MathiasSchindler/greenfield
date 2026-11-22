@@ -285,8 +285,9 @@ static bool mem_write(X86 *x, u64 address, u32 size, u64 value) {
 
 typedef struct Decode {
     X86 *x;
+    X86Decoded *cached;
     u64 next, fetch_physical;
-    u32 length, fetch_left;
+    u32 length, fetch_left, extra_steps;
     u8 rex, segment, rep;
     bool op16, addr32, lock, repeat;
 } Decode;
@@ -327,7 +328,7 @@ static u64 take(Decode *d, u32 size) {
     return value;
 }
 
-static inline u8 take_byte(Decode *d) {
+static inline __attribute__((always_inline)) u8 take_byte(Decode *d) {
     if (d->fetch_left && d->length < 15 && d->x->stop == X86_RUNNING) {
         d->next++;
         d->length++;
@@ -389,27 +390,59 @@ static void write_reg(const Decode *d, u32 reg, u32 size, u64 value) {
 
 typedef struct Operand { u64 address; u32 reg; bool is_reg, ip_relative; } Operand;
 typedef struct ModRM { Operand operand; u32 reg, group; } ModRM;
+enum { NO_REG = 16, FORM_REG = 1, FORM_IP = 2 };
 
 static Operand reg_operand(u32 reg) { return (Operand){.reg = reg, .is_reg = true}; }
 
 static ModRM modrm(Decode *d) {
+    if (d->cached && d->cached->form.length && d->cached->form.at == d->length) {
+        const X86AddressForm *f = &d->cached->form;
+        d->length += f->length;
+        d->next += f->length;
+        d->fetch_left -= f->length;
+        d->fetch_physical += f->length;
+#ifdef RT_DIAGNOSTICS
+        d->x->address_hits++;
+#endif
+        if (f->flags & FORM_REG) return (ModRM){reg_operand(f->base), f->reg, f->group};
+        u64 address = (u64)(i64)f->displacement;
+        if (f->base != NO_REG) address += d->x->gpr[f->base];
+        if (f->index != NO_REG) address += d->x->gpr[f->index] << f->shift;
+        return (ModRM){{.address = address, .ip_relative = (f->flags & FORM_IP) != 0}, f->reg, f->group};
+    }
+    u32 at = d->length;
     u8 m = take_byte(d);
     u32 mod = m >> 6, rm = m & 7, group = (m >> 3) & 7, r = group + ((d->rex & 4) ? 8u : 0u);
     u32 base = rm + ((d->rex & 1) ? 8u : 0u);
-    if (mod == 3) return (ModRM){reg_operand(base), r, group};
+    if (mod == 3) {
+        if (d->cached && d->length <= 8 && d->x->stop == X86_RUNNING)
+            d->cached->form = (X86AddressForm){.base = (u8)base, .reg = (u8)r, .group = (u8)group,
+                .flags = FORM_REG, .at = (u8)at, .length = 1};
+        return (ModRM){reg_operand(base), r, group};
+    }
     Operand op = {0};
+    u32 index = NO_REG, shift = 0;
     bool disp32 = mod == 0 && rm == 5;
     if (rm == 4) {
         u8 sib = take_byte(d);
-        u32 index = (sib >> 3) & 7;
-        if (index != 4 || (d->rex & 2))
-            op.address = d->x->gpr[index + ((d->rex & 2) ? 8u : 0u)] << (sib >> 6);
+        u32 raw_index = (sib >> 3) & 7;
+        if (raw_index != 4 || (d->rex & 2)) {
+            index = raw_index + ((d->rex & 2) ? 8u : 0u);
+            shift = sib >> 6;
+            op.address = d->x->gpr[index] << shift;
+        }
         disp32 = mod == 0 && (sib & 7) == 5;
         base = (sib & 7) + ((d->rex & 1) ? 8u : 0u);
     } else if (disp32 && d->x->mode64) op.ip_relative = true;
     if (!disp32) op.address += d->x->gpr[base];
-    if (mod == 1) op.address += sign_extend(take_byte(d), 1);
-    if (mod == 2 || disp32) op.address += sign_extend(take(d, 4), 4);
+    u64 displacement = 0;
+    if (mod == 1) displacement = sign_extend(take_byte(d), 1);
+    if (mod == 2 || disp32) displacement = sign_extend(take(d, 4), 4);
+    op.address += displacement;
+    if (d->cached && d->length <= 8 && d->x->stop == X86_RUNNING)
+        d->cached->form = (X86AddressForm){.displacement = (i32)displacement, .base = (u8)(disp32 ? NO_REG : base),
+            .index = (u8)index, .shift = (u8)shift, .reg = (u8)r, .group = (u8)group,
+            .flags = op.ip_relative ? FORM_IP : 0, .at = (u8)at, .length = (u8)(d->length - at)};
     return (ModRM){op, r, group};
 }
 
@@ -691,13 +724,16 @@ static bool deliver_event(X86 *x, u8 vector, X86Event kind, u32 error) {
     x->stop = X86_RUNNING;
     x->why = 0;
     x->fault_pending = false;
-    invalidate_pages(x);
     if (!x->mode64) return unsupported(x, "event delivery outside 64-bit mode");
     u8 from = x->cpl;
+    if (from) invalidate_pages(x);
+#ifdef RT_DIAGNOSTICS
+    else if (x->code_page.watch_end) x->warm_ring0_events++;
+#endif
     x->cpl = 0;
     if (event_entry(x, vector, from, kind, error)) return true;
     x->cpl = from;
-    invalidate_pages(x);
+    if (from) invalidate_pages(x);
     return false;
 }
 
@@ -1973,7 +2009,39 @@ static bool divide(Decode *d, Operand src, u32 width, bool is_signed) {
     return true;
 }
 
-static bool string_op(Decode *d, u32 width, u8 op) {
+static u32 string_bulk(Decode *d, u32 width, bool copy, u64 src, u64 dst, u64 count) {
+    X86 *x = d->x;
+    const X86PageMemo *code = &x->code_page;
+    u64 page = x->rip & ~PAGE_MASK, offset = x->rip & PAGE_MASK;
+    if (!x->mode64 || d->addr32 || (x->flags & DF) || x->irq_shadow || count < 2 ||
+        (copy && (d->segment == 0x64 || d->segment == 0x65)) ||
+        !code->watch_end || code->linear != page || offset + d->length > 4096) return 0;
+    count = min_size(count, (4096 - (dst & PAGE_MASK)) / width);
+    if (copy) count = min_size(count, (4096 - (src & PAGE_MASK)) / width);
+    if (count < 2) return 0;
+    u32 bytes = (u32)count * width;
+    u64 to = cached_ram(x, dst, bytes, true);
+    // Each scalar iteration can change the next iteration's translation or instruction bytes.
+    if (to == USIZE_MAX || (to < x->watch_high && to + bytes > x->watch_low)) return 0;
+    u64 instruction = code->physical + offset;
+    if (to < instruction + d->length && to + bytes > instruction) return 0;
+    u8 *out = x->ram + to;
+    if (copy) {
+        u64 from = cached_ram(x, src, bytes, false);
+        if (from == USIZE_MAX || (to < from + bytes && from < to + bytes)) return 0;
+        memcpy(out, x->ram + from, bytes);
+    } else if (width == 1) memset(out, (u8)x->gpr[X86_AX], bytes);
+    else {
+        u64 value = x->gpr[X86_AX] & mask_for(width);
+        for (u32 i = width; i < 8; i *= 2) value |= value << (i * 8);
+        u32 i = 0;
+        for (; bytes - i >= 8; i += 8) little_put(out + i, 8, value);
+        for (; i < bytes; i += width) little_put(out + i, width, value);
+    }
+    return (u32)count;
+}
+
+static bool string_op(Decode *d, u32 width, u8 op, u64 budget) {
     X86 *x = d->x;
     u32 index_size = address_size(d);
     u64 mask = mask_for(index_size);
@@ -1983,18 +2051,34 @@ static bool string_op(Decode *d, u32 width, u8 op) {
     if (compare && d->rep && !x->in_repeat) x->repeat_flags = x->flags;
     u64 value = x->gpr[X86_AX], other;
     u64 src = x->gpr[X86_SI] & mask, dst = x->gpr[X86_DI] & mask;
-    if ((source && !mem_read(x, linear(d, (Operand){.address = src}), width, READ, &value)) ||
-        (compare && !mem_read(x, dst, width, READ, &other))) {
-        if (compare && d->rep) x->flags = x->repeat_flags;
-        return false;
+    u32 n = 0;
+    if (d->rep && !compare && count > 1)
+        n = string_bulk(d, width, source, src, dst, min_size(count, min_size(budget, x->event_at - x->ticks)));
+    if (n) {
+        d->extra_steps = n - 1;
+#ifdef RT_DIAGNOSTICS
+        x->bulk_steps += n;
+#endif
+    } else {
+        if ((source && !mem_read(x, linear(d, (Operand){.address = src}), width, READ, &value)) ||
+            (compare && !mem_read(x, dst, width, READ, &other))) {
+            if (compare && d->rep) x->flags = x->repeat_flags;
+            return false;
+        }
+        if (compare) (void)alu_result(x, width, CMP, value, other, &x->flags);
+        else if (!mem_write(x, dst, width, value)) return false;
+        n = 1;
     }
-    if (compare) (void)alu_result(x, width, CMP, value, other, &x->flags);
-    else if (!mem_write(x, dst, width, value)) return false;
-    u64 delta = (x->flags & DF) ? 0ull - width : width;
+#ifdef RT_DIAGNOSTICS
+    if (d->rep && !compare) x->string_steps += n;
+#endif
+    u64 delta = (u64)width * n;
+    if (x->flags & DF) delta = 0 - delta;
     if (source) set_reg(x, X86_SI, index_size, src + delta);
     set_reg(x, X86_DI, index_size, dst + delta);
     if (d->rep) {
-        set_reg(x, X86_CX, index_size, --count);
+        count -= n;
+        set_reg(x, X86_CX, index_size, count);
         if (count && (!compare || ((x->flags & ZF) != 0) == (d->rep == 0xf3))) {
             d->next = x->rip;
             d->repeat = true;
@@ -2003,7 +2087,7 @@ static bool string_op(Decode *d, u32 width, u8 op) {
     return true;
 }
 
-static bool execute(Decode *d, u8 op) {
+static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 budget) {
     X86 *x = d->x;
     if (x->stop != X86_RUNNING) return false;
     u32 size = (d->rex & 8) ? 8u : d->op16 ? 2u : 4u;
@@ -2014,7 +2098,7 @@ static bool execute(Decode *d, u8 op) {
         return ud(x, "LOCK prefix for opcode");
     u8 string = op & 0xfe;
     if (string == 0xa4 || string == 0xa6 || string == 0xaa || string == 0xae)
-        return string_op(d, (op & 1) ? size : 1u, string);
+        return string_op(d, (op & 1) ? size : 1u, string, budget);
     if (d->rep && op != 0x90 && op != 0x0f && !(op == 0xc3 && d->rep == 0xf3))
         return unsupported(x, "REP prefix for opcode");
     if (op >= 0xd8 && op <= 0xdf) return x87(d, op);
@@ -2324,6 +2408,7 @@ static bool execute(Decode *d, u8 op) {
 
 void x86_init(X86 *x, u8 *ram, usize size, u32 entry) {
     *x = (X86){.ram = ram, .ram_size = size, .rip = entry, .flags = 2, .cr0 = PE | 16, .event_at = USIZE_MAX,
+               .watch_low = USIZE_MAX,
                .dr = {[6] = 0xffff0ff0u, [7] = 0x400},
                .seg = {0x10, 8, 0x10, 0x10}, .apic = {
                    .base_msr = LAPIC_BASE | LAPIC_ENABLE | (1ull << 8), .spurious = 0xff, .timer_lvt = 1u << 16,
@@ -2332,9 +2417,62 @@ void x86_init(X86 *x, u8 *ram, usize size, u32 entry) {
     x->fpu.mxcsr = 0x1f80;
 }
 
+static u8 decode_head(Decode *d) {
+    X86 *x = d->x;
+    X86Decoded *entry = 0;
+    u64 bytes = 0;
+    if (x->mode64 && d->fetch_left >= 8) {
+        // Validate against current physical bytes, including writes through aliases and DMA.
+        bytes = little_get(x->ram + d->fetch_physical, 8);
+        entry = &x->decoded[(d->next ^ (d->next >> 8) ^ (d->next >> 16)) & (X86_DECODED_ENTRIES - 1)];
+#ifdef RT_DIAGNOSTICS
+        x->decode_lookups++;
+#endif
+        if (entry->head && entry->bytes == bytes) {
+            d->cached = entry;
+            d->rex = entry->rex;
+            d->segment = entry->segment;
+            d->rep = entry->rep;
+            d->op16 = (entry->flags & 1) != 0;
+            d->addr32 = (entry->flags & 2) != 0;
+            d->lock = (entry->flags & 4) != 0;
+            d->length = entry->head;
+            d->next += entry->head;
+            d->fetch_physical += entry->head;
+            d->fetch_left -= entry->head;
+#ifdef RT_DIAGNOSTICS
+            x->decode_hits++;
+#endif
+            return entry->opcode;
+        }
+    }
+    u8 op;
+    for (;;) {
+        op = take_byte(d);
+        if (x->stop != X86_RUNNING) break;
+        if (op == 0x66) { d->op16 = true; d->rex = 0; }
+        else if (op == 0x67 && x->mode64) { d->addr32 = true; d->rex = 0; }
+        else if (op == 0xf2 || op == 0xf3) { d->rep = op; d->rex = 0; }
+        else if (op == 0xf0) { d->lock = true; d->rex = 0; }
+        else if (op == 0x2e || (x->mode64 && (op == 0x26 || op == 0x36 || op == 0x3e || op == 0x64 || op == 0x65))) {
+            d->segment = op; d->rex = 0;
+        }
+        else if (x->mode64 && op >= 0x40 && op <= 0x4f) d->rex = op;
+        else break;
+    }
+    if (entry && d->length <= 8 && x->stop == X86_RUNNING) {
+        *entry = (X86Decoded){.bytes = bytes, .head = (u8)d->length, .opcode = op, .rex = d->rex,
+            .segment = d->segment, .rep = d->rep, .flags = (u8)(d->op16 | (d->addr32 << 1) | (d->lock << 2))};
+        d->cached = entry;
+    }
+    return op;
+}
+
 X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
     if (x->stop != X86_RUNNING) return x->stop;
-    invalidate_pages(x);
+#ifdef RT_DIAGNOSTICS
+    if (x->code_page.watch_end) x->warm_slices++;
+#endif
     for (;;) {
         if (until && x->rip == *until) return X86_REACHED;
         if (!budget) return X86_LIMIT;
@@ -2351,29 +2489,17 @@ X86Stop x86_run(X86 *x, u64 budget, const u64 *until) {
             x->fetch_hits++;
 #endif
         }
-        u8 op;
         x->opcode = 0;
-        for (;;) {
-            op = take_byte(&d);
-            if (x->stop != X86_RUNNING) break;
-            if (op == 0x66) { d.op16 = true; d.rex = 0; }
-            else if (op == 0x67 && x->mode64) { d.addr32 = true; d.rex = 0; }
-            else if (op == 0xf2 || op == 0xf3) { d.rep = op; d.rex = 0; }
-            else if (op == 0xf0) { d.lock = true; d.rex = 0; }
-            else if (op == 0x2e || (x->mode64 && (op == 0x26 || op == 0x36 || op == 0x3e || op == 0x64 || op == 0x65))) {
-                d.segment = op; d.rex = 0;
-            }
-            else if (x->mode64 && op >= 0x40 && op <= 0x4f) d.rex = op;
-            else break;
-        }
+        u8 op = decode_head(&d);
         if (x->stop == X86_RUNNING) x->opcode = op;
-        if (!execute(&d, op)) {
+        if (!execute(&d, op, budget + 1)) {
             if (!deliver_exception(x)) return x->stop;
             x->ticks++;
             continue;
         }
         x->rip = x->mode64 ? d.next : (u32)d.next;
-        x->ticks++;
+        budget -= d.extra_steps;
+        x->ticks += 1 + d.extra_steps;
         if (x->irq_shadow) x->irq_shadow--;
         x->in_repeat = d.repeat;
         if (!d.repeat) x->retired++;

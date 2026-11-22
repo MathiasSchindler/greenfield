@@ -324,6 +324,60 @@ static void repeat_bounds(Arena *a) {
     CHECK(x.gpr[X86_CX] == 1 && x.gpr[X86_DI] == 32 && ram[31] == 0x5a && x.ticks == 2);
 }
 
+static void repeat_bulk(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    paged(&x, ram);
+    static const u8 copy[] = {0xf3, 0x48, 0xa5, 0xf4}; // rep movsq; hlt
+    memcpy(ram + 0x5000, copy, sizeof copy);
+    little_put(ram + 0x4010, 8, 0x7003);
+    for (u32 i = 0; i < 7; i++) little_put(ram + 0x6000 + 8 * i, 8, 0x1234567800000000ull + i);
+    x.gpr[X86_SI] = 0x401000;
+    x.gpr[X86_DI] = 0x402000;
+    x.gpr[X86_CX] = 7;
+    x.flags = 0x203;
+    x.event_at = 4;
+    CHECK(x86_run(&x, 12, 0) == X86_EVENT && x.ticks == 4 && !x.retired);
+    CHECK(x.rip == 0x400000 && x.in_repeat && x.flags == 0x203);
+    CHECK(x.gpr[X86_CX] == 3 && x.gpr[X86_DI] == 0x402020 && x.gpr[X86_SI] == 0x401020);
+    CHECK(!memcmp(ram + 0x6000, ram + 0x7000, 32) && !little_get(ram + 0x7020, 8));
+    x.event_at = USIZE_MAX;
+    CHECK(x86_run(&x, 2, 0) == X86_LIMIT && x.ticks == 6 && x.gpr[X86_CX] == 1);
+    CHECK(x86_run(&x, 2, 0) == X86_HALTED && x.ticks == 8 && x.retired == 2 && !x.in_repeat);
+    CHECK(!memcmp(ram + 0x6000, ram + 0x7000, 56));
+
+    paged(&x, ram);
+    little_put(ram + 0x4010, 8, 0x6003);
+    x.gpr[X86_SI] = 0x401000;
+    x.gpr[X86_DI] = 0x402008;
+    x.gpr[X86_CX] = 4;
+    CHECK(x86_run(&x, 5, 0) == X86_HALTED);
+    CHECK(little_get(ram + 0x6020, 8) == little_get(ram + 0x6000, 8)); // Forward overlap copies the new bytes.
+
+    paged(&x, ram);
+    static const u8 fill[] = {0xf3, 0x48, 0xab, 0xf4}; // rep stosq; hlt
+    memcpy(ram + 0x5000, fill, sizeof fill);
+    little_put(ram + 0x4010, 8, 0);
+    x.gpr[X86_AX] = 0x1122334455667788ull;
+    x.gpr[X86_DI] = 0x401fe0;
+    x.gpr[X86_CX] = 6;
+    CHECK(x86_run(&x, 10, 0) == X86_FAULT && x.cr2 == 0x402000);
+    CHECK(x.ticks == 4 && !x.retired && x.gpr[X86_CX] == 2 && x.gpr[X86_DI] == 0x402000);
+    for (u32 i = 0x6fe0; i < 0x7000; i += 8)
+        CHECK(little_get(ram + i, 8) == 0x1122334455667788ull);
+
+    paged(&x, ram);
+    static const u8 self[] = {0xf3, 0xaa, 0xf4}; // rep stosb; hlt
+    memcpy(ram + 0x5100, self, sizeof self);
+    little_put(ram + 0x4008, 8, 0x5003);
+    x.rip = 0x400100;
+    x.gpr[X86_AX] = 0xf4;
+    x.gpr[X86_DI] = 0x4010ff;
+    x.gpr[X86_CX] = 8;
+    CHECK(x86_run(&x, 10, 0) == X86_HALTED && x.ticks == 3 && x.gpr[X86_CX] == 6);
+    CHECK(ram[0x5100] == 0xf4 && ram[0x5101] == 0xaa);
+}
+
 static void string_compare(Arena *a) {
     u8 *ram = new_array(a, u8, 0x8000);
     static const u8 scan[] = {0xf2, 0xae, 0xf4}; // repne scasb; hlt
@@ -586,6 +640,43 @@ static void page_memo(Arena *a) {
     memcpy(ram + 0x5000, switch_root, sizeof switch_root);
     CHECK(x86_run(&x, 3, 0) == X86_FAULT && x.retired == 2 && x.cr3 == 0x7000);
     CHECK(x.fault_address == 0x400008 && text_equal(x.why, "page not present"));
+
+    paged(&x, ram);
+    static const u8 reread[] = {0x48, 0x8b, 0x03, 0xeb, 0xfb}; // mov rax, [rbx]; jmp back
+    memcpy(ram + 0x5000, reread, sizeof reread);
+    little_put(ram + 0x6000, 8, 41);
+    little_put(ram + 0x7000, 8, 42);
+    x.gpr[X86_BX] = 0x401000;
+    CHECK(x86_run(&x, 2, 0) == X86_LIMIT && x.gpr[X86_AX] == 41);
+    u8 pte[8];
+    little_put(pte, 8, 0x7003);
+    CHECK(x86_dma_write(&x, 0x4008, pte, sizeof pte));
+    CHECK(x86_run(&x, 2, 0) == X86_LIMIT && x.gpr[X86_AX] == 42);
+    little_put(pte, 8, 0x8000000000005003ull);
+    CHECK(x86_dma_write(&x, 0x4000, pte, sizeof pte));
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.cr2 == 0x400000);
+}
+
+static void decoded_coherence(Arena *a) {
+    u8 *ram = new_array(a, u8, 0x8000);
+    X86 x;
+    paged(&x, ram);
+    static const u8 code[] = {0x48, 0x8b, 0x43, 8, 0xeb, 0xfa}; // mov rax, [rbx+8]; jmp back
+    static const u8 patch[] = {0xc6, 0x41, 3, 0x18, 0xeb, 0xea}; // mov byte [rcx+3], 24; jmp loop
+    memcpy(ram + 0x5000, code, sizeof code);
+    memcpy(ram + 0x5010, patch, sizeof patch);
+    little_put(ram + 0x4008, 8, 0x5003);
+    for (u32 i = 1; i <= 4; i++) little_put(ram + 0x5100 + 8 * i, 8, 40 + i);
+    x.gpr[X86_BX] = 0x401100;
+    x.gpr[X86_CX] = 0x401000;
+    CHECK(x86_run(&x, 6, 0) == X86_LIMIT && x.gpr[X86_AX] == 41);
+    x.gpr[X86_BX] += 8;
+    CHECK(x86_run(&x, 2, 0) == X86_LIMIT && x.gpr[X86_AX] == 42);
+    u8 displacement = 16;
+    CHECK(x86_dma_write(&x, 0x5003, &displacement, 1));
+    CHECK(x86_run(&x, 2, 0) == X86_LIMIT && x.gpr[X86_AX] == 43);
+    x.rip = 0x400010;
+    CHECK(x86_run(&x, 3, 0) == X86_LIMIT && x.gpr[X86_AX] == 44);
 }
 
 static void loader(Arena *a) {
@@ -819,9 +910,9 @@ static void readonly_disk(Arena *a) {
 
 static void (*const tests[])(Arena *) = {
     execution, arithmetic, paging, address_override, xmm_integer, xmm_scalar_double, x87_binary80,
-    task_register, user_entry, repeat_bounds, string_compare,
+    task_register, user_entry, repeat_bounds, repeat_bulk, string_compare,
     interrupt_wake, timer_pic, divide, atomics, segment_base,
-    decoder_bounds, fetch_boundary, page_memo, loader, elf_loader, linux_loader, legacy_ports, rtc_vga, readonly_disk,
+    decoder_bounds, fetch_boundary, page_memo, decoded_coherence, loader, elf_loader, linux_loader, legacy_ports, rtc_vga, readonly_disk,
 };
 
 static bool run_tests(void *arg, usize begin, usize end, Ctx *ctx) {

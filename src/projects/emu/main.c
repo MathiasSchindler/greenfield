@@ -329,6 +329,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     out_text(&counts, " fetch-hits="); out_u64(&counts, cpu.fetch_hits);
     out_text(&counts, " data-hits="); out_u64(&counts, cpu.data_hits);
     out_char(&counts, '\n');
+    out_text(&counts, "execution warm-slices="); out_u64(&counts, cpu.warm_slices);
+    out_text(&counts, " warm-ring0-events="); out_u64(&counts, cpu.warm_ring0_events);
+    out_text(&counts, " rep-move-store-steps="); out_u64(&counts, cpu.string_steps);
+    out_text(&counts, " bulk-steps="); out_u64(&counts, cpu.bulk_steps);
+    out_text(&counts, " decode-lookups="); out_u64(&counts, cpu.decode_lookups);
+    out_text(&counts, " decode-hits="); out_u64(&counts, cpu.decode_hits);
+    out_text(&counts, " address-hits="); out_u64(&counts, cpu.address_hits);
+    out_char(&counts, '\n');
     out_flush(&counts, 2);
 #endif
     Out o = {0};

@@ -24,6 +24,19 @@ typedef struct X86PageMemo {
 } X86PageMemo;
 enum { X86_DATA_PAGES = 4 };
 
+typedef struct X86AddressForm {
+    i32 displacement;
+    u8 base, index, shift, reg, group, flags;
+    u8 at, length;
+} X86AddressForm;
+
+typedef struct X86Decoded {
+    u64 bytes;
+    X86AddressForm form;
+    u8 head, opcode, rex, segment, rep, flags;
+} X86Decoded;
+enum { X86_DECODED_ENTRIES = 256 };
+
 typedef struct X86Fpu {
     u64 st[8][2], xmm[16][2];
     u32 mxcsr;
@@ -60,15 +73,19 @@ typedef struct X86 {
     u64 retired, ticks, event_at, fault_address;
     u64 watch_low, watch_high;
     X86PageMemo code_page, data_pages[X86_DATA_PAGES];
+    X86Decoded decoded[X86_DECODED_ENTRIES];
     u16 opcode;
     X86Stop stop;
     const char *why;
 #ifdef RT_DIAGNOSTICS
     u64 fetch_walks, read_walks, write_walks, fetch_hits, data_hits;
+    u64 warm_slices, warm_ring0_events, string_steps, bulk_steps;
+    u64 decode_lookups, decode_hits, address_hits;
 #endif
 } X86;
 
 void x86_init(X86 *x, u8 *ram, usize size, u32 entry);
+// Once execution starts, use x86_dma_write for host-side guest RAM updates.
 X86Stop x86_run(X86 *x, u64 budget, const u64 *until);
 bool x86_irq_ready(const X86 *x);
 bool x86_deliver_irq(X86 *x, u8 vector);

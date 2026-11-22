@@ -139,8 +139,10 @@ a VGA renderer. Live `--stdin` continues to go to COM1.
 
 `make emu-bench` reports median and p95 host launch-to-first-prompt for
 Greenfield, a six-million-instruction paged integer and stack loop, and
-an eight-million-instruction read/write loop cycling over four pages.
-The loop timings include host startup but amortize it over guest execution.
+an eight-million-instruction read/write loop cycling over four pages. It
+also measures throughput for 256 MiB of combined `REP STOSQ` fills and
+`REP MOVSQ` copies. These timings include host startup; the fastest REP
+runs can be close to that overhead.
 Set `EMU_BENCH_RUNS` to change the sample count (default 15).
 Set `EMU_BASELINE` to an earlier emulator executable to alternate old
 and new runs using the same images and require matching guest instruction
@@ -164,6 +166,25 @@ prompt in 4.70 ms versus 5.51 ms; the two sustained loops improved from
 54.21 to 73.08 and 48.04 to 61.71 million guest instructions per second.
 These are host measurements, not VM clock timings.
 
+A later paired macOS ARM64 run with decoded instructions, REP batching,
+and retained translations measured the following medians:
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Greenfield launch to prompt (15 runs) | 4.98 ms | 4.18 ms |
+| Integer and stack loop (15 runs) | 70.07 M instructions/s | 83.05 M instructions/s |
+| Four-page read/write loop (15 runs) | 59.80 M instructions/s | 73.41 M instructions/s |
+| REP fill and copy, 256 MiB (15 runs) | 440.89 ms | 9.23 ms |
+| Alpine launch to first banner (3 runs) | 10.36 s | 9.04 s |
+
+The REP result is a hot RAM microbenchmark, not a typical guest workload.
+It took exactly 33,783,988 virtual ticks before and after the changes.
+The paired Alpine banner runs also retired the same number of guest
+instructions. The new phase medians were 3.51 ms for loading/setup,
+8.74 s to decompressed entry, and 2.65 s from entry to normal `ttyS0` setup.
+In single stock-ISO login runs, host time went from 108.39 s to 104.85 s,
+with identical guest retirement and disk-read counts.
+
 The interpreter remembers one 4 KiB code translation and four direct-mapped
 data translations per CPU. A code hit on a fully backed RAM page seeds
 the decoder directly. Cached opcode, prefix and addressing bytes can be
@@ -171,15 +192,32 @@ read without the generic multi-byte decoder. Guest writes to the physical
 ranges containing paging entries invalidate the affected translations,
 even through a virtual alias. An aggregate range skips these checks on
 unrelated stores.
-Control-register, EFER, and privilege changes also clear the cache, as do
-new execution slices. A read-only data entry cannot authorize a write,
-and an access spanning two pages still checks both. This cache
-preserves immediate visibility of guest page-table updates; it does not
-model a hardware TLB or cache decoded instructions.
+Control-register, EFER, and privilege changes clear the translations.
+Ordinary execution slices and ring-0-to-ring-0 events retain them. A
+read-only data entry cannot authorize a write, and an access spanning
+two pages still checks both. Host-side RAM changes after guest execution
+starts must use `x86_dma_write`, including changes to page tables.
 
-On macOS ARM64, `make DIAGNOSTICS=1 emu` emits page-walk and cache-hit
-counts on stderr. Run the benchmark images with that executable to
-inspect the translation workload; use a normal release build for timing.
+In 64-bit mode, a 256-entry cache reuses decoded opcode/prefix and ModRM/SIB
+addressing information. A hit requires an exact match against eight bytes
+in the current executable RAM page; writes through aliases or DMA cannot
+leave stale decoded instructions. Effective addresses and remaining
+immediate operands are still evaluated during execution.
+
+Forward `REP MOVS` and `REP STOS` batch eligible runs within RAM pages
+without changing virtual ticks or retirement counts. The fast path stops
+at the step budget and next device deadline. Overlapping copies, MMIO,
+watched page-table writes, and writes into the running instruction fall back to
+scalar execution, preserving partial progress at faults and interrupts.
+
+On macOS ARM64, `make DIAGNOSTICS=1 emu` emits page-walk, warm-slice,
+decode-cache, and REP step counts on stderr. Run the benchmark images
+with that executable to inspect the workload; use a normal release build
+for timing. In one instrumented stock Alpine run through the `/init`
+announcement, the decode cache hit on 72% of its lookups and about
+7.1 million of 15.5 million `REP MOVS`/`STOS` steps batched. Retaining
+translations saved about 11,600 of 161.8 million page walks on this path;
+it was not the main source of speedup.
 Unaligned 1-, 2-, 4-, and 8-byte little-endian RAM accesses use fixed-width
 host loads/stores when possible; odd-width fragments still use the
 bytewise path.

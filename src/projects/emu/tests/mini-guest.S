@@ -6,7 +6,7 @@
 .set pt, 0x104000
 .set stack_top, 0x106000
 .set ram_end, stack_top
-#ifdef EMU_BENCH_PAGES
+#if defined(EMU_BENCH_PAGES) || defined(EMU_BENCH_REP)
 .set ram_end, 0x10a000
 #endif
 #ifdef EMU_DIFFERENTIAL
@@ -48,7 +48,7 @@ entry:
     movl $(load + 1), pt + 256 * 8
 #endif
     movl $(stack_top - 4096 + 3), pt + 261 * 8
-#ifdef EMU_BENCH_PAGES
+#if defined(EMU_BENCH_PAGES) || defined(EMU_BENCH_REP)
     movl $0x106003, pt + 262 * 8
     movl $0x107003, pt + 263 * 8
     movl $0x108003, pt + 264 * 8
@@ -105,6 +105,24 @@ long_mode:
     cmpq $250000, 0x108000
     jne .Lfail64
     cmpq $250000, 0x109000
+    jne .Lfail64
+#endif
+#ifdef EMU_BENCH_REP
+    movabs $0x123456789abcdef0, %rax
+    mov $32768, %edx
+.Lrep:
+    mov $0x106000, %edi
+    mov $512, %ecx
+    rep stosq
+    mov $0x106000, %esi
+    mov $0x107000, %edi
+    mov $512, %ecx
+    rep movsq
+    dec %edx
+    jne .Lrep
+    cmp %rax, 0x107000
+    jne .Lfail64
+    cmp %rax, 0x107ff8
     jne .Lfail64
 #endif
     movabs $0xffffffffffffffff, %rax

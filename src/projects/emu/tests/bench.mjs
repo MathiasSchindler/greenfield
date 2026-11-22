@@ -5,7 +5,8 @@ import { gunzipSync } from 'node:zlib';
 
 const [count, emulator, ...inputs] = process.argv.slice(2);
 const alpine = inputs[0] === '--alpine';
-const [kernel, loop, pages, baseline] = alpine ? inputs.slice(1) : inputs;
+const [kernel, loop, pages, fourth, fifth] = alpine ? inputs.slice(1) : inputs;
+const baseline = alpine ? fourth : fifth;
 const runs = Number(count);
 assert(Number.isInteger(runs) && runs >= 1 && runs <= 100, 'benchmark run count must be in 1..100');
 let handoff;
@@ -26,6 +27,7 @@ const cases = alpine ? [{
     { name: 'launch to prompt', args: [kernel, '--serial-input', 'exit\n'], marker: 'greenfield> ' },
     { name: 'integer and stack loop', args: [loop, '--max-steps', '7000000'], minimum: 6000000 },
     { name: 'four-page read/write loop', args: [pages, '--max-steps', '9000000'], minimum: 8000000 },
+    { name: 'REP fill and copy', args: [fourth, '--max-steps', '35000000'], minimum: 9 * 32768, mib: 256 },
 ];
 
 function run(binary, test) {
@@ -89,7 +91,8 @@ for (const test of cases) {
         group.sort((a, b) => a.ms - b.ms);
         const median = group[Math.ceil(runs * 0.5) - 1];
         const p95 = group[Math.ceil(runs * 0.95) - 1];
-        const speed = test.marker ? '' : `, ${(median.retired / median.ms / 1000).toFixed(2)} M guest instructions/s`;
+        const speed = test.mib ? `, ${(test.mib * 1000 / median.ms).toFixed(2)} MiB/s` : test.marker ? ''
+            : `, ${(median.retired / median.ms / 1000).toFixed(2)} M guest instructions/s`;
         console.log(`${binaries[i]}: ${test.name}: n=${runs}, p50 ${median.ms.toFixed(2)} ms, p95 ${p95.ms.toFixed(2)} ms${speed}`);
         if (median.phases) {
             const labels = Object.keys(median.phases);

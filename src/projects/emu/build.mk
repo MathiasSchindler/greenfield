@@ -9,6 +9,7 @@ EMU_OBJECTS := $(addprefix $(BUILD)/emu_,$(addsuffix .o,x86 pc multiboot multibo
 EMU_MINI := $(BUILD)/emu_mini_guest.bin
 EMU_BENCH_IMAGE := $(BUILD)/emu_bench_guest.bin
 EMU_BENCH_PAGES := $(BUILD)/emu_bench_pages.bin
+EMU_BENCH_REP := $(BUILD)/emu_bench_rep.bin
 EMU_DIFF_IMAGE := $(BUILD)/emu_differential_guest.bin
 EMU_SMALL_INITRD := $(BUILD)/emu_alpine_init.cpio
 
@@ -39,10 +40,13 @@ $(BUILD)/emu_bench_guest.o: $(EMU_DIR)/tests/mini-guest.S $(EMU_DIR)/build.mk | 
 $(BUILD)/emu_bench_pages.o: $(EMU_DIR)/tests/mini-guest.S $(EMU_DIR)/build.mk | $(BUILD)
 	$(CC) --target=x86_64-unknown-none-elf -DEMU_BENCH_PAGES -c $< -o $@
 
+$(BUILD)/emu_bench_rep.o: $(EMU_DIR)/tests/mini-guest.S $(EMU_DIR)/build.mk | $(BUILD)
+	$(CC) --target=x86_64-unknown-none-elf -DEMU_BENCH_REP -c $< -o $@
+
 $(BUILD)/emu_differential_guest.o: $(EMU_DIR)/tests/mini-guest.S $(EMU_DIR)/tests/differential.inc $(EMU_DIR)/build.mk | $(BUILD)
 	$(CC) --target=x86_64-unknown-none-elf -DEMU_DIFFERENTIAL -c $< -o $@
 
-$(EMU_MINI) $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES) $(EMU_DIFF_IMAGE): %.bin: %.o $(EMU_DIR)/build.mk
+$(EMU_MINI) $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES) $(EMU_BENCH_REP) $(EMU_DIFF_IMAGE): %.bin: %.o $(EMU_DIR)/build.mk
 	$(LD) -m elf_x86_64 --no-undefined --image-base=0x100000 -Ttext=0x100000 --entry=entry --oformat=binary $< -o $@
 
 emu-fixture: $(EMU_MINI)
@@ -70,10 +74,10 @@ emu-differential-check: emu $(EMU_DIFF_IMAGE)
 	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)" "$(EMU_QEMU)"
 
 EMU_BENCH_RUNS ?= 15
-emu-bench: emu $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES)
+emu-bench: emu $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES) $(EMU_BENCH_REP)
 	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
 	node "$(EMU_DIR)/tests/bench.mjs" "$(EMU_BENCH_RUNS)" "$(EMU_BIN)" \
-		build/kernel/x86_64/kernel.bin "$(EMU_BENCH_IMAGE)" "$(EMU_BENCH_PAGES)" $(if $(EMU_BASELINE),"$(EMU_BASELINE)")
+		build/kernel/x86_64/kernel.bin "$(EMU_BENCH_IMAGE)" "$(EMU_BENCH_PAGES)" "$(EMU_BENCH_REP)" $(if $(EMU_BASELINE),"$(EMU_BASELINE)")
 
 EMU_TINY_ISO ?= data/emu/tiny64os-v0.1.0.iso
 emu-tiny64os-check: emu
