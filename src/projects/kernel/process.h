@@ -14,6 +14,9 @@ typedef struct Space {
     u32 output, link_generation;
     bool may_shutdown, may_net, may_configure_net, on_ap, may_background, net_opened;
     bool may_query, query_worker, may_block, may_input, may_sched_bench, may_test_rtl8168;
+#ifdef GREENFIELD_SSH
+    bool may_run_remote, capture_output;
+#endif
     BootSchedSample sched_sample;
 #ifdef GREENFIELD_DOCS_AES
     _Alignas(16) u8 fxstate[512];
@@ -21,7 +24,14 @@ typedef struct Space {
 #endif
 } Space;
 
-enum { BOOT_DEPTH = 3 };
+enum {
+    BOOT_DEPTH =
+#ifdef GREENFIELD_SSH
+    4
+#else
+    3
+#endif
+};
 typedef struct BootChain {
     Space spaces[BOOT_DEPTH];
     SysFrame resume[BOOT_DEPTH - 1];
@@ -41,5 +51,8 @@ i64 prepare_init(Space *space);
 i64 prepare_query_worker(Space *space, const Space *owner);
 SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len);
 SysFrame *process_exit_status(Cpu *cpu, u32 status);
+#ifdef GREENFIELD_SSH
+void process_capture_write(const u8 *bytes, usize len);
+#endif
 
 #endif

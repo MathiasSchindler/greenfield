@@ -37,6 +37,12 @@ int crypto_rsa2048_pss_sha256_sign(
     const CryptoRsaPrivateKey *key
 );
 
+int crypto_rsa2048_pkcs1_v15_sha256_sign(
+    unsigned char signature[CRYPTO_RSA2048_MODULUS_SIZE],
+    const unsigned char digest[32],
+    const CryptoRsaPrivateKey *key
+);
+
 int crypto_rsa_pkcs1_v15_verify_digest(
     const unsigned char *modulus,
     size_t modulus_len,

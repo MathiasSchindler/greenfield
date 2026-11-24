@@ -83,6 +83,7 @@ void leave_space(Cpu *cpu) {
 
 _Noreturn void start_program(Cpu *cpu, Space *s) {
     enter_space(cpu, s);
+    if (!cpu->id) scheduler_refresh_quantum(cpu);
     enter_user(s->entry, USER_STACK_TOP - sizeof(u64), s->vm.args ? USER_ARGS : 0);
 }
 
@@ -95,6 +96,19 @@ void space_destroy(Space *s) {
     __asm__ volatile("rep stosb" : "+D"(dst), "+c"(n) : "a"(0u) : "memory");
 }
 
+#ifdef GREENFIELD_SSH
+static BootCapture *capture_target;
+static char capture_data[BOOT_CAPTURE_MAX];
+static usize capture_size;
+static bool capture_truncated;
+
+void process_capture_write(const u8 *bytes, usize len) {
+    usize n = min_size(len, sizeof capture_data - capture_size);
+    for (usize i = 0; i < n; i++) capture_data[capture_size++] = (char)bytes[i];
+    capture_truncated |= n != len;
+}
+#endif
+
 static usize word_len(const char word[BOOT_WORD]) {
     usize n = 0;
     while (n < BOOT_WORD && word[n]) n++;
@@ -106,7 +120,7 @@ static bool name_is(const char *a, const char *b) {
     return *a == *b;
 }
 
-i64 prepare_child(u32 depth, u64 parent, Space *child, const BootArgs *args) {
+static i64 prepare_program(u32 depth, u64 parent, Space *child, const BootArgs *args, u64 required) {
     if (!args->count || args->count > BOOT_ARG_MAX || !args->word[0][0] ||
         word_len(args->output) == BOOT_WORD || (args->append && !args->output[0])) return BOOT_INVALID;
     for (u32 i = 0; i < args->count; i++)
@@ -115,6 +129,7 @@ i64 prepare_child(u32 depth, u64 parent, Space *child, const BootArgs *args) {
     const BootImage *image = boot_images;
     while (image != boot_images_end && !name_is(args->word[0], image->name)) image++;
     if (image == boot_images_end || (image->flags & (IMAGE_INITIAL | IMAGE_QUERY_WORKER))) return BOOT_NOT_FOUND;
+    if ((image->flags & required) != required) return BOOT_UNSUPPORTED;
     if (depth == 0) {
         if (!(image->flags & IMAGE_INIT_CHILD) || args->count != 1 || args->output[0])
             return BOOT_INVALID;
@@ -156,11 +171,18 @@ i64 prepare_child(u32 depth, u64 parent, Space *child, const BootArgs *args) {
     child->may_input = (image->flags & IMAGE_INPUT) != 0;
     child->may_test_rtl8168 = (image->flags & IMAGE_RTL8168_TEST) != 0;
     child->may_sched_bench = (image->flags & IMAGE_SCHED_BENCH) != 0;
+#ifdef GREENFIELD_SSH
+    child->may_run_remote = (image->flags & IMAGE_SSH_SERVER) != 0;
+#endif
     if (child->on_ap && (child->may_net || child->may_shutdown || child->may_configure_net ||
         child->may_block || child->may_input))
         panic("secondary CPU program requires a boot CPU device");
     identify(child, image, parent);
     return 0;
+}
+
+i64 prepare_child(u32 depth, u64 parent, Space *child, const BootArgs *args) {
+    return prepare_program(depth, parent, child, args, 0);
 }
 
 i64 prepare_query_worker(Space *space, const Space *owner) {
@@ -197,12 +219,32 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     BootChain *chain = cpu->chain;
     u32 depth = chain ? chain->depth : BOOT_DEPTH - 1;
     switch (frame->rax) {
-    case BOOT_RUN: {
-        if (!chain || depth >= BOOT_DEPTH - 1 || len != sizeof(BootArgs) ||
-            arg % _Alignof(BootArgs) || !user_range(&current->vm, arg, len, false))
-            break;
+    case BOOT_RUN:
+#ifdef GREENFIELD_SSH
+    case BOOT_RUN_CAPTURE:
+#endif
+    {
+        const BootArgs *args;
+        u64 required = 0;
+#ifdef GREENFIELD_SSH
+        BootCapture *capture = 0;
+        if (frame->rax == BOOT_RUN_CAPTURE) {
+            if (!chain || depth != 2 || !current->may_run_remote || capture_target ||
+                len != sizeof(BootCapture) || arg % _Alignof(BootCapture) ||
+                !user_range(&current->vm, arg, len, true)) break;
+            capture = (BootCapture *)arg;
+            args = &capture->args;
+            if (args->output[0] || args->append) break;
+            required = IMAGE_REMOTE;
+        } else
+#endif
+        {
+            if (!chain || depth >= 2 || len != sizeof(BootArgs) || arg % _Alignof(BootArgs) ||
+                !user_range(&current->vm, arg, len, false)) break;
+            args = (const BootArgs *)arg;
+        }
         Space *child = &chain->spaces[depth + 1];
-        i64 status = prepare_child(depth, current->pid, child, (const BootArgs *)arg);
+        i64 status = prepare_program(depth, current->pid, child, args, required);
         if (status < 0) {
             frame->rax = (u64)status;
             return frame;
@@ -212,6 +254,14 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
             dispatch_to(target, child);
             return scheduler_wait_ap(cpu, frame, target, child);
         }
+#ifdef GREENFIELD_SSH
+        if (capture) {
+            capture_target = capture;
+            capture_size = 0;
+            capture_truncated = false;
+            child->capture_output = true;
+        }
+#endif
         chain->resume[depth++] = *frame;
         chain->depth = depth;
         if (depth == 1) boot_mark(BOOT_SHELL_LOADED);
@@ -249,12 +299,24 @@ SysFrame *process_exit_status(Cpu *cpu, u32 status) {
     if (!chain) exit_secondary(cpu, status);
     if (scheduler_is_job(cpu)) return scheduler_finish_job(cpu, status);
     Space *space = cpu->current;
+#ifdef GREENFIELD_SSH
+    bool captured = space->capture_output;
+#endif
     leave_space(cpu);
     space_destroy(space);
     if (chain->depth) {
         u32 depth = --chain->depth;
         process_wait_end(&chain->spaces[depth], false, clock_ns());
         enter_space(cpu, &chain->spaces[depth]);
+#ifdef GREENFIELD_SSH
+        if (captured) {
+            for (usize i = 0; i < capture_size; i++) capture_target->data[i] = capture_data[i];
+            capture_target->size = capture_size;
+            capture_target->truncated = capture_truncated;
+            capture_target = 0;
+        }
+#endif
+        scheduler_refresh_quantum(cpu);
         chain->resume[depth].rax = status;
         return &chain->resume[depth];
     }

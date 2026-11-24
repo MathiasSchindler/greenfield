@@ -987,21 +987,11 @@ int crypto_rsa_pss_verify_digest(
     return 0;
 }
 
-int crypto_rsa2048_pss_sha256_sign(
-    unsigned char *signature,
-    size_t signature_cap,
-    size_t *signature_len,
-    const unsigned char *message,
-    size_t message_len,
+static int rsa_private_apply(
+    unsigned char signature[CRYPTO_RSA2048_MODULUS_SIZE],
+    const unsigned char encoded[CRYPTO_RSA2048_MODULUS_SIZE],
     const CryptoRsaPrivateKey *key
 ) {
-    unsigned char message_hash[CRYPTO_SHA256_DIGEST_SIZE];
-    unsigned char salt[CRYPTO_SHA256_DIGEST_SIZE];
-    unsigned char mprime[72];
-    unsigned char digest[CRYPTO_SHA256_DIGEST_SIZE];
-    unsigned char db[223];
-    unsigned char db_mask[223];
-    unsigned char encoded[CRYPTO_RSA2048_MODULUS_SIZE];
     CryptoRsaBigNum p;
     CryptoRsaBigNum q;
     CryptoRsaBigNum dp;
@@ -1019,56 +1009,14 @@ int crypto_rsa2048_pss_sha256_sign(
     CryptoRsaBigNum tmp;
     CryptoRsaBigNum dp_blinded;
     CryptoRsaBigNum dq_blinded;
-    size_t i;
-    size_t ps_len;
     int status = -1;
-
-    if (signature == 0 || signature_len == 0 || key == 0 ||
-        (message == 0 && message_len != 0U) ||
-        key->modulus_len != CRYPTO_RSA2048_MODULUS_SIZE ||
-        signature_cap < key->modulus_len) {
-        return -1;
-    }
-
-    crypto_sha256_hash(message, message_len, message_hash);
-    if (crypto_random_bytes(salt, sizeof(salt)) != 0) {
-        goto cleanup;
-    }
-
-    for (i = 0; i < 8U; ++i) {
-        mprime[i] = 0U;
-    }
-    for (i = 0; i < sizeof(message_hash); ++i) {
-        mprime[8U + i] = message_hash[i];
-        mprime[40U + i] = salt[i];
-    }
-    crypto_sha256_hash(mprime, sizeof(mprime), digest);
-
-    ps_len = sizeof(db) - sizeof(salt) - 1U;
-    for (i = 0; i < ps_len; ++i) {
-        db[i] = 0U;
-    }
-    db[ps_len] = 0x01U;
-    for (i = 0; i < sizeof(salt); ++i) {
-        db[ps_len + 1U + i] = salt[i];
-    }
-
-    rsa_mgf1_sha256(db_mask, sizeof(db_mask), digest);
-    for (i = 0; i < sizeof(db); ++i) {
-        encoded[i] = (unsigned char)(db[i] ^ db_mask[i]);
-    }
-    encoded[0] &= 0x7fU;
-    for (i = 0; i < sizeof(digest); ++i) {
-        encoded[sizeof(db) + i] = digest[i];
-    }
-    encoded[sizeof(encoded) - 1U] = 0xbcU;
 
     bn_from_bytes(&p, key->p, key->p_len);
     bn_from_bytes(&q, key->q, key->q_len);
     bn_from_bytes(&dp, key->dp, key->dp_len);
     bn_from_bytes(&dq, key->dq, key->dq_len);
     bn_from_bytes(&qinv, key->qinv, key->qinv_len);
-    bn_from_bytes(&message_bn, encoded, sizeof(encoded));
+    bn_from_bytes(&message_bn, encoded, CRYPTO_RSA2048_MODULUS_SIZE);
 
     if (rsa_blind_exponent(&dp_blinded, key->dp, key->dp_len, &p) != 0 ||
         rsa_blind_exponent(&dq_blinded, key->dq, key->dq_len, &q) != 0) {
@@ -1092,17 +1040,9 @@ int crypto_rsa2048_pss_sha256_sign(
     bn_add(&sig_bn, &m2, &qh);
 
     bn_to_bytes(signature, key->modulus_len, &sig_bn);
-    *signature_len = key->modulus_len;
     status = 0;
 
 cleanup:
-    crypto_secure_bzero(message_hash, sizeof(message_hash));
-    crypto_secure_bzero(salt, sizeof(salt));
-    crypto_secure_bzero(mprime, sizeof(mprime));
-    crypto_secure_bzero(digest, sizeof(digest));
-    crypto_secure_bzero(db, sizeof(db));
-    crypto_secure_bzero(db_mask, sizeof(db_mask));
-    crypto_secure_bzero(encoded, sizeof(encoded));
     crypto_secure_bzero(&p, sizeof(p));
     crypto_secure_bzero(&q, sizeof(q));
     crypto_secure_bzero(&dp, sizeof(dp));
@@ -1120,5 +1060,63 @@ cleanup:
     crypto_secure_bzero(&tmp, sizeof(tmp));
     crypto_secure_bzero(&dp_blinded, sizeof(dp_blinded));
     crypto_secure_bzero(&dq_blinded, sizeof(dq_blinded));
+    return status;
+}
+
+int crypto_rsa2048_pss_sha256_sign(
+    unsigned char *signature,
+    size_t signature_cap,
+    size_t *signature_len,
+    const unsigned char *message,
+    size_t message_len,
+    const CryptoRsaPrivateKey *key
+) {
+    unsigned char salt[32], mprime[72] = {0}, digest[32];
+    unsigned char db[223] = {0}, db_mask[223], encoded[CRYPTO_RSA2048_MODULUS_SIZE];
+    if (!signature || !signature_len || !key || (!message && message_len) ||
+        key->modulus_len != sizeof(encoded) || signature_cap < sizeof(encoded)) return -1;
+    if (crypto_random_bytes(salt, sizeof(salt)) != 0) {
+        crypto_secure_bzero(salt, sizeof(salt));
+        return -1;
+    }
+
+    crypto_sha256_hash(message, message_len, mprime + 8);
+    memcpy(mprime + 40, salt, sizeof(salt));
+    crypto_sha256_hash(mprime, sizeof(mprime), digest);
+    db[sizeof(db) - sizeof(salt) - 1] = 0x01;
+    memcpy(db + sizeof(db) - sizeof(salt), salt, sizeof(salt));
+    rsa_mgf1_sha256(db_mask, sizeof(db_mask), digest);
+    for (size_t i = 0; i < sizeof(db); i++) encoded[i] = (unsigned char)(db[i] ^ db_mask[i]);
+    encoded[0] &= 0x7fU;
+    memcpy(encoded + sizeof(db), digest, sizeof(digest));
+    encoded[sizeof(encoded) - 1] = 0xbc;
+
+    int status = rsa_private_apply(signature, encoded, key);
+    if (!status) *signature_len = sizeof(encoded);
+    crypto_secure_bzero(salt, sizeof(salt));
+    crypto_secure_bzero(mprime, sizeof(mprime));
+    crypto_secure_bzero(digest, sizeof(digest));
+    crypto_secure_bzero(db, sizeof(db));
+    crypto_secure_bzero(db_mask, sizeof(db_mask));
+    crypto_secure_bzero(encoded, sizeof(encoded));
+    return status;
+}
+
+int crypto_rsa2048_pkcs1_v15_sha256_sign(
+    unsigned char signature[CRYPTO_RSA2048_MODULUS_SIZE],
+    const unsigned char digest[32],
+    const CryptoRsaPrivateKey *key
+) {
+    unsigned char encoded[CRYPTO_RSA2048_MODULUS_SIZE];
+    const size_t separator = sizeof(encoded) - sizeof(g_sha256_digest_info_prefix) - 33U;
+    if (!signature || !digest || !key || key->modulus_len != sizeof(encoded)) return -1;
+    encoded[0] = 0;
+    encoded[1] = 1;
+    memset(encoded + 2, 0xff, separator - 2);
+    encoded[separator] = 0;
+    memcpy(encoded + separator + 1, g_sha256_digest_info_prefix, sizeof(g_sha256_digest_info_prefix));
+    memcpy(encoded + sizeof(encoded) - 32, digest, 32);
+    int status = rsa_private_apply(signature, encoded, key);
+    crypto_secure_bzero(encoded, sizeof(encoded));
     return status;
 }

@@ -173,7 +173,7 @@ static u64 elapsed_ns(u64 ticks) {
     return (u64)(((__uint128_t)ticks * uptime_scale) >> 32);
 }
 
-static void console_output(u8 byte) {
+void console_output(u8 byte) {
 #ifdef GREENFIELD_UEFI
     framebuffer_byte(byte);
 #endif
@@ -181,8 +181,8 @@ static void console_output(u8 byte) {
     serial_byte(byte);
 }
 
-/* Kernel diagnostics only. Keep the current line separate from the 64 completed lines. */
-void console_byte(u8 byte) {
+/* Keep the current line separate from the 64 completed lines. */
+static void log_byte(u8 byte) {
     if (!__atomic_test_and_set(&log_lock, __ATOMIC_ACQUIRE)) {
         KernelLogLine *line = &log_lines[log_next];
         if (!log_len) line->ticks = boot_tsc() - boot_tsc_start;
@@ -194,6 +194,10 @@ void console_byte(u8 byte) {
         } else if (log_len + 1 < sizeof line->text) line->text[log_len++] = (char)byte;
         __atomic_clear(&log_lock, __ATOMIC_RELEASE);
     }
+}
+
+void console_byte(u8 byte) {
+    log_byte(byte);
     console_output(byte);
 }
 
@@ -233,9 +237,7 @@ static void boot_hex(u64 value) {
     }
 }
 
-void boot_ready(void) {
-    if (boot_stamp[BOOT_PROMPT_READY]) return;
-    boot_mark(BOOT_PROMPT_READY);
+static void boot_emit_timings(void) {
     serial_text("\nboot-timing: ");
     boot_hex(boot_entry_tsc);
     for (u32 i = 0; i < BOOT_PHASES; i++) {
@@ -256,6 +258,20 @@ void boot_ready(void) {
 }
 #endif
 
+void boot_ready(void) {
+    static bool first_prompt;
+    if (first_prompt) return;
+    first_prompt = true;
+    boot_mark(BOOT_PROMPT_READY);
+#ifdef GREENFIELD_UEFI
+    if (efi_booted)
+        for (const char *s = "kernel: first shell prompt ready\n"; *s; s++) log_byte((u8)*s);
+#endif
+#ifdef BOOT_TIMING
+    boot_emit_timings();
+#endif
+}
+
 static int console_input_byte(void) {
 #ifdef GREENFIELD_UEFI
     int byte = xhci_keyboard_read();
@@ -266,7 +282,7 @@ static int console_input_byte(void) {
     return (in8(COM1 + 5) & 1) ? in8(COM1) : -1;
 }
 
-int console_read_ready(void) {
+static int console_next_input(void) {
     static bool skip_lf;
     for (;;) {
         int byte = console_input_byte();
@@ -275,6 +291,29 @@ int console_read_ready(void) {
         skip_lf = byte == '\r';
         if (!skip) return skip_lf ? '\n' : byte;
     }
+}
+
+static u8 typeahead[256], typeahead_read, typeahead_write;
+static bool typeahead_full;
+
+int console_read_ready(void) {
+    typeahead_full = false;
+    if (typeahead_read != typeahead_write) return typeahead[typeahead_read++];
+    return console_next_input();
+}
+
+bool console_take_interrupt(void) {
+    for (u32 i = 0; i < 8; i++) {
+        int byte = console_next_input();
+        if (byte < 0) break;
+        if (byte == 3) return true;
+        if ((u8)(typeahead_write + 1) != typeahead_read) typeahead[typeahead_write++] = (u8)byte;
+        else if (!typeahead_full) {
+            typeahead_full = true;
+            serial_text("kernel: console typeahead full; dropping input other than Ctrl+C\n");
+        }
+    }
+    return false;
 }
 
 void console_irq(bool enable) {
@@ -1271,6 +1310,12 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_WRITE: {
         if (len <= 256 && user_range(&current->vm, arg, len, false)) {
             const u8 *bytes = (const u8 *)arg;
+#ifdef GREENFIELD_SSH
+            if (current->capture_output) {
+                process_capture_write(bytes, len);
+                frame->rax = len;
+            } else
+#endif
             if (frame->rax == BOOT_WRITE && current->output)
                 frame->rax = (u64)ram_write(current->output, bytes, len);
             else {
@@ -1311,6 +1356,9 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     }
 #endif
     case BOOT_RUN:
+#ifdef GREENFIELD_SSH
+    case BOOT_RUN_CAPTURE:
+#endif
     case BOOT_EXIT:
     case BOOT_SHUTDOWN:
     case BOOT_REBOOT:

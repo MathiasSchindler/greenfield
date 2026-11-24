@@ -1,4 +1,5 @@
 #include "../commands.h"
+#include "../shell_args.h"
 #include "../../projects/kernel/boot_image.h"
 
 #define PROMPT "greenfield> "
@@ -34,10 +35,6 @@ typedef struct Editor {
 
 static void write_bytes(const void *p, usize len) {
     if (boot_call(BOOT_WRITE, (usize)p, len) != (i64)len) boot_exit(1);
-}
-
-static void skip_space(const char *line, usize len, usize *at) {
-    while (*at < len && line[*at] == ' ') (*at)++;
 }
 
 static void write_repeat(char byte, usize count) {
@@ -341,51 +338,6 @@ static bool read_line(Editor *edit, const History *history) {
     }
 }
 
-static bool read_word(const char *line, usize len, usize *at, char word[BOOT_WORD]) {
-    usize n = 0;
-    char quote = 0;
-    while (*at < len) {
-        char ch = line[*at];
-        if (!quote && (ch == ' ' || ch == '>' || ch == '&')) break;
-        (*at)++;
-        if (ch == quote) quote = 0;
-        else if (!quote && (ch == '\'' || ch == '"')) quote = ch;
-        else word[n++] = ch;
-    }
-    word[n] = 0;
-    return !quote;
-}
-
-static bool parse(const char *line, usize len, BootArgs *args, bool *background) {
-    usize at = 0;
-    args->count = 0;
-    args->output[0] = 0;
-    args->append = false;
-    *background = false;
-    skip_space(line, len, &at);
-    while (at < len && line[at] != '>' && line[at] != '&') {
-        if (args->count == BOOT_ARG_MAX || !read_word(line, len, &at, args->word[args->count]))
-            return false;
-        args->count++;
-        skip_space(line, len, &at);
-    }
-    if (args->count && !args->word[0][0]) return false;
-    if (at < len && line[at] == '>') {
-        at++;
-        if (at < len && line[at] == '>') { args->append = true; at++; }
-        skip_space(line, len, &at);
-        if (!args->count || !read_word(line, len, &at, args->output) || !args->output[0]) return false;
-        skip_space(line, len, &at);
-    }
-    if (at < len && line[at] == '&') {
-        if (!args->count || args->output[0]) return false;
-        *background = true;
-        at++;
-        skip_space(line, len, &at);
-    }
-    return at == len;
-}
-
 static void show_help(const char *name) {
     if (name) {
         for (usize i = 0; i < sizeof commands / sizeof *commands; i++) {
@@ -506,7 +458,7 @@ BOOT_MAIN void _start(void) {
         if (!read_line(&edit, &history)) continue;
         remember(&history, &edit.line);
         bool background;
-        if (!parse(edit.line.text, edit.line.len, &args, &background)) { BOOT_WARN("invalid command syntax\n"); continue; }
+        if (!shell_parse(edit.line.text, edit.line.len, &args, &background)) { BOOT_WARN("invalid command syntax\n"); continue; }
         if (!args.count) continue;
         const char *name = args.word[0];
         bool leave = command_is(name, "exit");

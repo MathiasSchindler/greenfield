@@ -15,6 +15,8 @@
 #define IMAGE_INPUT 2048
 #define IMAGE_SCHED_BENCH 4096
 #define IMAGE_RTL8168_TEST 8192
+#define IMAGE_SSH_SERVER 16384
+#define IMAGE_REMOTE 32768
 
 #ifndef __ASSEMBLER__
 #include "base.h"

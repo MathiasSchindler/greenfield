@@ -18,6 +18,7 @@ typedef struct Task {
     Cpu *worker;
     SysFrame saved;
     TaskState state;
+    bool interrupted;
     u32 id, status, preemptions, wait_id;
     u64 deadline;
     BootSchedResult bench;
@@ -59,14 +60,29 @@ static void enqueue(u32 slot, u64 now) {
     runnable[(head + count++) % TASKS] = (u8)slot;
 }
 
-static bool needs_quantum(void) {
+static bool foreground_interruptible(const Cpu *cpu) {
+    const BootChain *chain = cpu->chain;
+    return chain && chain->depth > 1 && !chain->spaces[chain->depth].may_input;
+}
+
+static bool needs_quantum(const Cpu *cpu) {
     if (count) return true;
+    if (!running && foreground_interruptible(cpu)) return true;
     for (u32 slot = 0; slot < TASKS; slot++) {
         TaskState state = tasks[slot].state;
         if (state == TASK_CONSOLE || state == TASK_NET || state == TASK_WAIT_AP ||
             state == TASK_WAIT_JOB || state == TASK_QUERY || state == TASK_SLEEP) return true;
     }
     return false;
+}
+
+void scheduler_refresh_quantum(const Cpu *cpu) { quantum(needs_quantum(cpu)); }
+
+static SysFrame *interrupt_foreground(Cpu *cpu) {
+    console_output('^');
+    console_output('C');
+    console_output('\n');
+    return process_exit_status(cpu, BOOT_INTERRUPTED);
 }
 
 static Task *job_after(u32 id) {
@@ -170,15 +186,23 @@ static void earlier(IdleWait *wait, u64 at) {
     if (at && (!wait->deadline || at < wait->deadline)) wait->deadline = at;
 }
 
-static IdleWait service_waiters(bool idle) {
+static IdleWait service_waiters(Cpu *cpu, bool idle) {
     collect_workers();
     IdleWait wait = {0};
     for (u32 slot = 0; slot < TASKS; slot++) {
         wait.console |= tasks[slot].state == TASK_CONSOLE;
         wait.network |= tasks[slot].state == TASK_NET;
     }
+    Task *foreground = &tasks[0];
+    bool can_interrupt = foreground_interruptible(cpu) &&
+        (foreground->state == TASK_NET || foreground->state == TASK_SLEEP || foreground->state == TASK_QUERY);
+    wait.console |= can_interrupt;
     if (wait.console && idle) console_irq(true);
     u64 now = clock_ns();
+    if (can_interrupt && console_take_interrupt()) {
+        foreground->interrupted = true;
+        enqueue(0, now);
+    }
     bool tx = false, device_ok = true;
     if (wait.network) {
         net_distribute(idle ? 1 : NET_RX_BUDGET);
@@ -258,7 +282,11 @@ static SysFrame *dispatch(Cpu *cpu) {
     if (task->bench.id && !task->bench.assigned) task->bench.assigned = boot_tsc();
     if (cpu->current != task->space) enter_space(cpu, task->space);
     else process_resume(task->space);
-    quantum(needs_quantum());
+    if (task->interrupted) {
+        task->interrupted = false;
+        return interrupt_foreground(cpu);
+    }
+    scheduler_refresh_quantum(cpu);
     return &task->saved;
 }
 
@@ -266,7 +294,7 @@ static SysFrame *schedule(Cpu *cpu) {
     if (count) return dispatch(cpu);
     quantum(false);
     for (;;) {
-        IdleWait wait = service_waiters(true);
+        IdleWait wait = service_waiters(cpu, true);
         if (count) {
             if (wait.console) console_irq(false);
             if (wait.network) net_finish_wait();
@@ -303,9 +331,11 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
             if (cpu->current && cpu->current->query_worker) exit_secondary(cpu, BOOT_QUERY_TIMEOUT);
             return frame;
         }
-        (void)service_waiters(false);
+        if (!running && foreground_interruptible(cpu) && console_take_interrupt())
+            return interrupt_foreground(cpu);
+        (void)service_waiters(cpu, false);
         if (!count) {
-            quantum(needs_quantum());
+            scheduler_refresh_quantum(cpu);
             return frame;
         }
         Task *task = &tasks[running];
@@ -350,7 +380,7 @@ SysFrame *scheduler_finish_job(Cpu *cpu, u32 status) {
     space_destroy(job->space);
     job->status = status;
     job->state = TASK_DONE;
-    (void)service_waiters(false);
+    (void)service_waiters(cpu, false);
     return schedule(cpu);
 }
 

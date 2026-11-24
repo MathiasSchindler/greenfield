@@ -149,6 +149,11 @@ waits out the rest of the 10 ms before sending SIPIs. USB reset and
 recovery delays are unchanged, and the prompt still comes after both
 USB setup (or a reported failure) and SMP verification. The physical UEFI
 path does not overlap the two.
+On UEFI, `dmesg` timestamps `kernel: first shell prompt ready` after the
+prompt is drawn. Unlike `kernel: x86-64 booted`, this includes userland
+startup and any boot DHCP, but neither includes firmware or GRUB time.
+Initial DHCP includes approximately 600 ms of address-conflict probes
+even when the server responds immediately.
 
 On QEMU and the in-tree emulator, the fast image first tries three
 roughly 2 ms PIT samples and accepts their median only if they are in
@@ -259,7 +264,12 @@ On the USB keyboard or a serial terminal:
 | Ctrl+R | Search backward by substring. Press Ctrl+R again for an older match, Enter to run it, Right to edit it, or Ctrl+C to cancel. |
 | Left / Right, Home / End | Move within the line. Ctrl+A and Ctrl+E also go to the beginning and end. |
 | Backspace / Delete | Remove a character before or at the cursor. Ctrl+D deletes at the cursor or exits on an empty line. |
-| Ctrl+C, Ctrl+U, Ctrl+K | Cancel the current input, erase before the cursor, or erase after the cursor, respectively. |
+| Ctrl+C, Ctrl+U, Ctrl+K | Cancel the current input, erase before the cursor, or erase after the cursor, respectively. Ctrl+C also stops a foreground command running on the boot CPU (exit status 130), except commands that handle their own input. |
+
+Ctrl+C does not stop background jobs or commands dispatched to secondary
+CPUs. Ctrl+Alt+Del is not a reset shortcut; use `reboot` from the shell.
+`netprobe` is a foreground test fixture, not a general-purpose background
+server. Use Ctrl+C to stop it; use `netbench` to probe a LAN peer.
 
 `kernel-check` also requires Node.js and `timeout`; `KERNEL_TIMEOUT` sets its
 per-boot deadline (default 15 seconds). The interactive target has no
@@ -756,6 +766,67 @@ the same when comparing a future MSI build.
 For automated coverage, `make kernel-network-check` exercises sampled
 traffic and ICMP loss; add `KERNEL_NETWORK_POLL_FIXTURE=1` to exercise the
 same checks without a NIC interrupt route.
+
+### Experimental SSH diagnostic shell
+
+SSH is not in the default image and does not start at boot. An SSH build
+accepts one RSA public key for the `greenfield` user. Start it with `sshd`
+at the local prompt after IPv4 is configured (default port 2222). Use
+local Ctrl+C to stop the listener. It requires RDRAND and uses
+Curve25519/SHA-256, RSA/SHA-256 and AES-128-GCM. It accepts one session at
+a time, allows 10 seconds for login, and limits established sessions to
+two minutes idle and 15 minutes total. It does not rekey. Use only on a
+trusted test network, not an Internet-facing interface.
+
+Generate a **client** key with `ssh-keygen -t rsa -b 3072 -f ~/.ssh/greenfield`
+on the client. Copy only `greenfield.pub` to the build host. On the build
+host, provision a dedicated **host** key once, in a directory outside the
+repository (replace `/path/to/greenfield.pub` with the copied file):
+
+```sh
+umask 077
+sshdir="$HOME/.local/share/greenfield/ssh-lenovo"
+install -d -m 0700 "$sshdir"
+openssl genrsa -traditional -out "$sshdir/host.pem" 2048
+openssl rsa -in "$sshdir/host.pem" -traditional -outform DER -out "$sshdir/host.der"
+openssl pkey -in "$sshdir/host.pem" -pubout -out "$sshdir/host-public.pem"
+ssh-keygen -i -m PKCS8 -f "$sshdir/host-public.pem" > "$sshdir/host.pub"
+awk '{print $2}' "$sshdir/host.pub" | base64 -d > "$sshdir/host.blob"
+awk '{print $2}' /path/to/greenfield.pub | base64 -d > "$sshdir/authorized.blob"
+```
+
+Keep the same host key for subsequent builds. The private key **is
+embedded in the resulting binaries**; keep the directory and any copy
+of the image private. Do not commit or distribute them. If untrusted
+users can read the EFI partition, do not install this build there.
+Build a separate Lenovo test image from the repository root:
+
+```sh
+make -C src/projects/kernel KERNEL_BOOT=uefi KERNEL_UEFI_LENOVO_XHCI=1 \
+  KERNEL_UEFI_RTL8168_NET=1 KERNEL_UEFI_AMDVI=1 KERNEL_FAST_BOOT=1 \
+  KERNEL_SSH_DIR="$sshdir" kernel
+```
+
+The resulting `BOOTX64.EFI` is under
+`$sshdir/x86_64/uefi/lenovo-xhci/rtl8168-net/amdvi/fast-boot/ssh/esp/EFI/BOOT/`.
+Do not overwrite a known-good EFI image. Copy `host.pub` to the client
+over a trusted path, then pin it before connecting (`IP` is the address
+shown by `netinfo`):
+
+```sh
+printf 'greenfield-lenovo %s\n' "$(cat host.pub)" > ~/.ssh/greenfield_known_hosts
+ssh -T -p 2222 -i ~/.ssh/greenfield -o IdentitiesOnly=yes \
+  -o HostKeyAlias=greenfield-lenovo -o UserKnownHostsFile=~/.ssh/greenfield_known_hosts \
+  -o StrictHostKeyChecking=yes greenfield@IP
+```
+
+Type `help` to list the allowed commands, or append `netinfo` to the
+`ssh` command for one-shot execution. This is a line-oriented diagnostic
+shell with captured command output, not the local console: it has no PTY,
+job control, redirection, password authentication, or forwarding. An
+authorized client can read RAM files using `cat`. On the build host,
+`make kernel-ssh-check KERNEL_TIMEOUT=45` exercises this service in
+loopback-only QEMU using disposable keys and an OpenSSH client.
 
 ### Docs
 

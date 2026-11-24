@@ -21,15 +21,17 @@ bool guest_poweroff_supported(void);
 i64 platform_reboot(void);
 _Noreturn void panic(const char *message);
 void console_byte(u8 byte);
+void console_output(u8 byte);
 void console_hex(u64 value, u32 width);
 void serial_text(const char *text);
 int console_read_ready(void);
+bool console_take_interrupt(void);
 void console_irq(bool enable);
+void boot_ready(void);
 
 #ifdef BOOT_TIMING
 static inline u64 boot_stamp_now(void) { return boot_tsc(); }
 void boot_mark(BootPhase phase);
-void boot_ready(void);
 #ifdef GREENFIELD_UEFI
 void boot_uefi_mark(BootUefiPhase phase);
 void boot_uefi_add(BootUefiPhase phase, u64 started);
@@ -37,7 +39,6 @@ void boot_uefi_add(BootUefiPhase phase, u64 started);
 #else
 static inline u64 boot_stamp_now(void) { return 0; }
 static inline void boot_mark(BootPhase phase) { (void)phase; }
-static inline void boot_ready(void) {}
 static inline void boot_uefi_mark(BootUefiPhase phase) { (void)phase; }
 static inline void boot_uefi_add(BootUefiPhase phase, u64 started) { (void)phase; (void)started; }
 #endif

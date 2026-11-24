@@ -48,7 +48,7 @@ static u8 guest_ip[4];
 static u8 mac[6];
 static u64 lease_end;
 static unsigned short listener;
-static bool active;
+static bool active, listen_on_handshake;
 static Conn connections[CONNECTIONS];
 static Payload pool[BUFFERS];
 static u32 buffers_used, buffers_peak;
@@ -613,7 +613,7 @@ static void incoming(u8 *packet, usize len) {
             if (occupied) c->ack = true;
             return;
         }
-        if (!n) {
+        if (!n && (!listen_on_handshake || (flags & FIN))) {
             if ((flags & FIN) && seq == c->rcv) {
                 c->rcv++;
                 c->closing = c->eof = c->ack = true;
@@ -710,7 +710,7 @@ static void send_queued(Conn *c, u64 now) {
     }
 }
 
-bool tcp_listen_requests(unsigned short port) {
+static bool listen_tcp(unsigned short port, bool on_handshake) {
     Net net;
     if (!port || listener || active || !net_open(&net, false) || !net.config.address ||
         time_ns() >= net.config.expires) return false;
@@ -720,8 +720,13 @@ bool tcp_listen_requests(unsigned short port) {
     lease_end = net.config.expires;
     sequence = (u32)time_ns();
     listener = port;
+    listen_on_handshake = on_handshake;
     return true;
 }
+
+bool tcp_listen_requests(unsigned short port) { return listen_tcp(port, false); }
+
+bool tcp_listen_connections(unsigned short port) { return listen_tcp(port, true); }
 
 i64 tcp_connect(Net *net, u32 address, unsigned short port) {
     return tcp_connect_until(net, address, port, time_ns() + 3 * NET_SECOND);

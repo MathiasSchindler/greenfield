@@ -54,6 +54,7 @@
 #define BOOT_SLEEP 49
 #define BOOT_RTL8168_TEST 50
 #define BOOT_NET_TRAFFIC 51
+#define BOOT_RUN_CAPTURE 52
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -76,7 +77,7 @@ enum {
     BOOT_NET_LINK_CHANGED = -5,
     BOOT_BLOCK_ERROR = -6, BOOT_UNSUPPORTED = -7,
     BOOT_JOB_RUNNING = 256, BOOT_MAX_CPUS = 16, BOOT_BACKGROUND_MAX = 8,
-    BOOT_FAULT_BASE = 128, BOOT_QUERY_TIMEOUT = 160
+    BOOT_FAULT_BASE = 128, BOOT_INTERRUPTED = 130, BOOT_QUERY_TIMEOUT = 160
 };
 enum { BOOT_BLOCK_MAX = 64 * 1024 };
 typedef struct BootBlockRead {
@@ -127,7 +128,7 @@ typedef struct BootQueryResult {
 _Static_assert(sizeof(BootQuery) <= 4096, "query command fits on the argument page");
 enum { BOOT_JOB_STATUS, BOOT_JOB_WAIT, BOOT_JOB_PREEMPTIONS, BOOT_JOB_NEXT };
 
-enum { BOOT_PROC_MAX = BOOT_MAX_CPUS + BOOT_BACKGROUND_MAX + 3, BOOT_PROC_NAME = 24 };
+enum { BOOT_PROC_MAX = BOOT_MAX_CPUS + BOOT_BACKGROUND_MAX + 4, BOOT_PROC_NAME = 24 };
 enum {
     BOOT_PROC_RUNNING, BOOT_PROC_READY, BOOT_PROC_CONSOLE, BOOT_PROC_NET, BOOT_PROC_CHILD,
     BOOT_PROC_JOB, BOOT_PROC_QUERY, BOOT_PROC_SLEEP, BOOT_PROC_WORKER_IDLE, BOOT_PROC_DONE
@@ -164,6 +165,14 @@ typedef struct BootArgs {
     char output[BOOT_WORD];
     bool append;
 } BootArgs;
+
+enum { BOOT_CAPTURE_MAX = 8192 };
+typedef struct BootCapture {
+    BootArgs args;
+    usize size;
+    bool truncated;
+    char data[BOOT_CAPTURE_MAX];
+} BootCapture;
 
 typedef struct BootFile {
     char name[BOOT_WORD];

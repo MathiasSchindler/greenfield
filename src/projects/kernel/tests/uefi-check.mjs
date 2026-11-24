@@ -284,13 +284,16 @@ async function checkShell(command) {
         assert(!upper.slice(9).flat().some(Boolean) && lower.slice(9).flat().some(Boolean),
             `expected ${mixed[column + 1]} to descend below ${mixed[column]}'s baseline`);
     }
-    const shell = async line => {
-        const start = output.length;
-        guest.stdin.write(line + "\n");
-        while (!output.slice(start).includes("\ngreenfield> ")) {
+    const waitAfter = async (start, text) => {
+        while (!output.slice(start).includes(text)) {
             if (guest.exitCode !== null || guest.signalCode !== null) throw new Error("UEFI guest exited early");
             await delay(20, undefined, { signal: deadline });
         }
+    };
+    const shell = async line => {
+        const start = output.length;
+        guest.stdin.write(line + "\n");
+        await waitAfter(start, "\ngreenfield> ");
         return output.slice(start).split("\n").slice(1, -1).join("\n");
     };
     const inventory = await verifyInventory(await shell("lspci"));
@@ -303,6 +306,10 @@ async function checkShell(command) {
     const log = await shell("dmesg");
     assert.match(log, /^\[\d+\.\d{3} ms\] kernel: UEFI GOP console$/m);
     assert.match(log, /^\[\d+\.\d{3} ms\] kernel: USB HID boot keyboard ready$/m);
+    const kernelBooted = /^\[(\d+\.\d{3}) ms\] kernel: x86-64 booted$/m.exec(log);
+    const prompt = /^\[(\d+\.\d{3}) ms\] kernel: first shell prompt ready$/m.exec(log);
+    assert(kernelBooted && prompt && Number(prompt[1]) >= Number(kernelBooted[1]));
+    assert.equal(log.match(/kernel: first shell prompt ready/g)?.length, 1);
     assert([...log.matchAll(/^\[\d+\.(\d{3}) ms\]/gm)].some(match => match[1] !== "000"),
         "expected dmesg to preserve sub-millisecond timing");
     assert.equal(/kernel: PCI [\da-f]{2}:/.test(log), trace);
@@ -319,6 +326,19 @@ async function checkShell(command) {
             assert.match(startup, /address 10\.0\.2\.15 mask 255\.255\.255\.0 gateway 0\.0\.0\.0 dns 0\.0\.0\.0\nnetwork: boot DHCP configured IPv4\n/);
             assert.match(netinfo, /^IPv4: DHCP$/m);
             assert.match(await shell("nettraffic"), /^DHCPv4  [1-9]\d*  \d+  [1-9]\d*  \d+$/m);
+            for (let attempt = 0; attempt < 2; attempt++) {
+                const start = output.length;
+                guest.stdin.write("netprobe\n");
+                await waitAfter(start, "netprobe: ready\n");
+                await key("ctrl", "c");
+                await waitAfter(start, "netprobe: ready\n^C\nexit status 130\ngreenfield> ");
+            }
+            guest.stdin.write("nettraffic 60\n");
+            await waitFor("nettraffic 60\nnettraffic: sampling\n");
+            guest.stdin.write("echo AFTER-");
+            await delay(100, undefined, { signal: deadline });
+            guest.stdin.write("\x03CANCEL\n");
+            await waitFor("^C\nexit status 130\ngreenfield> echo AFTER-CANCEL\nAFTER-CANCEL\ngreenfield> ");
         }
     } else assert.match(netinfo, /^driver: none \(unsupported PCI network device\)$/m);
     // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.

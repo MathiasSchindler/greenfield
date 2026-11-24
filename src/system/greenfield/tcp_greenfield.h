@@ -16,6 +16,8 @@ TcpMetrics tcp_metrics(void);
 
 /* For client-first protocols: accept only after receiving request data. */
 bool tcp_listen_requests(unsigned short port);
+/* For server-first protocols: accept once the TCP handshake is complete. */
+bool tcp_listen_connections(unsigned short port);
 i64 tcp_connect(Net *net, u32 address, unsigned short port);
 i64 tcp_connect_until(Net *net, u32 address, unsigned short port, u64 deadline);
 void tcp_wait(u64 deadline);

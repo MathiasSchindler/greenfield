@@ -49,7 +49,7 @@ u64 time_ns(void) {
 }
 
 int platform_random_bytes(u8 *out, usize len) {
-#ifdef GREENFIELD_DOCS_TLS
+#if defined(GREENFIELD_DOCS_TLS) || defined(GREENFIELD_SSH)
     u32 a = 1, b, c = 0, d;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
     if (!(c & (1u << 30))) return -1;

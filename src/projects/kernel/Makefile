@@ -135,6 +135,9 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BOOT_TRACE)),/boot-trace)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS)),/docs-tls)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_AES)),/aes)
+ifneq ($(KERNEL_SSH_DIR),)
+BUILD := $(abspath $(KERNEL_SSH_DIR))/$(patsubst $(ROOT)/build/kernel/%,%,$(BUILD))/ssh
+endif
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
@@ -170,13 +173,15 @@ OBJECTS += $(BUILD)/virtio_blk.o
 KERNEL_FLAGS += -DGREENFIELD_DOCS_TLS
 endif
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_AP_READY)),-DGREENFIELD_AP_READY)
+KERNEL_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_FAST_BOOT)),-DGREENFIELD_FAST_BOOT)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
 BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
 programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)
 USER_COMMANDS := $(call programs,$$3 == "tool")
 NET_COMMANDS := $(call programs,$$3 == "net")
-USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(filter-out $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd gndworker),$(call programs,1))))
+SKIP_PROGRAMS := $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd gndworker) $(if $(KERNEL_SSH_DIR),,sshd)
+USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(filter-out $(SKIP_PROGRAMS),$(call programs,1))))
 vpath %.c $(addprefix $(ROOT)/src/userland/,$(USER_COMMANDS) $(NET_COMMANDS))
 TARGET := --target=x86_64-unknown-none-elf -march=x86-64
 CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
@@ -184,7 +189,7 @@ CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
 	-mno-red-zone -mgeneral-regs-only -Wall -Wextra -Werror -Wconversion \
 	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I. -I$(ROOT)/src/shared
 DOCS_AES_CPU := $(if $(filter 1,$(KERNEL_DOCS_AES)),$(comma)+aes$(comma)+ssse3$(comma)+pclmulqdq)
-QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on)$(if $(filter 1,$(KERNEL_DOCS_TLS)),$(comma)+rdrand)$(DOCS_AES_CPU) -m $(QEMU_MEMORY) \
+QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on)$(if $(filter 1,$(KERNEL_DOCS_TLS))$(KERNEL_SSH_DIR),$(comma)+rdrand)$(DOCS_AES_CPU) -m $(QEMU_MEMORY) \
 	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CORES),threads=$(KERNEL_THREADS) -nodefaults \
 	-monitor none -nic none -no-reboot \
 	-device isa-debug-exit,iobase=0xf4,iosize=4 $(QEMU_BOOT_ARGS)
@@ -211,6 +216,7 @@ NET_COMMON := $(addprefix $(BUILD)/guest/,base.o arch.o runtime/dns_greenfield.o
 DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
 	-I$(GUEST) -ffunction-sections -fdata-sections -MMD -MP
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
+$(BUILD)/guest/runtime/os_greenfield.o: DOCS_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
 GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode)) $(GUEST_TRANSPORT) $(GUEST_IO)
 GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch runtime/os_greenfield gnd_ap_worker gnd_reader))
@@ -239,6 +245,10 @@ conformance-symbols: $(BUILD)/docs.user.elf $(BUILD)/echo.user.elf
 .DELETE_ON_ERROR:
 .PHONY: kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-boot-bench boot-timing-run kernel-docs-check kernel-memory-check
 kernel: $(IMAGE)
+
+.PHONY: kernel-ssh-check
+kernel-ssh-check:
+	+node tests/ssh-check.mjs "$(KERNEL_TIMEOUT)" "$(MAKE)" "$(QEMU)"
 
 .PHONY: kernel-gnd-run kernel-gnd-check
 ifeq ($(KERNEL_GND),1)
@@ -416,8 +426,8 @@ $(BUILD)/elf.o: elf.c elf.h $(ROOT)/src/shared/base.h Makefile | $(BUILD)
 $(BUILD)/init.user.o: $(ROOT)/src/system/init/init.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) boot_image.h programs.inc Makefile | $(BUILD)
-	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_GND)),-Oz -DGREENFIELD_GND) $(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DBOOT_AUTO_DHCP) -c $< -o $@
+$(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/userland/commands.h $(ROOT)/src/userland/shell_args.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) boot_image.h programs.inc Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_GND)),-Oz -DGREENFIELD_GND) $(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DBOOT_AUTO_DHCP) $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH) -c $< -o $@
 
 $(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -491,6 +501,26 @@ $(BUILD)/guest/doc.o: $(DOCS)/core/doc.c Makefile
 $(BUILD)/docs.user.elf: $(DOCS_OBJECTS) user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 \
 		-T user.ld $(DOCS_OBJECTS) -o $@
+
+ifneq ($(KERNEL_SSH_DIR),)
+SSH := $(ROOT)/src/userland/sshd
+SSH_OBJECTS := $(addprefix $(BUILD)/guest/,sshd.o ssh_transport.o ssh_keys.o \
+	crypto/aes.o crypto/aes_gcm.o crypto/aes_portable.o crypto/crypto_util.o \
+	crypto/curve25519.o crypto/rsa.o crypto/sha256.o crypto/sha512.o) $(NET_COMMON)
+
+$(BUILD)/guest/sshd.o $(BUILD)/guest/ssh_transport.o: $(BUILD)/guest/%.o: $(SSH)/%.c Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(BUILD)/guest/ssh_keys.o: $(SSH)/ssh_keys.S $(KERNEL_SSH_DIR)/host.der $(KERNEL_SSH_DIR)/host.blob $(KERNEL_SSH_DIR)/authorized.blob Makefile
+	mkdir -p $(@D)
+	$(CC) $(TARGET) -I"$(KERNEL_SSH_DIR)" -c $< -o $@
+
+$(BUILD)/sshd.user.elf: $(SSH_OBJECTS) user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@
+
+-include $(SSH_OBJECTS:.o=.d)
+endif
 
 $(BUILD)/guest/gnd_start.o: gnd_start.c $(BOOT_HEADER) | $(BUILD)
 	mkdir -p "$(@D)"
