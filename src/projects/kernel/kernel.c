@@ -910,6 +910,7 @@ SysFrame *kernel_user_fault(const TrapFrame *frame, Cpu *cpu) {
 
 SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     Space *current = cpu->current;
+    if (frame->rax == BOOT_SCHED_SAMPLE) return scheduler_sample(cpu, frame, arg, len);
     if (current->query_worker) {
         if (frame->rax == BOOT_QUERY_DONE && (!len ||
             (len <= BOOT_QUERY_OUTPUT_MAX && user_range(&current->vm, arg, len, false))))

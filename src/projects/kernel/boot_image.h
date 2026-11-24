@@ -13,6 +13,7 @@
 #define IMAGE_QUERY_WORKER 512
 #define IMAGE_BLOCK 1024
 #define IMAGE_INPUT 2048
+#define IMAGE_SCHED_BENCH 4096
 
 #ifndef __ASSEMBLER__
 #include "base.h"

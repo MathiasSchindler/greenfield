@@ -86,6 +86,7 @@ i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
     child->may_query = (image->flags & IMAGE_QUERY_OWNER) != 0;
     child->may_block = (image->flags & IMAGE_BLOCK) != 0;
     child->may_input = (image->flags & IMAGE_INPUT) != 0;
+    child->may_sched_bench = (image->flags & IMAGE_SCHED_BENCH) != 0;
     if (child->on_ap && (child->may_net || child->may_shutdown || child->may_configure_net ||
         child->may_block || child->may_input))
         panic("secondary CPU program requires a boot CPU device");

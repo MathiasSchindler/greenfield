@@ -89,6 +89,17 @@ emu-smp-check: emu
 	sh "$(EMU_DIR)/tests/check-smp.sh" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin "$(TIMEOUT)"
 	node "$(EMU_DIR)/tests/check-stdin.mjs" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin --cpus 2
 
+SCHEDBENCH_RUNS ?= 3
+SCHEDBENCH_WORK ?= 8000000
+SCHEDBENCH_ENGINE ?= both
+.PHONY: kernel-schedbench
+kernel-schedbench: emu
+	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0 KERNEL_AP_READY=0
+	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0 KERNEL_AP_READY=1
+	node src/projects/kernel/tests/schedbench.mjs "$(SCHEDBENCH_RUNS)" "$(SCHEDBENCH_WORK)" \
+		"$(SCHEDBENCH_ENGINE)" "$(SCHEDBENCH_RESULTS)" "$(EMU_BIN)" "$(EMU_QEMU)" \
+		build/kernel/x86_64/kernel.bin build/kernel/x86_64/ap-ready/kernel.bin
+
 emu-net-check: emu
 	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
 	node "$(EMU_DIR)/tests/check-net.mjs" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin

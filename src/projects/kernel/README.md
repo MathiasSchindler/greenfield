@@ -614,3 +614,47 @@ edits while a background load runs. Run it with `KERNEL_CPUS=1` to exercise
 preemption and with `KERNEL_CPUS=2` to exercise pinned concurrency.
 Combine `KERNEL_DOCS_SHARED=1` with `KERNEL_DOCS_LOAD=1` to run background
 Docs alongside two CPU jobs and a foreground ping.
+
+### Measuring scheduler policies
+
+`make kernel-schedbench` builds the normal Multiboot kernel and a separate
+`KERNEL_AP_READY=1` candidate. The candidate lets an idle AP take the oldest
+AP-eligible background job in the boot CPU's runnable queue before that
+job starts. The boot CPU remains free to start it locally; live tasks
+never migrate. The normal build retains its launch-time placement policy.
+
+The harness runs eight checksum-verified `schedbench` jobs with equal or
+uneven sizes, as well as an uneven wave with foreground CPU work and
+short interactive shell probes. Each wave does the same total background
+work. It alternates policies on each engine at 1, 2, 4 and 8 vCPUs and at
+8 vCPUs with two virtual threads per core. This tests the eight available
+background slots; virtual SMT topology does not reproduce physical SMT.
+The interactive command can also be tried by hand:
+
+```text
+schedbench part 8000000 42 &
+wait 1
+schedbench result 1
+```
+
+Use the job ID printed by the shell. Results contain logical CPU,
+whether the job moved before starting, queued/assigned/start/end guest
+TSC timestamps, and a checksum. The last eight sample slots are indexed
+by job ID modulo eight; these are diagnostics, not a persistent job log.
+
+Set `SCHEDBENCH_RUNS` (default 3 QEMU pairs per cell), `SCHEDBENCH_WORK` (iterations
+per equal-sized job), `SCHEDBENCH_ENGINE=emu|qemu|both`, or
+`SCHEDBENCH_RESULTS=/absolute/new-file.json` for raw data. QEMU defaults
+to multi-threaded TCG; set `SCHEDBENCH_ACCEL=kvm` on a suitable x86-64
+Linux host. QEMU reports host wave throughput from the first submission
+through the final wait, including shell submission overhead. Interactive
+wall timings cover only probes that started while background work was
+outstanding. The serially scheduled emulator runs one deterministic pair
+per cell plus a targeted AP handoff check. Its virtual ticks are useful
+for placement comparisons, not host multicore speedup.
+Queue latency starts after ELF loading. Estimated idle/queued time uses
+benchmark dispatch and worker-end timestamps; it does not sample hardware
+idle residency or include kernel exit time. Each job placed on an AP
+implies one dispatch IPI and one completion IPI; the report excludes
+other interrupts. Use more repetitions before treating the tail estimates
+as stable.

@@ -10,7 +10,8 @@ typedef struct Space {
     usize entry;
     u32 output, link_generation;
     bool may_shutdown, may_net, may_configure_net, on_ap, may_background, net_opened;
-    bool may_query, query_worker, may_block, may_input;
+    bool may_query, query_worker, may_block, may_input, may_sched_bench;
+    BootSchedSample sched_sample;
 } Space;
 
 enum { BOOT_DEPTH = 3 };

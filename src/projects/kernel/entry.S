@@ -388,7 +388,7 @@ serial_entry:
 quantum_entry:
     testb $3, 8(%rsp)
     jnz .Lquantum_user
-    jmp dispatch_entry
+    jmp .Llapic_eoi
 .Lquantum_user:
     user_irq 0xf2
 
@@ -396,7 +396,7 @@ quantum_entry:
 .globl xhci_entry
 xhci_entry:
     testb $3, 8(%rsp)
-    jz dispatch_entry
+    jz .Llapic_eoi
     user_irq XHCI_VECTOR
 #endif
 
@@ -407,13 +407,23 @@ pic_spurious_entry:
 .globl ap_work_entry
 ap_work_entry:
     lock incl %gs:CPU_WORK_IPIS
+    jmp .Llapic_eoi
 .globl dispatch_entry
 dispatch_entry:
+#ifdef GREENFIELD_AP_READY
+    testb $3, 8(%rsp)
+    jnz .Ldispatch_user
+#endif
+.Llapic_eoi:
     push %rax
     movabs $(LAPIC_BASE + LAPIC_EOI), %rax
     movl $0, (%rax)
     pop %rax
     iretq
+#ifdef GREENFIELD_AP_READY
+.Ldispatch_user:
+    user_irq 0xf1
+#endif
 
 .globl ap_resume
 ap_resume:

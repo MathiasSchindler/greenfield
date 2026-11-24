@@ -19,6 +19,10 @@ typedef struct Task {
     TaskState state;
     u32 id, status, preemptions, wait_id;
     u64 deadline;
+    BootSchedResult bench;
+#ifdef GREENFIELD_AP_READY
+    bool ap_pending;
+#endif
 } Task;
 
 /* Slot zero follows the synchronous foreground chain; the APs only touch their dispatch records. */
@@ -26,6 +30,7 @@ static Task tasks[TASKS] = {[0] = {.state = TASK_RUNNING}};
 static Space background[BOOT_BACKGROUND_MAX];
 static u8 runnable[TASKS];
 static u32 head, count, running, next_id;
+static BootSchedResult samples[BOOT_BACKGROUND_MAX];
 
 static void quantum(bool enable) {
     *lapic_reg(0x380) = enable ? QUANTUM_TICKS : 0;
@@ -81,12 +86,43 @@ static void net_finish_wait(void) {
     virtio_net_disarm();
 }
 
+static void run_remote(Task *job, Cpu *cpu) {
+    if (job->bench.id) job->bench.assigned = boot_tsc();
+    job->worker = cpu;
+    job->state = TASK_REMOTE;
+    dispatch_to(cpu, job->space);
+}
+
+static void save_sample(Task *task, u32 status, u32 cpu) {
+    if (status || !task->bench.id || !task->space->sched_sample.end) return;
+    task->bench.cpu = cpu;
+    task->bench.sample = task->space->sched_sample;
+    samples[task->id % BOOT_BACKGROUND_MAX] = task->bench;
+}
+
+#ifdef GREENFIELD_AP_READY
+static void promote_ready(void) {
+    for (u32 i = 0; i < count;) {
+        Task *job = &tasks[runnable[(head + i) % TASKS]];
+        if (!job->ap_pending) { i++; continue; }
+        Cpu *target = idle_secondary();
+        if (!target) return;
+        for (u32 j = i + 1; j < count; j++)
+            runnable[(head + j - 1) % TASKS] = runnable[(head + j) % TASKS];
+        count--;
+        job->ap_pending = false;
+        job->bench.promoted = 1;
+        run_remote(job, target);
+    }
+}
+#endif
+
 static void collect_workers(void) {
     for (u32 slot = 0; slot < TASKS; slot++) {
         Task *task = &tasks[slot];
         if ((task->state != TASK_REMOTE && task->state != TASK_WAIT_AP) ||
             load_acquire(&task->worker->dispatch.state) != DISPATCH_DONE) continue;
-        u32 status = join_secondary(task->worker);
+        u32 cpu = task->worker->id, status = join_secondary(task->worker);
         task->worker = 0;
         if (task->state == TASK_WAIT_AP) {
             space_destroy(task->ap_child);
@@ -94,10 +130,14 @@ static void collect_workers(void) {
             task->saved.rax = status;
             enqueue(slot);
         } else {
+            save_sample(task, status, cpu);
             space_destroy(task->space);
             task->status = status;
             task->state = TASK_DONE;
         }
+    #ifdef GREENFIELD_AP_READY
+        promote_ready();
+    #endif
     }
 }
 
@@ -186,6 +226,10 @@ static SysFrame *dispatch(Cpu *cpu) {
     count--;
     Task *task = &tasks[running];
     task->state = TASK_RUNNING;
+#ifdef GREENFIELD_AP_READY
+    task->ap_pending = false;
+#endif
+    if (task->bench.id && !task->bench.assigned) task->bench.assigned = boot_tsc();
     if (cpu->current != task->space) enter_space(cpu, task->space);
     quantum(needs_quantum());
     return &task->saved;
@@ -218,6 +262,13 @@ static SysFrame *block(Cpu *cpu, SysFrame *frame, TaskState state, u64 deadline)
 }
 
 SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
+#ifdef GREENFIELD_AP_READY
+    if (vector == DISPATCH_VECTOR) {
+        *lapic_reg(LAPIC_EOI) = 0;
+        if (!cpu->id) collect_workers();
+        return frame;
+    }
+#endif
     if (vector == QUANTUM_VECTOR) {
         *lapic_reg(LAPIC_EOI) = 0;
         if (cpu->id) {
@@ -265,6 +316,7 @@ void scheduler_discard_job(void) {
 SysFrame *scheduler_finish_job(Cpu *cpu, u32 status) {
     Task *job = &tasks[running];
     vm_activate_kernel();
+    save_sample(job, status, 0);
     space_destroy(job->space);
     cpu->current = 0;
     job->status = status;
@@ -283,6 +335,30 @@ bool scheduler_allows_call(const Cpu *cpu, u64 op) {
     if (!scheduler_is_job(cpu) || op == BOOT_EXIT || op == BOOT_CPU_ID || op == BOOT_CLOCK_SCALE) return true;
     return cpu->current->may_net && op != BOOT_READ && op != BOOT_RUN &&
            op != BOOT_START && op != BOOT_JOB;
+}
+
+SysFrame *scheduler_sample(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
+    Space *space = cpu->current;
+    frame->rax = (u64)BOOT_INVALID;
+    if (!space->may_sched_bench) return frame;
+    if (len == sizeof(BootSchedSample) && arg % _Alignof(BootSchedSample) == 0 &&
+        scheduler_is_job(cpu) && user_range(&space->vm, arg, len, false)) {
+        const BootSchedSample *sample = (const BootSchedSample *)arg;
+        if (!sample->start || sample->end < sample->start) return frame;
+        space->sched_sample = *sample;
+        return process_exit_status(cpu, 0);
+    }
+    if (!cpu->id && !scheduler_is_job(cpu) && len == sizeof(BootSchedResult) &&
+        arg % _Alignof(BootSchedResult) == 0 && user_range(&space->vm, arg, len, true)) {
+        BootSchedResult *out = (BootSchedResult *)arg;
+        const BootSchedResult *sample = &samples[out->id % BOOT_BACKGROUND_MAX];
+        if (!out->id || out->id != sample->id) frame->rax = (u64)BOOT_NOT_FOUND;
+        else {
+            *out = *sample;
+            frame->rax = 0;
+        }
+    }
+    return frame;
 }
 
 SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
@@ -327,11 +403,17 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         Task *job = &tasks[slot];
         job->space = space;
         job->id = ++next_id;
-        job->worker = space->may_net ? 0 : idle_secondary();
-        if (job->worker) {
-            job->state = TASK_REMOTE;
-            dispatch_to(job->worker, space);
+        if (space->may_sched_bench) {
+            job->bench.id = job->id;
+            job->bench.queued = boot_tsc();
+        }
+        Cpu *target = space->may_net ? 0 : idle_secondary();
+        if (target) {
+            run_remote(job, target);
         } else {
+#ifdef GREENFIELD_AP_READY
+            job->ap_pending = !space->may_net;
+#endif
             job->saved = (SysFrame){.rdi = USER_ARGS, .ip = space->entry, .cs = 0x23,
                                     .flags = 0x202, .sp = USER_STACK_TOP - sizeof(u64), .ss = 0x1b};
             enqueue(slot);

@@ -48,6 +48,7 @@
 #define BOOT_UPTIME 43
 #define BOOT_REBOOT 44
 #define BOOT_NET_INFO 45
+#define BOOT_SCHED_SAMPLE 46
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -119,6 +120,17 @@ typedef struct BootQueryResult {
 } BootQueryResult;
 _Static_assert(sizeof(BootQuery) <= 4096, "query command fits on the argument page");
 enum { BOOT_JOB_STATUS, BOOT_JOB_WAIT, BOOT_JOB_PREEMPTIONS, BOOT_JOB_NEXT };
+
+typedef struct BootSchedSample {
+    u64 start, end;
+    u32 checksum;
+} BootSchedSample;
+
+typedef struct BootSchedResult {
+    u64 queued, assigned;
+    BootSchedSample sample;
+    u32 id, cpu, promoted;
+} BootSchedResult;
 
 typedef struct BootArgs {
     u32 count;
