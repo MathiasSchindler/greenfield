@@ -1,0 +1,136 @@
+#include "amdvi.h"
+#include "kernel.h"
+#include "vm.h"
+
+enum {
+    DEVICE_TABLE = 0x00, COMMAND_RING = 0x08, EVENT_RING = 0x10, CONTROL = 0x18,
+    EXCLUSION_BASE = 0x20, FEATURES = 0x30,
+    COMMAND_HEAD = 0x2000, COMMAND_TAIL = 0x2008, EVENT_HEAD = 0x2010, EVENT_TAIL = 0x2018,
+    STATUS = 0x2020, EVENT_OVERFLOW = 1, EVENT_PENDING = 2,
+    EVENT_RUNNING = 8, COMMAND_RUNNING = 16,
+    ENABLE = 1, EVENT_ENABLE = 4, COHERENT = 1 << 10, COMMAND_ENABLE = 1 << 12,
+    INVALIDATE_ALL = 8, INVALIDATE_DTE = 2, COMPLETION_WAIT = 1, IA_SUPPORT = 1 << 6, ADDRESS_MODE = 2,
+    DEVICE_PAGES = 512, EVENT_PAGES = 2, LOG_BYTES = EVENT_PAGES * PAGE
+};
+#define DMA_READ (1ull << 61)
+#define DMA_WRITE (1ull << 62)
+#define ENTRY_VALID 1ull
+#define TRANSLATION_VALID 2ull
+
+typedef struct Dte { u64 word[4]; } Dte;
+typedef struct AmdRecord { u64 lo, hi; } AmdRecord;
+_Static_assert(sizeof(Dte) * 65536 == DEVICE_PAGES * PAGE, "AMD-Vi requester table");
+_Static_assert(sizeof(AmdRecord) == 16, "AMD-Vi command and event record size");
+
+static volatile u8 *base;
+static const volatile AmdRecord *events;
+static usize event_head;
+
+static u64 read_reg(volatile u8 *mmio, usize reg) { return *(volatile u64 *)(mmio + reg); }
+static void write_reg(volatile u8 *mmio, usize reg, u64 value) { *(volatile u64 *)(mmio + reg) = value; }
+
+static bool map_region(u64 *root, const AmdDmaRegion *region, u64 **pool, const u64 *limit) {
+    usize first = (usize)region->start, end = (usize)region->end;
+    if (!first || first >= end || end > PHYS_LOW_LIMIT || (first | end) % PAGE) return false;
+    for (usize p = first; p < end; p += PAGE) {
+        u64 *entry = &root[p / LARGE_PAGE];
+        if (!*entry) {
+            if (*pool == limit) return false;
+            *entry = (usize)*pool | (1u << 9) | DMA_READ | DMA_WRITE | ENTRY_VALID;
+            *pool += PAGE / sizeof(u64);
+        }
+        u64 *leaf = (u64 *)(*entry & PTE_ADDR);
+        usize index = p % LARGE_PAGE / PAGE;
+        if (leaf[index]) return false;
+        leaf[index] = p | DMA_READ | (region->write ? DMA_WRITE : 0) | ENTRY_VALID;
+    }
+    return true;
+}
+
+const char *amdvi_preflight(volatile u8 *mmio) {
+    if ((read_reg(mmio, CONTROL) & (ENABLE | COMMAND_ENABLE | EVENT_ENABLE)) ||
+        (read_reg(mmio, STATUS) & (COMMAND_RUNNING | EVENT_RUNNING)))
+        return "AMD-Vi firmware translation or queues are already active";
+    if (!(read_reg(mmio, FEATURES) & IA_SUPPORT))
+        return "AMD-Vi does not support global invalidation";
+    if (read_reg(mmio, EXCLUSION_BASE) & 1) return "AMD-Vi has an enabled DMA exclusion range";
+    return 0;
+}
+
+const char *amdvi_start(volatile u8 *mmio, u8 flags, const AmdDmaDevice *devices, usize count) {
+    if (!count || count > 2) return "invalid AMD-Vi domain count";
+
+    /* Each driver's image is at most 2 MiB and can span two 2 MiB page-table windows. */
+    const usize pages = DEVICE_PAGES + 2 + EVENT_PAGES + 3 * count;
+    u8 *memory = vm_reserve_low_pages(pages);
+    if (!memory) return "no contiguous low memory for AMD-Vi tables";
+    Dte *table = (Dte *)memory;
+    AmdRecord *commands = (AmdRecord *)(memory + DEVICE_PAGES * PAGE);
+    volatile u64 *completion = (volatile u64 *)(memory + (DEVICE_PAGES + 1) * PAGE);
+    const volatile AmdRecord *log = (const volatile AmdRecord *)(memory + (DEVICE_PAGES + 2) * PAGE);
+    u64 *pool = (u64 *)(memory + (DEVICE_PAGES + 2 + EVENT_PAGES) * PAGE);
+    const u64 *limit = (const u64 *)(memory + pages * PAGE);
+    for (usize i = 0; i < count; i++) {
+        const AmdDmaDevice *dev = &devices[i];
+        if (table[dev->requester].word[0] || !dev->regions || dev->regions > 2 || pool == limit)
+            return "invalid AMD-Vi DMA domain layout";
+        u64 *root = pool;
+        pool += PAGE / sizeof *pool;
+        for (usize r = 0; r < dev->regions; r++)
+            if (!map_region(root, &dev->region[r], &pool, limit)) return "invalid AMD-Vi DMA region layout";
+        Dte *dte = &table[dev->requester];
+        dte->word[0] = (usize)root | (ADDRESS_MODE << 9) | DMA_READ | DMA_WRITE |
+            ENTRY_VALID | TRANSLATION_VALID;
+        dte->word[1] = i + 1;
+    }
+    /* Unowned requesters retain their firmware passthrough behavior (DTE.V = 0). */
+    commands[0] = (AmdRecord){(u64)INVALIDATE_ALL << 60, 0};
+    for (usize i = 0; i < count; i++)
+        commands[i + 1] = (AmdRecord){(u64)INVALIDATE_DTE << 60 | devices[i].requester, 0};
+    commands[count + 1] = (AmdRecord){(u64)COMPLETION_WAIT << 60 | (usize)completion | 1, 1};
+    __asm__ volatile("sfence" ::: "memory");
+
+    write_reg(mmio, DEVICE_TABLE, (usize)table | (DEVICE_PAGES - 1));
+    write_reg(mmio, COMMAND_RING, (usize)commands | (8ull << 56));
+    write_reg(mmio, EVENT_RING, (usize)log | (9ull << 56));
+    write_reg(mmio, COMMAND_HEAD, 0);
+    write_reg(mmio, COMMAND_TAIL, 0);
+    write_reg(mmio, EVENT_HEAD, 0);
+    write_reg(mmio, EVENT_TAIL, 0);
+    write_reg(mmio, STATUS, EVENT_OVERFLOW | EVENT_PENDING);
+    u64 control = ENABLE | EVENT_ENABLE | COHERENT | COMMAND_ENABLE |
+        ((flags & 1u) << 1) | ((flags & 6u) << 7) | ((flags & 8u) << 8);
+    write_reg(mmio, CONTROL, control);
+    write_reg(mmio, COMMAND_TAIL, (count + 2) * sizeof *commands);
+    u64 start = clock_ns();
+    while (*completion != 1 && clock_ns() - start < 100000000) cpu_relax();
+    if (*completion != 1 || !(read_reg(mmio, CONTROL) & ENABLE) || read_reg(mmio, EVENT_TAIL) ||
+        (read_reg(mmio, STATUS) & (EVENT_RUNNING | COMMAND_RUNNING)) != (EVENT_RUNNING | COMMAND_RUNNING))
+        return "AMD-Vi enable or invalidation did not complete; devices remain disabled";
+    base = mmio;
+    events = log;
+    return 0;
+}
+
+void amdvi_report_events(void) {
+    if (!base) return;
+    u64 status = read_reg(base, STATUS);
+    usize tail = read_reg(base, EVENT_TAIL) & (LOG_BYTES - sizeof(AmdRecord));
+    if (event_head == tail && !(status & (EVENT_OVERFLOW | EVENT_PENDING))) return;
+    for (usize i = 0; event_head != tail && i < 16; i++) {
+        const volatile AmdRecord *event = &events[event_head / sizeof *event];
+        u64 lo = event->lo, hi = event->hi;
+        serial_text("kernel: AMD-Vi event type=0x");
+        console_hex(lo >> 60, 1);
+        serial_text(" requester=0x");
+        console_hex((u16)lo, 4);
+        serial_text(" address=0x");
+        console_hex(hi, 16);
+        console_byte('\n');
+        event_head = (event_head + sizeof *event) % LOG_BYTES;
+    }
+    write_reg(base, EVENT_HEAD, event_head);
+    if (status & EVENT_OVERFLOW) serial_text("kernel: AMD-Vi event log overflowed\n");
+    /* Clear the sticky indication only when caught up; new records are checked by tail too. */
+    write_reg(base, STATUS, status & (EVENT_OVERFLOW | (event_head == tail ? EVENT_PENDING : 0)));
+}

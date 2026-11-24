@@ -17,10 +17,10 @@ enum {
 };
 
 typedef struct Trb { u64 ptr; u32 status, control; } Trb;
-typedef struct Ring { _Alignas(64) Trb trb[RING_SIZE]; u32 at, cycle; } Ring;
+typedef struct Ring { Trb *trb; u32 at, cycle; } Ring;
 typedef struct Erst { u64 addr; u32 size, reserved; } Erst;
 typedef struct Device {
-    _Alignas(4096) Ring control;
+    _Alignas(4096) Trb control[RING_SIZE];
     _Alignas(64) u32 context[32 * 16];
 } Device;
 typedef struct UsbPath {
@@ -29,15 +29,20 @@ typedef struct UsbPath {
 _Static_assert(sizeof(Trb) == 16 && sizeof(Erst) == 16, "xHCI DMA layout");
 
 /* These buffers are supervisor-only, physically contiguous and identity mapped. */
-static _Alignas(4096) Ring commands, keyboard;
-static Device devices[MAX_SLOTS];
-static _Alignas(4096) Trb events[RING_SIZE];
-static _Alignas(64) Erst erst;
-static _Alignas(64) u64 dcbaa[MAX_SLOTS + 1];
-static _Alignas(64) u64 scratchpad_table[MAX_SCRATCHPADS];
-static _Alignas(4096) u8 scratchpads[MAX_SCRATCHPADS][4096];
-static _Alignas(4096) u32 input[33 * 16];
-static _Alignas(64) u8 descriptors[MAX_DESCRIPTOR], report[8];
+#ifdef UEFI_AMDVI
+#define USB_DMA __attribute__((section(".dma.xhci")))
+#else
+#define USB_DMA
+#endif
+static USB_DMA _Alignas(4096) Trb command_trbs[RING_SIZE], keyboard_trbs[RING_SIZE], events[RING_SIZE];
+static USB_DMA Device devices[MAX_SLOTS];
+static USB_DMA _Alignas(64) Erst erst;
+static USB_DMA _Alignas(64) u64 dcbaa[MAX_SLOTS + 1];
+static USB_DMA _Alignas(64) u64 scratchpad_table[MAX_SCRATCHPADS];
+static USB_DMA _Alignas(4096) u8 scratchpads[MAX_SCRATCHPADS][4096];
+static USB_DMA _Alignas(4096) u32 input[33 * 16];
+static USB_DMA _Alignas(64) u8 descriptors[MAX_DESCRIPTOR], report[8];
+static Ring commands, keyboard, control_rings[MAX_SLOTS];
 static volatile u8 *cap, *op, *intr, *bells;
 static const PciDevice *controller;
 static u16 stopped_command;
@@ -217,7 +222,7 @@ static bool command(u32 kind, u64 address, u32 id) {
 static int control(u32 id, u8 request_type, u8 request, u32 value, u32 index, u32 length) {
     u64 packet = request_type | (u64)request << 8 | (u64)value << 16 |
                  (u64)index << 32 | (u64)length << 48;
-    Ring *ep0 = &devices[id - 1].control;
+    Ring *ep0 = &control_rings[id - 1];
     push(ep0, packet, 8, SETUP << 10 | IDT | (length ? 3u << 16 : 0));
     if (length) push(ep0, (usize)descriptors, length, DATA << 10 | DIR_IN);
     Trb *status = push(ep0, 0, 0, STATUS << 10 | IOC | (length ? 0 : DIR_IN)), event;
@@ -378,7 +383,8 @@ static const char *probe_device(UsbPath path, u32 slots) {
     u32 id = command_slot(ENABLE_SLOT, 0, 0);
     if (!id || id > slots) return "enable USB slot failed";
     Device *dev = &devices[id - 1];
-    dev->control.cycle = 1;
+    Ring *ep0 = &control_rings[id - 1];
+    *ep0 = (Ring){.trb = dev->control, .cycle = 1};
     dcbaa[id] = (usize)dev->context;
     clear_context(input, sizeof input);
     input[1] = 3;
@@ -387,7 +393,7 @@ static const char *probe_device(UsbPath path, u32 slots) {
     // Low/full-speed descendants use the nearest high-speed hub's translator.
     if (path.speed != USB_HIGH) input[context_words + 2] = path.tt_slot | path.tt_port << 8;
     u32 initial = path.speed == USB_HIGH ? 64 : 8;
-    endpoint_context(input + 2 * context_words, &dev->control, 4, initial, 0);
+    endpoint_context(input + 2 * context_words, ep0, 4, initial, 0);
     if (!command(ADDRESS_DEVICE, (usize)input, id)) return "USB address device failed";
     if (control(id, 0x80, 6, 0x100, 0, 18) || descriptors[0] != 18 || descriptors[1] != 1)
         return "USB device descriptor failed";
@@ -469,14 +475,14 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
         return "controller reset timed out";
     if (!(get(op, 8) & 1) || !msi_program(info, apic_id, vector)) return "4 KiB pages or MSI unavailable";
 
-    if (!dma_buffer(commands.trb, sizeof commands.trb, 64) ||
-        !dma_buffer(keyboard.trb, sizeof keyboard.trb, 64) ||
+    if (!dma_buffer(command_trbs, sizeof command_trbs, 64) ||
+        !dma_buffer(keyboard_trbs, sizeof keyboard_trbs, 64) ||
         !dma_buffer(events, sizeof events, 64) || !dma_buffer(&erst, sizeof erst, 64) ||
         !dma_buffer(dcbaa, sizeof dcbaa, 64) || !dma_buffer(input, sizeof input, 64) ||
         !dma_buffer(descriptors, sizeof descriptors, 64) || !dma_buffer(report, sizeof report, 64))
         return "invalid DMA buffer layout";
     for (u32 i = 0; i < slots; i++)
-        if (!dma_buffer(devices[i].control.trb, sizeof devices[i].control.trb, 64) ||
+        if (!dma_buffer(devices[i].control, sizeof devices[i].control, 64) ||
             !dma_buffer(devices[i].context, sizeof devices[i].context, 64))
             return "invalid USB slot DMA layout";
     if (scratch) {
@@ -487,7 +493,8 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
         }
         dcbaa[0] = (usize)scratchpad_table;
     }
-    commands.cycle = keyboard.cycle = 1;
+    commands = (Ring){.trb = command_trbs, .cycle = 1};
+    keyboard = (Ring){.trb = keyboard_trbs, .cycle = 1};
     erst = (Erst){(usize)events, RING_SIZE, 0};
     /* The controller may fetch the segment table as soon as ERSTBA is written. */
     pci_write16(info, 4, (u16)(pci_cmd | 4));

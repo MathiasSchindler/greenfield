@@ -44,5 +44,6 @@ bool net_udp_send(Net *net, u32 from, u32 to, u32 sport, u32 dport, const u8 *da
 const u8 *net_udp_data(const NetPacket *packet, u32 sport, u32 dport, usize *len);
 bool net_resolve(Net *net, const char *name, u32 *address);
 int net_echo(Net *net, u32 dest, u8 ttl, u32 id, u32 seq, u32 *peer, u64 *elapsed);
+int net_echo_payload(Net *net, u32 dest, u8 ttl, u32 id, u32 seq, u32 *peer, u64 *elapsed, usize payload);
 
 #endif

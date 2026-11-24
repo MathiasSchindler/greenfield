@@ -535,6 +535,36 @@ KERNEL_UEFI_RTL8168_NET=1` checks the startup DHCP path using QEMU virtio-net.
 Set `KERNEL_BOOT_DHCP_NO_SERVER=1` in the environment to test the timeout.
 These checks do not replace a physical RTL8168H test.
 
+### Experimental AMD-Vi isolation
+
+Append `KERNEL_UEFI_AMDVI=1` to the Lenovo network build to put the RTL8168H
+and xHCI in separate DMA domains. This writes
+`build/kernel/x86_64/uefi/lenovo-xhci/rtl8168-net/amdvi/esp/EFI/BOOT/BOOTX64.EFI`;
+it does not replace the regular build or install anything onto the ESP.
+Keep the known-good GRUB image when trying this profile.
+
+The domains use 4 KiB identity-addressed mappings only for dedicated driver
+DMA pages. The NIC can read but not write its TX payload pages; its rings and
+RX buffers are read/write. Driver state, application memory, and IOMMU tables
+are not mapped into either domain. Other requesters remain in passthrough.
+This does not isolate the whole platform, configure interrupt remapping, or
+prevent peer-to-peer paths that bypass the IOMMU. It protects normal DMA
+requests reaching AMD-Vi with the verified requester ID.
+
+The profile requires one inactive AMD-Vi unit with a verified IVRS and PCI
+identity, supported requester scopes, and no IVMD reserved-memory rules.
+It rejects aliases involving the target requesters, active firmware remapping,
+and active ATS or phantom functions on the target devices. It does not start
+the managed drivers with unrestricted DMA if preflight fails. On success it
+keeps AMD-Vi and its reserved tables in place until platform reset. Boot prints
+the result; `dmesg` drains and reports pending IOMMU events.
+
+Run the same OVMF `kernel-check` with `KERNEL_UEFI_AMDVI=1` to test an emulated
+AMD-Vi unit. It verifies real xHCI keyboard transfers and that a deliberately
+redirected xHCI write faults without changing an unmapped guest page. QEMU
+does not emulate the Lenovo RTL8168H. Bare-metal firmware policy and NIC
+operation with this profile still need verification on the Lenovo.
+
 ## Boot and program loading
 
 The Multiboot path starts in 32-bit protected mode and temporarily maps
@@ -642,6 +672,8 @@ traceroute example.com 6
 netcat HOST PORT [TEXT]
 tcpcheck HOST PORT
 curl [-I] http://HOST[:PORT][/PATH]
+nettraffic [SECONDS]
+netbench HOST [COUNT [ICMP_BYTES]]
 ```
 
 `dhcp` obtains the address, subnet mask, default gateway, and DNS server.
@@ -680,6 +712,42 @@ loopback-only forwarding.
 by virtio-net or RTL8168H. It shows link state when known, IPv4 configuration, and
 counters for interrupts, dropped endpoint packets, full TX queues, and TX
 resets. It does not acquire a lease or initialize the NIC.
+
+`nettraffic` shows cumulative frame and byte counts since boot. Use
+`nettraffic 10 &`, run traffic in the shell, then use `wait` to see the
+ten-second sample. Sampling needs link but not an IPv4 lease. The monitor
+does not bind a port, enable promiscuous mode, or capture payloads.
+RX counts frames taken from the NIC before endpoint delivery; TX counts
+frames accepted for transmission, not completions or proof of delivery.
+Bytes are the lengths at the driver boundary, without FCS or link overhead.
+Protocol rows are exclusive (DHCPv4 and DNSv4 are inferred from ports);
+destination MAC rows are a separate unicast/multicast/broadcast breakdown.
+The counters cannot see packets filtered or dropped by the NIC, or the
+experimental raw RTL8168H diagnostic path.
+
+For a polling baseline, run `nettraffic 10` on a quiet link, then repeat
+`nettraffic 10 &` with a nearby ICMP peer. Run `netbench PEER 60 8` and
+`netbench PEER 60 1472` in separate samples; use `wait` after each. `netbench`
+attempts one probe at a time and reports unanswered attempts and
+min/mean/p95/max round-trip times. It measures latency, not line-rate
+throughput. For a sustained load
+comparison, use the same fixed-size HTTP download and peer for each sample.
+If a workload can exceed the sample, lengthen the sample or record whether it
+finished inside the window.
+
+Record the elapsed sample time, RX polls with no ready descriptor, drain
+budget hits with more work pending, and scheduler network-service time. The
+latter is time spent in the instrumented service/drain paths, not total
+network or system CPU time. PIT timer waits count arms; timer wakes count
+actual PIT wakes while a network task was waiting, and polling wakes are the
+subset with no NIC interrupt route. The sampler itself keeps the network wait
+path active even on a quiet link. Check `netinfo` before and after for NIC
+completions, rejects and ring faults; an RX budget hit is not a dropped frame.
+Keep the peer, frame sizes, test duration, and traffic sampler configuration
+the same when comparing a future MSI build.
+For automated coverage, `make kernel-network-check` exercises sampled
+traffic and ICMP loss; add `KERNEL_NETWORK_POLL_FIXTURE=1` to exercise the
+same checks without a NIC interrupt route.
 
 ### Docs
 

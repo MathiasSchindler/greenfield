@@ -26,6 +26,12 @@ KERNEL_GND_RAM ?= 2G
 KERNEL_UEFI_LENOVO_XHCI ?= 0
 KERNEL_UEFI_RTL8168_TEST ?= 0
 KERNEL_UEFI_RTL8168_NET ?= 0
+KERNEL_UEFI_AMDVI ?= 0
+ifneq ($(KERNEL_UEFI_AMDVI),0)
+ifneq ($(KERNEL_UEFI_AMDVI):$(KERNEL_UEFI_RTL8168_NET),1:1)
+$(error KERNEL_UEFI_AMDVI=1 requires the Lenovo UEFI RTL8168 network profile)
+endif
+endif
 ifneq ($(KERNEL_UEFI_RTL8168_NET),0)
 ifneq ($(KERNEL_BOOT):$(KERNEL_UEFI_LENOVO_XHCI):$(KERNEL_UEFI_RTL8168_TEST):$(KERNEL_UEFI_RTL8168_NET),uefi:1:0:1)
 $(error KERNEL_UEFI_RTL8168_NET=1 requires Lenovo UEFI without the RTL8168 packet-test build)
@@ -123,6 +129,7 @@ BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(i
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),/rtl8168-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),/rtl8168-net)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),/amdvi)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BOOT_TRACE)),/boot-trace)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
@@ -136,11 +143,13 @@ ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
 OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o)
+OBJECTS += $(if $(filter 1,$(KERNEL_UEFI_AMDVI)),$(BUILD)/amdvi.o)
 KERNEL_FLAGS := -DGREENFIELD_UEFI $(if $(filter 1,$(KERNEL_UEFI_FAULT)),-DUEFI_FAULT_TEST)
 KERNEL_FLAGS += $(if $(filter trap,$(KERNEL_UEFI_FAULT)),-DUEFI_TRAP_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),-DUEFI_LENOVO_XHCI)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),-DUEFI_RTL8168_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DUEFI_RTL8168_NET)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-DUEFI_AMDVI)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_BOOT_TRACE)),-DUEFI_BOOT_TRACE)
 KERNEL_LINK := --defsym=kernel_load_base=0x2000000 -e uefi_entry
 QEMU_BOOT := sh uefi-qemu.sh "$(EFI_DIR)" "$(BUILD)/esp" "$(QEMU)"
@@ -286,7 +295,8 @@ endif
 kernel-check: $(IMAGE)
 ifeq ($(KERNEL_BOOT),uefi)
 	KERNEL_BOOT_TRACE=$(KERNEL_BOOT_TRACE) KERNEL_FAST_BOOT=$(KERNEL_FAST_BOOT) \
-		KERNEL_UEFI_RTL8168_NET=$(KERNEL_UEFI_RTL8168_NET) \
+		KERNEL_UEFI_RTL8168_NET=$(KERNEL_UEFI_RTL8168_NET) KERNEL_UEFI_AMDVI=$(KERNEL_UEFI_AMDVI) \
+		KERNEL_TEST_ELF="$(ELF)" \
 		node tests/uefi-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_THREADS)" "$(KERNEL_UEFI_FAULT)" $(QEMU_BOOT) $(QEMU_ARGS) $(QEMU_STDIO)
 else
 	node tests/shell-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_THREADS)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
@@ -335,6 +345,7 @@ $(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drive
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/kernel.o: drivers/virtio_blk.h
+$(BUILD)/kernel.o: drivers/amdvi.h
 
 $(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h kernel.h port.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
@@ -355,7 +366,10 @@ $(BUILD)/query.o: query.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/acpi.o: acpi.c acpi.h pci.h $(BOOT_HEADER) $(SHARED)/uefi_boot.h $(SHARED)/base.h Makefile | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/amdvi.o: drivers/amdvi.c drivers/amdvi.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/framebuffer.o: framebuffer.c framebuffer.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@

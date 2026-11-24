@@ -18,6 +18,9 @@
 #include "acpi.h"
 #include "framebuffer.h"
 #include "drivers/xhci.h"
+#ifdef UEFI_AMDVI
+#include "drivers/amdvi.h"
+#endif
 extern void xhci_entry(void);
 #endif
 
@@ -126,6 +129,9 @@ _Noreturn void stop(u32 code) {
 #ifdef GREENFIELD_UEFI
     if (efi_booted) xhci_keyboard_stop();
 #endif
+#ifdef UEFI_AMDVI
+    amdvi_report_events();
+#endif
 #if defined(UEFI_FAULT_TEST) || defined(UEFI_TRAP_TEST)
     if (efi_booted && code == 0x11) for (;;) __asm__ volatile("cli; hlt");
 #endif
@@ -195,7 +201,7 @@ void serial_text(const char *text) {
     while (*text) console_byte((u8)*text++);
 }
 
-static void console_hex(u64 value, u32 width) {
+void console_hex(u64 value, u32 width) {
     static const char digits[] = "0123456789abcdef";
     while (width) console_byte((u8)digits[(value >> (--width * 4)) & 15u]);
 }
@@ -539,6 +545,100 @@ static void uefi_map_usb(u64 address, usize size, bool write) {
 }
 
 #ifdef UEFI_LENOVO_XHCI
+static u64 amd_dma_base(const AmdIommu *unit) {
+    u32 bus = unit->requester >> 8;
+    if (bus < uefi_devices.ecam.first_bus || bus > uefi_devices.ecam.last_bus) return 0;
+    PciDevice dev = {.config = (volatile u8 *)(ECAM_VIRTUAL + ((usize)unit->requester << 12))};
+    u32 cap = unit->capability;
+    u64 base = (u64)pci_read32(&dev, cap + 8) << 32 | (pci_read32(&dev, cap + 4) & ~0x3fffu);
+    if ((pci_read32(&dev, 0) & 0xffffu) != 0x1022 || pci_read32(&dev, 8) >> 16 != 0x0806 ||
+        (pci_read32(&dev, cap) & 0xffu) != 0x0f || base != unit->base) return 0;
+    return base;
+}
+
+#ifdef UEFI_AMDVI
+static u16 pci_requester(const PciDevice *dev) {
+    return (u16)((u16)dev->bus << 8 | (u16)dev->slot << 3 | dev->function);
+}
+
+static bool quiesce_requester(const PciDevice *dev) {
+    u32 pcie = 0, cap = pci_read32(dev, 0x34) & 0xff;
+    for (u32 steps = 0; steps < 48 && cap; steps++) {
+        if (cap < 0x40 || cap > 0xfc || cap % 4) return false;
+        u32 value = pci_read32(dev, cap);
+        if ((value & 0xff) == 0x10) { pcie = cap; break; }
+        cap = value >> 8 & 0xff;
+    }
+    if ((!pcie && !efi_qemu) || pcie > 0xf4) return false;
+    if (pcie && pci_read32(dev, pcie + 8) & (1u << 9)) return false; /* Phantom functions */
+    for (u32 steps = 0, pos = 0x100; steps < 960 && pos; steps++) {
+        if (pos < 0x100 || pos > 0xffc || pos % 4) return false;
+        u32 ext = pci_read32(dev, pos);
+        if (!ext || ext == 0xffffffffu) break;
+        if ((ext & 0xffff) == 0x0f && (pos > 0xff8 || pci_read32(dev, pos + 4) & (1u << 31)))
+            return false; /* ATS enabled */
+        u32 next = ext >> 20;
+        if (next && next <= pos) return false;
+        pos = next;
+    }
+    u16 command = (u16)pci_read32(dev, 4) & (u16)~4u;
+    pci_write16(dev, 4, command);
+    if ((u16)pci_read32(dev, 4) != command) return false;
+    if (!pcie) return true;
+    u64 start = clock_ns();
+    do {
+        if (!(pci_read32(dev, pcie + 8) & (1u << 21))) return true;
+        cpu_relax();
+    } while (clock_ns() - start < 100000000);
+    return false;
+}
+
+static const char *check_amd_dma_units(void) {
+    const AcpiInfo *info = &uefi_devices;
+    if (info->other_iommu_present || !info->ivrs_units_valid || info->iommu_count != 1 || iommu_pci_count != 1)
+        return "isolation requires one verified AMD-Vi unit";
+    enum { APERTURE = 16 * KiB, SLOT = XHCI_LENOVO_APERTURE / PAGE };
+    u64 addr = amd_dma_base(&info->iommu[0]);
+    u64 ecam_first = info->ecam.base + (u64)info->ecam.first_bus * MiB;
+    u64 ecam_end = info->ecam.base + ((u64)info->ecam.last_bus + 1) * MiB;
+    if (!addr || !vm_mmio_range(addr, APERTURE) ||
+        (addr < ecam_end && ecam_first < addr + APERTURE))
+        return "unverified AMD-Vi MMIO aperture";
+    if ((!efi_qemu && (!rtl8168_pci.config || lenovo_xhci_count != 1)) ||
+        rtl8168_ambiguous || !uefi_xhci.config)
+        return "missing or ambiguous isolation requester";
+
+    extern const u8 __rtl_dma_start[], __rtl_dma_end[], __rtl_tx_start[], __rtl_tx_end[];
+    extern const u8 __xhci_dma_start[], __xhci_dma_end[];
+    const PciDevice *pci[2] = {&uefi_xhci, &rtl8168_pci};
+    AmdDmaDevice domain[2] = {
+        {pci_requester(pci[0]), 1, {{__xhci_dma_start, __xhci_dma_end, true}}},
+        {pci_requester(pci[1]), 2, {{__rtl_dma_start, __rtl_dma_end, true}, {__rtl_tx_start, __rtl_tx_end, false}}},
+    };
+    usize count = rtl8168_pci.config ? 2 : 1;
+    u8 flags = 0;
+    for (usize i = 0; i < count; i++) {
+        u8 policy;
+        if (!acpi_dma_scope(info, domain[i].requester, &policy))
+            return "AMD-Vi requester scope, alias, or reserved-memory policy is unsupported";
+        flags = policy;
+    }
+    uefi_map_usb(0, 0, false);
+    for (usize i = 0; i < APERTURE / PAGE; i++)
+        usb_pt[SLOT + i] = (addr + i * PAGE) | PTE_WRITE | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
+    vm_activate_kernel();
+    volatile u8 *mmio = (volatile u8 *)(XHCI_VIRTUAL + SLOT * PAGE);
+    const char *failure = amdvi_preflight(mmio);
+    if (failure) return failure;
+    for (usize i = 0; i < count; i++)
+        if (!quiesce_requester(pci[i])) return "could not quiesce AMD-Vi requester";
+    failure = amdvi_start(mmio, flags, domain, count);
+    if (failure) return failure;
+    serial_text(count == 2 ? "kernel: AMD-Vi isolates RTL8168H and xHCI; other requesters passthrough\n" :
+                             "kernel: AMD-Vi isolates xHCI; other requesters passthrough\n");
+    return 0;
+}
+#else
 static const char *check_amd_dma_units(void) {
     const AcpiInfo *info = &uefi_devices;
     if (!info->ivrs_present)
@@ -547,15 +647,8 @@ static const char *check_amd_dma_units(void) {
         return "cannot verify AMD-Vi units from IVRS and PCI";
     for (u32 i = 0; i < info->iommu_count; i++) {
         const AmdIommu *unit = &info->iommu[i];
-        u32 bus = unit->requester >> 8;
-        if (bus < info->ecam.first_bus || bus > info->ecam.last_bus || !vm_mmio_range(unit->base, PAGE))
-            return "AMD-Vi unit is outside the verified MMIO ranges";
-        PciDevice dev = {.config = (volatile u8 *)(ECAM_VIRTUAL + ((usize)unit->requester << 12))};
-        u32 cap = unit->capability;
-        u64 base = (u64)pci_read32(&dev, cap + 8) << 32 | (pci_read32(&dev, cap + 4) & ~0x3fffu);
-        if ((pci_read32(&dev, 0) & 0xffffu) != 0x1022 || pci_read32(&dev, 8) >> 16 != 0x0806 ||
-            (pci_read32(&dev, cap) & 0xffu) != 0x0f || base != unit->base)
-            return "AMD-Vi PCI capability does not match IVRS";
+        u64 base = amd_dma_base(unit);
+        if (!base || !vm_mmio_range(base, PAGE)) return "AMD-Vi PCI capability or MMIO range does not match IVRS";
         uefi_map_usb(base, PAGE, false);
         u64 control = *(const volatile u64 *)(XHCI_VIRTUAL + 0x18);
         uefi_map_usb(0, 0, false);
@@ -563,6 +656,7 @@ static const char *check_amd_dma_units(void) {
     }
     return 0;
 }
+#endif
 
 static const char *check_amd_dma(void) {
     static bool checked;
@@ -580,8 +674,10 @@ static void uefi_rtl8168_net_init(void) {
     if (efi_qemu && !rtl8168_pci.vendor) return;
     const char *failure = 0;
     if (!rtl8168_pci.vendor || rtl8168_ambiguous) failure = "missing or ambiguous controller";
+#ifndef UEFI_AMDVI
     else if (uefi_devices.other_iommu_present || (efi_qemu && (efi_iommu_pci || uefi_devices.ivrs_present)))
         failure = "unsupported IOMMU configuration";
+#endif
     else failure = check_amd_dma();
     if (!failure) {
         BootRtl8168Info info;
@@ -664,6 +760,9 @@ static void uefi_keyboard_init(void) {
         boot_uefi_mark(BOOT_USB_READY);
         serial_text("kernel: USB HID boot keyboard ready\n");
     }
+#ifdef UEFI_AMDVI
+    amdvi_report_events();
+#endif
 }
 #endif
 
@@ -1214,6 +1313,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_NET_BATCH:
     case BOOT_NET_TX_PENDING:
     case BOOT_NET_STATS:
+    case BOOT_NET_TRAFFIC:
         frame->rax = (u64)net_call(current, frame->rax, arg, len);
         return frame;
     case BOOT_FILE_LIST:
@@ -1258,6 +1358,9 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_LOG_READ:
         if (cpu != &boot_cpu || arg % _Alignof(BootLog) ||
             !user_range(&current->vm, arg, sizeof(BootLog), true)) break;
+#ifdef UEFI_AMDVI
+        if (!len) amdvi_report_events();
+#endif
         if (__atomic_test_and_set(&log_lock, __ATOMIC_ACQUIRE)) break;
         frame->rax = 0;
         if (len < log_count) {

@@ -139,13 +139,21 @@ typedef struct RtlDescriptor {
 _Static_assert(sizeof(RtlDescriptor) == 16, "RTL8168 DMA descriptor layout");
 
 /* These UEFI image addresses are identity-mapped, and never enter the page allocator. */
-static _Alignas(256) volatile RtlDescriptor tx_ring[TX_COUNT];
+#ifdef UEFI_AMDVI
+#define RTL_DMA __attribute__((section(".dma.rtl")))
+#define RTL_TX_DMA __attribute__((section(".dma.rtl.tx")))
+#else
+#define RTL_DMA
+#define RTL_TX_DMA
+#endif
+static RTL_DMA _Alignas(256) volatile RtlDescriptor tx_ring[TX_COUNT];
 /* Leave a CPU-owned descriptor immediately after EOR and keep any writeback there off driver state. */
-static _Alignas(4096) volatile struct {
+static RTL_DMA _Alignas(4096) volatile struct {
     RtlDescriptor ring[RX_COUNT];
     RtlDescriptor padding[256];
 } rx_dma;
-static _Alignas(256) u8 tx_buffers[TX_COUNT][RX_BYTES], rx_buffers[RX_COUNT][RX_BYTES];
+static RTL_TX_DMA _Alignas(256) u8 tx_buffers[TX_COUNT][RX_BYTES];
+static RTL_DMA _Alignas(256) u8 rx_buffers[RX_COUNT][RX_BYTES];
 static bool dma_unconfirmed;
 
 static volatile u16 *reg16(volatile u8 *mmio, usize offset) {

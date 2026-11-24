@@ -21,6 +21,7 @@ static struct {
     bool listener;
 } endpoints[NET_ENDPOINTS];
 static u64 endpoint_drops;
+static BootNetTraffic traffic;
 
 static u64 net_irqs, net_timer_arms, net_irq_waits;
 static BootNetConfig network_config = {
@@ -184,6 +185,58 @@ static void net_copy(u8 *out, const u8 *in, usize len) {
     __asm__ volatile("rep movsb" : "+D"(out), "+S"(in), "+c"(len) :: "memory");
 }
 
+static usize traffic_protocol(const u8 *p, usize len) {
+    enum { ETH_IPV4 = 0x0800, ETH_IPV6 = 0x86dd, VLAN = 0x8100, PROVIDER_VLAN = 0x88a8 };
+    usize start = 14;
+    u32 type = net_be16(p + 12);
+    for (u32 tags = 0; tags < 2 && (type == VLAN || type == PROVIDER_VLAN); tags++) {
+        if (len - start < 4) return BOOT_TRAFFIC_ETH_OTHER;
+        type = net_be16(p + start + 2);
+        start += 4;
+    }
+    if (type == BOOT_NET_ARP) return BOOT_TRAFFIC_ARP;
+    if (type == ETH_IPV6) return BOOT_TRAFFIC_IPV6;
+    if (type != ETH_IPV4) return BOOT_TRAFFIC_ETH_OTHER;
+    const u8 *ip = p + start;
+    usize header;
+    if (!net_ip_shape(ip, len - start, &header)) return BOOT_TRAFFIC_IPV4_OTHER;
+    usize size = net_be16(ip + 2);
+    if (size > len - start || size < header) return BOOT_TRAFFIC_IPV4_OTHER;
+    usize payload = size - header;
+    if (ip[9] == BOOT_NET_ICMP && payload >= 8) return BOOT_TRAFFIC_ICMP4;
+    bool udp = ip[9] == BOOT_NET_UDP;
+    if ((udp && payload < 8) || (!udp && (ip[9] != BOOT_NET_TCP || payload < 20)))
+        return BOOT_TRAFFIC_IPV4_OTHER;
+    u32 from = net_be16(ip + header), to = net_be16(ip + header + 2);
+    if (udp && ((from == 67 && to == 68) || (from == 68 && to == 67))) return BOOT_TRAFFIC_DHCP;
+    if (from == 53 || to == 53) return BOOT_TRAFFIC_DNS;
+    return udp ? BOOT_TRAFFIC_UDP4 : BOOT_TRAFFIC_TCP4;
+}
+
+static void traffic_add(BootTrafficCount *counts, usize bucket, usize len) {
+    counts[bucket].frames++;
+    counts[bucket].bytes += len;
+}
+
+static void traffic_record(BootTrafficCount *counts, const u8 *head, usize len,
+                           const u8 *tail, usize tail_len) {
+    u8 prefix[14 + 8 + 60 + 4];
+    if (tail_len && len < sizeof prefix) {
+        // Inspect only the headers; leave the validated TX loan in place.
+        net_copy(prefix, head, len);
+        net_copy(prefix + len, tail, min_size(tail_len, sizeof prefix - len));
+        head = prefix;
+    }
+    usize total = len + tail_len;
+    bool broadcast = true;
+    for (usize i = 0; i < 6; i++) broadcast &= head[i] == 0xff;
+    usize dest = broadcast ? BOOT_TRAFFIC_BROADCAST :
+                  (head[0] & 1u) ? BOOT_TRAFFIC_MULTICAST : BOOT_TRAFFIC_UNICAST;
+    traffic_add(counts, BOOT_TRAFFIC_TOTAL, total);
+    traffic_add(counts, traffic_protocol(head, total), total);
+    traffic_add(counts, dest, total);
+}
+
 static QueuedFrame *net_queue_slot(usize i, u32 position) {
     position %= ENDPOINT_DEPTH;
     return &endpoints[i].pages[position / 2][position % 2];
@@ -209,6 +262,7 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget) {
         i64 n = NIC(rx_peek, &p);
         if (n <= 0) return n;
         (*budget)--;
+        traffic_record(traffic.rx, p, (usize)n, 0, 0);
         u32 key = net_packet_key(p, (usize)n);
         bool arp_request = key == BOOT_NET_ENDPOINT(BOOT_NET_ARP, 0) && net_be16(p + 20) == 1;
         bool echo_request = key == NET_ECHO_REQUEST;
@@ -249,8 +303,13 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget) {
 }
 
 void net_distribute(usize budget) {
-    if (!net_rx_ready()) return;
+    traffic.polls++;
+    if (!net_rx_ready()) {
+        traffic.empty_polls++;
+        return;
+    }
     (void)net_read(0, 0, 0, &budget);
+    if (!budget && net_rx_ready()) traffic.budget_hits++;
     NIC(kick);
 }
 
@@ -272,6 +331,13 @@ void net_note_wait(bool timer) {
     if (timer) net_timer_arms++;
     else net_irq_waits++;
 }
+
+void net_note_timer_wake(bool polling) {
+    traffic.timer_wakes++;
+    if (polling) traffic.polling_wakes++;
+}
+
+void net_note_service(u64 start) { traffic.service_ns += clock_ns() - start; }
 
 i64 net_call(Space *current, u64 op, usize arg, usize len) {
     i64 status = 0;
@@ -327,6 +393,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             } else
 #endif
                 status = virtio_net_write((const u8 *)arg, len);
+            if (status > 0) traffic_record(traffic.tx, (const u8 *)arg, len, 0, 0);
         }
         return status;
     }
@@ -375,6 +442,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             }
             if (result <= 0) break;
             if (read) packet[done].len = (u32)result;
+            else traffic_record(traffic.tx, p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
             done++;
         }
         NIC(kick);
@@ -403,6 +471,15 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (arg == BOOT_NET_IRQ_WAITS) return (i64)net_irq_waits;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;
         return (i64)(arg == BOOT_NET_IRQS ? net_irqs : NIC(stat, arg));
+    case BOOT_NET_TRAFFIC:
+        if (!current->may_net || len != sizeof traffic || arg % _Alignof(BootNetTraffic) ||
+            !user_range(&current->vm, arg, len, true)) break;
+        traffic.timer_waits = net_timer_arms;
+        traffic.irq_waits = net_irq_waits;
+        traffic.interrupts = net_irqs;
+        traffic.endpoint_drops = endpoint_drops;
+        net_copy((u8 *)arg, (const u8 *)&traffic, sizeof traffic);
+        return 0;
     default:
         break;
     }

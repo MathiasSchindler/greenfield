@@ -320,6 +320,7 @@ trap_common:
 
 .globl pit_entry
 pit_entry:
+    incq pit_interrupts(%rip)
     testb $3, 8(%rsp)
     jnz .Lpit_user
     push %rax

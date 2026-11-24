@@ -128,6 +128,59 @@ static bool ivrs_units(const u8 *p, usize len, AcpiInfo *info) {
     return info->iommu_count != 0;
 }
 
+#ifdef UEFI_AMDVI
+static u16 le16(const u8 *p) { return (u16)(p[0] | (u16)p[1] << 8); }
+
+bool acpi_dma_scope(const AcpiInfo *info, u16 requester, u8 *flags) {
+    bool found = false;
+    for (usize at = 48; at < info->ivrs_size;) {
+        const u8 *block = info->ivrs + at;
+        usize end = le16(block + 2);
+        at += end;
+        if (block[0] >= 0x20 && block[0] <= 0x22) return false;
+        bool covered = false, range = false, alias = false;
+        u16 first = 0, target = 0;
+        for (usize pos = block[0] == 0x10 ? 24 : 40; pos < end;) {
+            const u8 *entry = block + pos;
+            u8 type = entry[0];
+            usize size = type < 0x40 ? 4 : 8;
+            if (size > end - pos) return false;
+            pos += size;
+            u16 id = le16(entry + 1);
+            if (range && type != 0 && type != 0x40 && type != 4) return false;
+            switch (type) {
+            case 0: case 0x40: break;
+            case 1: covered = true; break;
+            case 2: case 0x46: covered |= requester == id; break;
+            case 3: case 0x43: case 0x47:
+                first = id;
+                range = true;
+                alias = type == 0x43;
+                target = alias ? le16(entry + 5) : 0;
+                break;
+            case 4:
+                if (!range || id < first || (alias && (requester == target ||
+                    (requester >= first && requester <= id)))) return false;
+                covered |= !alias && requester >= first && requester <= id;
+                range = false;
+                break;
+            case 0x42:
+                if (requester == id || requester == le16(entry + 5)) return false;
+                break;
+            case 0x48:
+                if (requester == le16(entry + 5)) return false;
+                break;
+            default: return false;
+            }
+        }
+        if (!covered || range || (found && (*flags & 15u) != (block[1] & 15u))) return false;
+        *flags = block[1];
+        found = true;
+    }
+    return found;
+}
+#endif
+
 bool acpi_discover(const UefiBoot *boot, AcpiInfo *info) {
     const u8 *p = acpi_range(boot, boot->rsdp, 36);
     if (!p || !sig(p, "RSD PTR ", 8) || p[15] < 2 || !checksum(p, 20)) return false;
@@ -161,6 +214,12 @@ bool acpi_discover(const UefiBoot *boot, AcpiInfo *info) {
         if (is_ivrs) {
             info->ivrs_valid = !info->ivrs_present && table && size >= 48;
             info->ivrs_units_valid = info->ivrs_valid && ivrs_units(table, size, info);
+#ifdef UEFI_AMDVI
+            if (info->ivrs_units_valid && size <= sizeof info->ivrs) {
+                for (usize j = 0; j < size; j++) info->ivrs[j] = table[j];
+                info->ivrs_size = size;
+            }
+#endif
             info->ivrs_present = true;
             continue;
         }

@@ -311,17 +311,19 @@ static bool quoted_echo(const u8 *p, usize len, u32 from, u32 dest, u32 id, u32 
     return echo[0] == 8 && net_get16(echo + 4) == id && net_get16(echo + 6) == seq;
 }
 
-int net_echo(Net *net, u32 dest, u8 ttl, u32 id, u32 seq, u32 *peer, u64 *elapsed) {
+int net_echo_payload(Net *net, u32 dest, u8 ttl, u32 id, u32 seq, u32 *peer, u64 *elapsed, usize payload) {
+    u8 request[8 + 1472] = {8};
+    if (payload < 8 || payload > sizeof request - 8) die("invalid ICMP echo payload size");
+    usize size = 8 + payload;
     if (!net_bind(BOOT_NET_ICMP, id, false)) return 0;
-    u8 request[16] = {8};
     net_put16(request + 4, id);
     net_put16(request + 6, seq);
     u64 start = time_ns(), end = start + NET_SECOND;
     net_put32(request + 8, (u32)(start >> 32));
     net_put32(request + 12, (u32)start);
-    net_put16(request + 2, net_checksum(net_sum(0, request, sizeof request)));
+    net_put16(request + 2, net_checksum(net_sum(0, request, size)));
     do {
-        if (net_ip_send(net, net->config.address, dest, 1, ttl, request, sizeof request)) break;
+        if (net_ip_send(net, net->config.address, dest, 1, ttl, request, size)) break;
         net_wait(end);
     } while (time_ns() < end);
     NetPacket packet;
@@ -331,8 +333,8 @@ int net_echo(Net *net, u32 dest, u8 ttl, u32 id, u32 seq, u32 *peer, u64 *elapse
         const u8 *p = packet.frame + packet.header;
         if (net_checksum(net_sum(0, p, packet.len))) continue;
         int result = 0;
-        if (p[0] == 0 && !p[1] && packet.from == dest && packet.len == sizeof request &&
-            !memcmp(p + 4, request + 4, sizeof request - 4))
+        if (p[0] == 0 && !p[1] && packet.from == dest && packet.len == size &&
+            !memcmp(p + 4, request + 4, size - 4))
             result = 1;
         if ((p[0] == 3 || (p[0] == 11 && !p[1])) &&
             quoted_echo(p + 8, packet.len - 8, net->config.address, dest, id, seq))
@@ -344,4 +346,8 @@ int net_echo(Net *net, u32 dest, u8 ttl, u32 id, u32 seq, u32 *peer, u64 *elapse
         }
     } while (time_ns() < end);
     return 0;
+}
+
+int net_echo(Net *net, u32 dest, u8 ttl, u32 id, u32 seq, u32 *peer, u64 *elapsed) {
+    return net_echo_payload(net, dest, ttl, id, seq, peer, elapsed, 8);
 }

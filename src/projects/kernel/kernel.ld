@@ -36,7 +36,21 @@ SECTIONS {
 
     . = ALIGN(4K);
     __bss_start = .;
-    .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :zero
+    .bss (NOLOAD) : {
+        __rtl_dma_start = .;
+        *(.dma.rtl)
+        . = ALIGN(4K);
+        __rtl_dma_end = .;
+        __rtl_tx_start = .;
+        *(.dma.rtl.tx)
+        . = ALIGN(4K);
+        __rtl_tx_end = .;
+        __xhci_dma_start = .;
+        *(.dma.xhci)
+        . = ALIGN(4K);
+        __xhci_dma_end = .;
+        *(.bss .bss.*) *(COMMON)
+    } :zero
     __bss_end = .;
 
     . = ALIGN(4K) + 4K;

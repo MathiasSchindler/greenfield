@@ -39,6 +39,8 @@ PROGRAM(netcat,     net,     IMAGE_NET, "netcat HOST PORT [TEXT]")
 PROGRAM(curl,       net,     IMAGE_NET, "curl [-I] http://HOST[:PORT][/PATH] (fetch body or headers)")
 PROGRAM(tcpcheck,   net,     IMAGE_NET, "tcpcheck HOST PORT (test and time a TCP connection)")
 PROGRAM(netinfo,    tool,    IMAGE_NET, "netinfo (show network driver, link, IPv4 configuration and counters)")
+PROGRAM(nettraffic, net,     IMAGE_NET | IMAGE_BACKGROUND, "nettraffic [SECONDS (1..60)] [&] (count Ethernet traffic by direction and type)")
+PROGRAM(netbench,   net,     IMAGE_NET | IMAGE_BACKGROUND, "netbench HOST [COUNT [ICMP_BYTES]] [&] (measure ICMP round trips and loss)")
 PROGRAM(memprobe,   special, 0, "memprobe (check high-memory availability)")
 #ifndef GREENFIELD_GND
 PROGRAM(queryprobe, special, IMAGE_QUERY_OWNER, "queryprobe (exercise query workers)")

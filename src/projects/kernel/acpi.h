@@ -17,11 +17,18 @@ typedef struct AcpiInfo {
     bool ivrs_present, ivrs_valid, ivrs_units_valid, other_iommu_present;
     u32 iommu_count;
     AmdIommu iommu[4];
+#ifdef UEFI_AMDVI
+    usize ivrs_size;
+    u8 ivrs[4096];
+#endif
     u16 reset_port;
     u8 reset_value;
 } AcpiInfo;
 
 const UefiMemory *uefi_memory_at(const UefiBoot *boot, usize offset);
 bool acpi_discover(const UefiBoot *boot, AcpiInfo *info);
+#ifdef UEFI_AMDVI
+bool acpi_dma_scope(const AcpiInfo *info, u16 requester, u8 *flags);
+#endif
 
 #endif

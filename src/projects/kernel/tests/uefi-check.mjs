@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, rmdir, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -13,9 +13,10 @@ const trace = process.env.KERNEL_BOOT_TRACE === "1";
 const overlap = process.env.KERNEL_FAST_BOOT === "1" && Number(cpus) > 1;
 const bootDhcp = process.env.KERNEL_UEFI_RTL8168_NET === "1";
 const noDhcp = process.env.KERNEL_BOOT_DHCP_NO_SERVER === "1";
+const isolated = process.env.KERNEL_UEFI_AMDVI === "1";
 const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
-const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? "" : "";
-assert(["", "active", "inactive"].includes(iommu));
+const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? (isolated ? "isolated" : "") : "";
+assert(["", "active", "inactive", "isolated"].includes(iommu));
 assert(["", "1", "empty"].includes(hub), "expected KERNEL_UEFI_USB_HUB=1 or empty");
 if (hub === "1") {
     const keyboard = qemu.indexOf("usb-kbd,bus=xhci.0,port=2");
@@ -42,17 +43,21 @@ const downstream = fault !== "0" ? [] : [
     "-blockdev", "driver=null-co,node-name=inventory-media,read-only=on",
     "-device", "nvme,bus=inventory-disk,drive=inventory-media,serial=inventory",
 ];
-if (iommu) downstream.push("-device", "amd-iommu");
+if (iommu) downstream.push("-device", iommu === "isolated" ? "amd-iommu,dma-remap=on,intremap=off" : "amd-iommu");
+if (iommu === "isolated") downstream.push("-trace", "enable=amdvi_page_fault");
 if (bootDhcp) downstream.push("-netdev", `user,id=dhcp,restrict=on${noDhcp ? ",ipv4=off" : ""}`,
     "-device", "virtio-net-pci,netdev=dhcp,disable-modern=on");
-if (iommu === "active") downstream.push("-S", "-qtest", `unix:${qtest},server=on,wait=off`, "-qtest-log", "/dev/null");
+if (["active", "isolated"].includes(iommu))
+    downstream.push("-qtest", `unix:${qtest},server=on,wait=off`, "-qtest-log", "/dev/null");
+if (iommu === "active") downstream.push("-S");
 const guest = spawn(timeout, [seconds, ...qemu, ...downstream, "-qmp", `unix:${monitor},server=on,wait=off`],
-    { stdio: ["pipe", "pipe", "inherit"] });
+    { stdio: ["pipe", "pipe", iommu === "isolated" ? "pipe" : "inherit"] });
 guest.stdin.on("error", () => {});
 const exited = once(guest, "close");
 exited.catch(() => {});
-let output = "", qmp;
+let output = "", dmaTrace = "", qmp;
 guest.stdout.setEncoding("utf8").on("data", chunk => output += chunk.replaceAll("\r", ""));
+guest.stderr?.setEncoding("utf8").on("data", chunk => dmaTrace += chunk);
 
 async function waitFor(text) {
     while (!output.includes(text)) {
@@ -75,12 +80,54 @@ async function connect(path) {
     return socket;
 }
 
-async function armTestIommu() {
+async function qtestCall(socket, op, ...args) {
+    const reply = once(socket, "data", { signal: deadline });
+    socket.write(`${op} ${args.map(value => `0x${value.toString(16)}`).join(" ")}\n`);
+    const result = /^(?:OK)(?: (0x[\da-f]+))?$/.exec((await reply)[0].toString().trim());
+    assert(result, `qtest ${op} failed`);
+    return result[1] && BigInt(result[1]);
+}
+
+async function checkDeniedDma(command, controller, key, shell) {
+    const symbols = execFileSync("llvm-nm", [process.env.KERNEL_TEST_ELF], { encoding: "utf8", timeout: 5000 });
+    const symbol = name => {
+        const address = new RegExp(`^([\\da-f]+) [bB] ${name}$`, "m").exec(symbols);
+        assert(address, `missing DMA fixture symbol ${name}`);
+        return BigInt(`0x${address[1]}`);
+    };
+    const table = symbol("erst"), target = symbol("__rtl_tx_start");
+    const [, bus, slot, fn] = controller;
+    const id = BigInt(`0x${bus}`) * 256n + BigInt(`0x${slot}`) * 8n + BigInt(fn);
+    const ecam = /PCI ECAM base=(0x[\da-f]+)/.exec(output);
+    const cfg = BigInt(ecam[1]) + id * 4096n;
     const socket = await connect(qtest);
+    const read = (size, addr) => qtestCall(socket, `read${size}`, addr);
+    const write = (size, addr, value) => qtestCall(socket, `write${size}`, addr, value);
     try {
-        const reply = once(socket, "data", { signal: deadline });
-        socket.write("writeq 0xfed80018 0x1\n");
-        assert.equal((await reply)[0].toString().trim(), "OK");
+        await command("stop");
+        const barLo = await read("l", cfg + 0x10n);
+        assert.equal(barLo & 7n, 4n);
+        const bar = (await read("l", cfg + 0x14n)) << 32n | barLo & ~15n;
+        const intr = bar + (await read("l", bar + 0x18n)) + 0x20n;
+        assert.equal(await read("l", intr + 0x10n), table & 0xffffffffn);
+        assert(!output.includes("AMD-Vi event type="), "unexpected fault before the denial fixture");
+        const guard = [0x1122334455667788n, 0x8877665544332211n];
+        await write("q", target, guard[0]);
+        await write("q", target + 8n, guard[1]);
+        // Redirect the emulated xHCI event ring to a page that belongs to the RTL domain.
+        await write("q", table, target);
+        await write("l", intr + 0x18n, target);
+        await write("l", intr + 0x14n, table >> 32n);
+        await command("cont");
+        await key("a");
+        assert.deepEqual([await read("q", target), await read("q", target + 8n)], guard,
+            "xHCI modified a page outside its DMA domain");
+        await shell("dmesg");
+        // QEMU 10.2 can zero the fault address in its event record; the trace has the actual IOVA.
+        assert.match(dmaTrace, new RegExp(`amdvi_page_fault:?.* address 0x${target.toString(16)}\\b`));
+        assert.match(output, new RegExp(`AMD-Vi event type=0x2 requester=0x${id.toString(16).padStart(4, "0")} ` +
+            `address=0x(?:0{16}|${target.toString(16).padStart(16, "0")})\\n`));
+        console.log("PASS: AMD-Vi blocked an xHCI DMA write to an unmapped RTL buffer");
     } finally { socket.destroy(); }
 }
 
@@ -191,6 +238,8 @@ async function checkShell(command) {
         assert.match(output, /ACPI IVRS checksum valid/);
         assert.match(output, /experimental xHCI DMA preflight passed/);
     }
+    if (iommu === "isolated")
+        assert.match(output, /^kernel: AMD-Vi isolates xHCI; other requesters passthrough$/m);
     assert.match(output, /kernel: USB HID boot keyboard ready\n/);
     assert.equal(output.match(/^kernel: probing USB keyboard$/gm)?.length, 1);
     if (Number(cpus) > 1) {
@@ -269,6 +318,7 @@ async function checkShell(command) {
         } else {
             assert.match(startup, /address 10\.0\.2\.15 mask 255\.255\.255\.0 gateway 0\.0\.0\.0 dns 0\.0\.0\.0\nnetwork: boot DHCP configured IPv4\n/);
             assert.match(netinfo, /^IPv4: DHCP$/m);
+            assert.match(await shell("nettraffic"), /^DHCPv4  [1-9]\d*  \d+  [1-9]\d*  \d+$/m);
         }
     } else assert.match(netinfo, /^driver: none \(unsupported PCI network device\)$/m);
     // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.
@@ -312,6 +362,7 @@ async function checkShell(command) {
     for (const code of ["c", "l", "e", "a", "r", "ret"]) await key(code);
     await waitFor("greenfield> clear\n\x1b[2J\x1b[Hgreenfield> ");
     await checkConsoleLine(command, "greenfield> ", 10, true);
+    if (iommu === "isolated") await checkDeniedDma(command, controller, key, shell);
     guest.stdin.end("shutdown\n");
     const [exit] = await exited;
     assert.equal(exit, 33);
@@ -321,7 +372,9 @@ async function checkShell(command) {
 
 try {
     if (iommu === "active") {
-        await armTestIommu();
+        const socket = await connect(qtest);
+        try { await qtestCall(socket, "writeq", 0xfed80018n, 1n); }
+        finally { socket.destroy(); }
         qmp = await connect(monitor);
         const resume = controller(qmp);
         await resume("qmp_capabilities");
@@ -356,7 +409,8 @@ try {
     const gop = /kernel: GOP ([1-9]\d*)x([1-9]\d*) stride=([1-9]\d*)\n/.exec(output);
     assert(gop && Number(gop[3]) >= Number(gop[1]));
     if (iommu === "active") {
-        assert.match(output, /USB keyboard unavailable: AMD-Vi is active; identity DMA is unsafe/);
+        assert.match(output, isolated ? /USB keyboard unavailable: AMD-Vi firmware translation or queues are already active/ :
+            /USB keyboard unavailable: AMD-Vi is active; identity DMA is unsafe/);
         assert(!output.includes("USB HID boot keyboard ready"));
         guest.stdin.end("shutdown\n");
         assert.equal((await exited)[0], 33);
@@ -386,6 +440,7 @@ try {
         await exited.catch(() => {});
     }
     process.stdout.write(output);
+    if (dmaTrace) process.stderr.write(dmaTrace);
     for (const path of [image, monitor, qtest]) await rm(path, { force: true });
     await rmdir(dir);
 }

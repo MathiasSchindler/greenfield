@@ -39,6 +39,9 @@ void vm_set_kernel_pdpt_slot(usize slot, u64 pte);
 void map_kernel(const u8 *start, const u8 *end, u64 flags);
 usize vm_kernel_root(void);
 void vm_activate_kernel(void);
+#ifdef UEFI_AMDVI
+void *vm_reserve_low_pages(usize pages);
+#endif
 #ifdef GREENFIELD_UEFI
 #include "uefi_boot.h"
 typedef struct UefiRam {

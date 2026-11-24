@@ -35,6 +35,7 @@ static u32 head, count, running, next_id;
 static u32 jobs_used, jobs_peak;
 static u64 job_full;
 static BootSchedResult samples[BOOT_BACKGROUND_MAX];
+volatile u64 pit_interrupts;
 
 static void quantum(bool enable) {
     *lapic_reg(0x380) = enable ? QUANTUM_TICKS : 0;
@@ -185,6 +186,7 @@ static IdleWait service_waiters(bool idle) {
         tx = net_tx_ready();
         device_ok = net_service(now);
         if (device_ok) earlier(&wait, net_deadline());
+        net_note_service(now);
     }
     for (u32 slot = 0; slot < TASKS; slot++) {
         Task *task = &tasks[slot];
@@ -236,7 +238,9 @@ static void wait_for_interrupt(IdleWait wait) {
         master &= (u8)~4u;
     }
     out8(0x21, master);
+    u64 before = pit_interrupts;
     interrupt_wait();
+    if (wait.network && timer && pit_interrupts != before) net_note_timer_wake(!irq);
     out8(0xa1, 0xff);
     out8(0x21, 0xff);
 }
@@ -532,12 +536,16 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         return frame;
     }
     case BOOT_NET_IDLE: {
-        if (!current->net_opened || len) break;
+        if (!current->net_opened || (len && len != BOOT_NET_IDLE_DRAIN)) break;
         if (!net_link() || !net_link_current(current)) {
             frame->rax = (u64)BOOT_NET_LINK_CHANGED;
             return frame;
         }
         u64 now = clock_ns();
+        if (len == BOOT_NET_IDLE_DRAIN) {
+            net_distribute(NET_RX_BUDGET);
+            net_note_service(now);
+        }
         if (net_owner_ready(current) || net_ready()) {
             frame->rax = net_service(now) ? 0 : (u64)BOOT_NOT_FOUND;
             net_finish_wait();

@@ -132,6 +132,26 @@ static u64 *page_alloc(void) {
     return page;
 }
 
+#ifdef UEFI_AMDVI
+void *vm_reserve_low_pages(usize pages) {
+    usize run = 0;
+    for (usize i = next_free; i < min_size(page_limit, LOW_PAGES); i++) {
+        run = state(i) == PAGE_FREE ? run + 1 : 0;
+        if (run != pages) continue;
+        usize first = i + 1 - run;
+        for (usize j = first; j <= i; j++) set_state(j, PAGE_USED);
+        permanent_pages += pages;
+        peak_used_pages = max_size(peak_used_pages, live_pages + permanent_pages);
+        u64 *page = mapped_page(first * PAGE), *dst = page;
+        usize words = pages * PAGE / sizeof *page;
+        __asm__ volatile("rep stosq" : "+D"(dst), "+c"(words) : "a"(0ull) : "memory");
+        return page;
+    }
+    alloc_failures++;
+    return 0;
+}
+#endif
+
 void page_free(u64 *page) {
     usize addr = physical(page);
     if ((addr % PAGE) || addr >= PHYS_LIMIT || state(addr / PAGE) != PAGE_USED)

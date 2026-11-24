@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createServer } from "node:net";
+import { mkdtemp, rm, rmdir } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
+import { join } from "node:path";
 import { checksum, ethernetFrame, ipv4Packet, tcpSegment } from "./network-wire.mjs";
 
 const [seconds, qemu, ...args] = process.argv.slice(2);
@@ -13,17 +15,19 @@ const target = 0xc0000250, mac = Buffer.from([2, 0, 0, 0, 0, 1]);
 const fastText = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const allowTimeout = process.env.KERNEL_NETWORK_ALLOW_TIMEOUT === "1";
 const compareAdverse = process.env.KERNEL_NETWORK_COMPARE_ADVERSE === "1";
+const pollOnly = process.env.KERNEL_NETWORK_POLL_FIXTURE === "1";
 const commands = [
-    "netinfo", "dhcp show", "dhcp static 10.7.0.45 255.255.255.0 10.7.0.1 10.7.0.53",
+    "nettraffic", "netinfo", "dhcp show", "dhcp static 10.7.0.45 255.255.255.0 10.7.0.1 10.7.0.53",
     "dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.53",
     "dhcp show", "netinfo", "lspci",
+    "nettraffic 1 &", "ping 192.0.2.80", "wait", "nettraffic 1", "netbench 192.0.2.80 3 1472",
     "curl https://192.0.2.80/", "curl http://192.0.2.80:9010/test > fetched", "cat fetched",
     "curl -I http://192.0.2.80:9011/", "curl http://192.0.2.80:9012", "curl http://192.0.2.80:9013",
     "curl http://192.0.2.80:9014", "curl http://192.0.2.80:9015", "tcpcheck 192.0.2.80 9016",
     "dhcp", "dhcp renew", "dhcp show", "dig fixture.test.", "ping fixture.test",
     "traceroute fixture.test 3", "netcat fixture.test 9000 'hello world!'",
     `netcat 192.0.2.80 9001 ${fastText}`, "dhcp renew", "docs 9002 &", "dig fixture.test.",
-    "ping fixture.test", "netprobe hold", "wait", "shutdown",
+    "ping fixture.test", "netprobe hold", "wait", "nettraffic", "shutdown",
 ];
 let discovered = 0, requested = 0, renewed = 0, sourcePort = 0, peerNext = 0, received = "";
 let syns = 0, probes = 0, mssSegments = 0, overlapInFlight = false;
@@ -35,6 +39,7 @@ let dnsTcpMs, probeCount = 0;
 let renewedAt, rebindTimer;
 let guestMac, docsStarted, echoCount = 0, echoAt, echoMs;
 let heldDns, holdStarted, overlappedHold = false;
+let monitorStarted = false;
 const flows = [49100, 49101].map((port, index) => ({
     port, explicit: !index, seq: 7000 + index * 1000, data: Buffer.alloc(0),
 }));
@@ -367,11 +372,11 @@ function webTcp(to, data, port) {
 function processFrame(frame) {
     if (frame.length < 42) return;
     const type = frame.readUInt16BE(12);
+    guestMac = Buffer.from(frame.subarray(6, 12));
     if (type === 0x0806) { arp(frame); return; }
     if (type !== 0x0800) return;
     const ip = frame.subarray(14, 14 + frame.readUInt16BE(16));
     const to = frame.subarray(6, 12), source = ip.readUInt32BE(12), dest = ip.readUInt32BE(16);
-    guestMac = Buffer.from(to);
     assert.equal(checksum(ip.subarray(0, 20)), 0);
     const data = ip.subarray(20);
     if (ip[9] === 17) {
@@ -414,6 +419,10 @@ function processFrame(frame) {
             reply.writeUInt16BE(checksum(reply), 2);
             ipv4(to, router, address, 1, reply);
         } else {
+            if (data.length === 1480) {
+                assert.equal(frame.length, 1514);
+                if (data.readUInt16BE(6) === 2) return;
+            }
             const reply = Buffer.from(data);
             reply[0] = 0;
             reply.writeUInt16BE(0, 2);
@@ -461,11 +470,27 @@ const fixture = createServer(peer => {
     peer.on("error", err => { failure ??= err; });
 }).listen(0, "127.0.0.1");
 await once(fixture, "listening", { signal: deadline });
+const qtestDir = pollOnly ? await mkdtemp("/tmp/greenfield-net-poll-") : undefined;
+const qtestPath = qtestDir && join(qtestDir, "qtest");
 const guest = spawn(qemu, [...args, "-netdev",
     `stream,id=gf,addr.type=inet,addr.host=127.0.0.1,addr.port=${fixture.address().port}`,
-    "-device", "virtio-net-pci,netdev=gf,disable-modern=on",
+    "-device", `virtio-net-pci,netdev=gf,disable-modern=on${pollOnly ? ",addr=0x5" : ""}`,
+    ...(pollOnly ? ["-qtest", `unix:${qtestPath},server=on,wait=off`, "-qtest-log", "/dev/null"] : []),
 ], { stdio: ["pipe", "pipe", "inherit"], signal: deadline });
 guest.stdin.on("error", err => { failure ??= err; });
+let routeReady = !pollOnly, settingRoute = false;
+async function forcePolling() {
+    const config = createConnection(qtestPath);
+    try {
+        await once(config, "connect", { signal: deadline });
+        for (const [request, expected] of [["outl 0xcf8 0x80002800", "OK"], ["inw 0xcfc", "OK 0x1af4"],
+            ["outl 0xcf8 0x8000283c", "OK"], ["outb 0xcfc 0xff", "OK"]]) {
+            const reply = once(config, "data", { signal: deadline });
+            config.write(`${request}\n`);
+            assert.equal((await reply)[0].toString().trim(), expected);
+        }
+    } finally { config.destroy(); }
+}
 guest.stdout.setEncoding("utf8").on("data", chunk => {
     output += chunk.replaceAll("\r", "");
     if (replyStarted && replyCompleted === undefined && output.includes("echo: hello\n"))
@@ -478,8 +503,36 @@ guest.stdout.setEncoding("utf8").on("data", chunk => {
         docsReply(flows[0], 2);
         for (let i = 0; i < 12; i++) udp(guestMac, target, address, 7000, 9002, Buffer.of(i));
     }
-    while (command < commands.length) {
+    if (!monitorStarted && output.includes("nettraffic: sampling\n")) {
+        monitorStarted = true;
+        const reply = Buffer.alloc(46);
+        reply.writeUInt16BE(1, 0);
+        reply.writeUInt16BE(0x0800, 2);
+        reply[4] = 6;
+        reply[5] = 4;
+        reply.writeUInt16BE(2, 6);
+        mac.copy(reply, 8);
+        reply.writeUInt32BE(router, 14);
+        guestMac.copy(reply, 18);
+        reply.writeUInt32BE(address, 24);
+        ethernet(Buffer.alloc(6, 255), 0x0806, reply);
+        const ipv6 = Buffer.alloc(40);
+        ipv6[0] = 0x60;
+        ethernet(guestMac, 0x86dd, ipv6);
+    }
+    if (!routeReady && !settingRoute && output.includes("greenfield> ")) {
+        settingRoute = true;
+        forcePolling().then(() => { routeReady = true; feedCommands(); }).catch(error => {
+            failure = error;
+            guest.kill("SIGKILL");
+        });
+    }
+    feedCommands();
+});
+function feedCommands() {
+    while (routeReady && command < commands.length) {
         if (commands[command - 1] === "docs 9002 &" && !docsStarted) break;
+        if (commands[command - 1] === "nettraffic 1 &" && !monitorStarted) break;
         const at = output.indexOf("greenfield> ", cursor);
         if (at < 0) break;
         cursor = at + "greenfield> ".length;
@@ -489,13 +542,52 @@ guest.stdout.setEncoding("utf8").on("data", chunk => {
                                      Math.max(0, renewedAt + 1150 - performance.now()));
         } else guest.stdin.write(commands[index] + "\n");
     }
-});
+}
 
 try {
     const [exit] = await once(guest, "close");
     if (failure) throw failure;
     assert.equal(exit, 33);
     assert.equal(command, commands.length);
+    assert.match(output, /nettraffic\ntype  RX frames  RX bytes  TX frames  TX bytes\ntotal  0  0  0  0\n/);
+    const sampleEnd = output.indexOf("greenfield> nettraffic 1\n");
+    const sample = output.slice(output.indexOf("nettraffic: sampling\n"), sampleEnd);
+    assert.match(sample, /ping 192\.0\.2\.80\nreply from 192\.0\.2\.80 seq=1/);
+    assert.match(sample, /^total  4  \d+  2  \d+$/m);
+    assert.match(sample, /^ARP  2  \d+  1  \d+$/m);
+    assert.match(sample, /^ICMPv4  1  \d+  1  \d+$/m);
+    assert.match(sample, /^IPv6  1  54  0  0$/m);
+    assert.match(sample, /^broadcast  1  60  1  42$/m);
+    const quiet = output.slice(sampleEnd, output.indexOf("greenfield> netbench "));
+    assert.match(quiet, /^total  0  0  0  0$/m);
+    const number = (text, label) => {
+        const field = new RegExp(`^${label}: (\\d+)$`, "m").exec(text);
+        assert(field, `missing ${label}`);
+        return Number(field[1]);
+    };
+    const polls = number(quiet, "RX polls");
+    assert(polls > 0);
+    assert.equal(number(quiet, "RX empty polls"), polls);
+    assert.equal(number(quiet, "RX budget hits"), 0);
+    assert.equal(number(quiet, "NIC interrupts"), 0);
+    const elapsed = number(quiet, "sample us");
+    assert(elapsed >= 1000000 && elapsed < 1300000);
+    const wakes = number(quiet, "network timer wakes");
+    assert(wakes > 0 && wakes <= number(quiet, "network timer waits"));
+    assert(wakes <= polls);
+    assert.equal(number(quiet, "network polling wakes"), pollOnly ? wakes : 0);
+    if (pollOnly) {
+        const rate = Math.round(wakes * 1000000 / elapsed);
+        assert(rate >= 100 && rate <= 1100, `unexpected polling wake rate: ${rate}/s`);
+        console.log(`PASS: quiet polling sample: ${rate} timer wakes/s, zero RX and NIC interrupts`);
+    }
+    const rtt = /192\.0\.2\.80: payload 1472 bytes, attempted 3 received 2 lost 1 ICMP errors 0\nRTT us: min (\d+) mean (\d+) p95 (\d+) max (\d+)\n/.exec(output);
+    assert(rtt, "expected two MTU-sized replies and one controlled loss");
+    const [min, mean, p95, max] = rtt.slice(1).map(Number);
+    assert(min <= mean && mean <= max && p95 === max);
+    const totals = output.slice(output.lastIndexOf("greenfield> nettraffic\n"));
+    assert.match(totals, /^DHCPv4  [1-9]\d*  \d+  [1-9]\d*  \d+$/m);
+    assert.match(totals, /^DNSv4  [1-9]\d*  \d+  [1-9]\d*  \d+$/m);
     assert.match(output, /dhcp show\nnetwork: no active lease; run dhcp\nexit status 1\n/);
     assert.match(output, /netinfo\ndriver: virtio-net \(not active\)\nlink: unknown\nIPv4: not configured\n/);
     assert.match(output, /netinfo\ndriver: virtio-net\nlink: (?:up|unknown)\nIPv4: static\naddress: 10\.7\.0\.44\nnetmask: 255\.255\.255\.0\ngateway: 10\.7\.0\.1\nDNS: 10\.7\.0\.53\ninterrupts: \d+\n/);
@@ -560,5 +652,9 @@ try {
     if (guest.exitCode === null && guest.signalCode === null) guest.kill("SIGKILL");
     socket?.destroy();
     fixture.close();
+    if (qtestDir) {
+        await rm(qtestPath, { force: true });
+        await rmdir(qtestDir);
+    }
     process.stdout.write(output);
 }

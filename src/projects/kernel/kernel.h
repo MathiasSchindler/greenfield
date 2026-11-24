@@ -21,6 +21,7 @@ bool guest_poweroff_supported(void);
 i64 platform_reboot(void);
 _Noreturn void panic(const char *message);
 void console_byte(u8 byte);
+void console_hex(u64 value, u32 width);
 void serial_text(const char *text);
 int console_read_ready(void);
 void console_irq(bool enable);

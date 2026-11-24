@@ -53,6 +53,7 @@
 #define BOOT_PROCESSES 48
 #define BOOT_SLEEP 49
 #define BOOT_RTL8168_TEST 50
+#define BOOT_NET_TRAFFIC 51
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -190,6 +191,7 @@ enum { BOOT_NET_BATCH_MAX = 8, BOOT_NET_FRAME_MAX = 1514 };
 enum { BOOT_NET_ICMP = 1, BOOT_NET_TCP = 6, BOOT_NET_UDP = 17, BOOT_NET_ARP = 0x806 };
 #define BOOT_NET_ENDPOINT(protocol, id) (((u32)(protocol) << 16) | (u32)(id))
 #define BOOT_NET_NO_DEADLINE ((usize)-1)
+enum { BOOT_NET_IDLE_DRAIN = 1 };
 enum {
     BOOT_NET_DMA_BYTES, BOOT_NET_IRQS, BOOT_NET_TIMER_ARMS, BOOT_NET_IRQ_WAITS,
     BOOT_NET_TX_FULL, BOOT_NET_TX_RESETS, BOOT_NET_TX_PEAK, BOOT_NET_EVENT_IDX,
@@ -203,6 +205,20 @@ typedef struct BootNetFrame {
     const u8 *tail;
     u8 bytes[BOOT_NET_FRAME_MAX];
 } BootNetFrame;
+
+enum {
+    BOOT_TRAFFIC_TOTAL, BOOT_TRAFFIC_ARP, BOOT_TRAFFIC_DHCP, BOOT_TRAFFIC_DNS, BOOT_TRAFFIC_ICMP4,
+    BOOT_TRAFFIC_TCP4, BOOT_TRAFFIC_UDP4, BOOT_TRAFFIC_IPV4_OTHER, BOOT_TRAFFIC_IPV6, BOOT_TRAFFIC_ETH_OTHER,
+    BOOT_TRAFFIC_UNICAST, BOOT_TRAFFIC_MULTICAST, BOOT_TRAFFIC_BROADCAST, BOOT_TRAFFIC_COUNT
+};
+typedef struct BootTrafficCount {
+    u64 frames, bytes;
+} BootTrafficCount;
+typedef struct BootNetTraffic {
+    BootTrafficCount rx[BOOT_TRAFFIC_COUNT], tx[BOOT_TRAFFIC_COUNT];
+    u64 polls, empty_polls, budget_hits, service_ns, timer_waits, irq_waits, interrupts, endpoint_drops;
+    u64 timer_wakes, polling_wakes;
+} BootNetTraffic;
 
 static inline i64 boot_call(usize number, usize arg, usize len) {
     i64 result;

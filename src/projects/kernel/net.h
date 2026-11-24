@@ -28,6 +28,8 @@ void net_space_destroy(struct Space *space);
 bool net_page_busy(usize address);
 i64 net_call(struct Space *space, u64 op, usize arg, usize len);
 void net_note_wait(bool timer);
+void net_note_timer_wake(bool polling);
+void net_note_service(u64 start);
 void net_interrupt_ack(void);
 
 #endif
