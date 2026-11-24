@@ -8,12 +8,21 @@ enum {
     BOOT_RTL8168_BAD_BAR, BOOT_RTL8168_UNREADABLE, BOOT_RTL8168_OTHER_XID, BOOT_RTL8168_REGISTERS
 };
 enum { BOOT_RTL8168_POWER_UNKNOWN = 255 };
+enum {
+    BOOT_RTL8168_LINK_VALID = 0x80, BOOT_RTL8168_LINK_UP = 0x40, BOOT_RTL8168_LINK_FULL = 0x20,
+    BOOT_RTL8168_SPEED_MASK = 3, BOOT_RTL8168_SPEED_10 = 1, BOOT_RTL8168_SPEED_100 = 2,
+    BOOT_RTL8168_SPEED_1000 = 3
+};
+enum {
+    BOOT_RTL8168_TEST_PCI = 1, BOOT_RTL8168_TEST_IDENTITY, BOOT_RTL8168_TEST_RESET,
+    BOOT_RTL8168_TEST_LINK, BOOT_RTL8168_TEST_TX, BOOT_RTL8168_TEST_RX, BOOT_RTL8168_TEST_STOP
+};
 typedef struct BootRtl8168Info {
     u64 bar2;
     u32 bars[6], tx_config;
     u16 pci_command, pci_status, subsystem_vendor, subsystem_device, xid;
     u8 bus, slot, function, revision, state, power, msi, msix, pcie;
-    u8 chip_command, phy_status, mac[6], reserved;
+    u8 chip_command, phy_status, mac[6], link;
 } BootRtl8168Info;
 _Static_assert(sizeof(BootRtl8168Info) == 64, "RTL8168 diagnostic ABI");
 

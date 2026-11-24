@@ -6,9 +6,49 @@ static void field(const char *label, u32 value, u32 width) {
     command_hex(value, width);
 }
 
+static void show_link(u8 link) {
+    if (!(link & BOOT_RTL8168_LINK_VALID)) {
+        COMMAND_TEXT(" link=unknown");
+        return;
+    }
+    if (!(link & BOOT_RTL8168_LINK_UP)) {
+        COMMAND_TEXT(" link=down");
+        return;
+    }
+    COMMAND_TEXT(" link=up");
+    switch (link & BOOT_RTL8168_SPEED_MASK) {
+    case BOOT_RTL8168_SPEED_10: COMMAND_TEXT(" speed=10 Mb/s"); break;
+    case BOOT_RTL8168_SPEED_100: COMMAND_TEXT(" speed=100 Mb/s"); break;
+    case BOOT_RTL8168_SPEED_1000: COMMAND_TEXT(" speed=1000 Mb/s"); break;
+    default: COMMAND_TEXT(" speed=unknown"); return;
+    }
+    if (link & BOOT_RTL8168_LINK_FULL) COMMAND_TEXT(" duplex=full");
+    else COMMAND_TEXT(" duplex=half");
+}
+
+static _Noreturn void packet_test(void) {
+    i64 status = boot_call(BOOT_RTL8168_TEST, 0, 0);
+    switch (status) {
+    case 0: BOOT_PRINT("rtl8168: transmitted probe and received matching reply\n"); boot_exit(0);
+    case BOOT_UNSUPPORTED: BOOT_WARN("rtl8168: packet test needs the experimental QEMU UEFI build without a guest IOMMU\n"); break;
+    case BOOT_NOT_FOUND: BOOT_WARN("rtl8168: no Realtek 10ec:8168 Ethernet controller found\n"); break;
+    case BOOT_NO_SPACE: BOOT_WARN("rtl8168: multiple matching controllers; inspect lspci\n"); break;
+    case BOOT_RTL8168_TEST_PCI: BOOT_WARN("rtl8168: PCI preflight failed (BAR, power, interrupt or DMA state)\n"); break;
+    case BOOT_RTL8168_TEST_IDENTITY: BOOT_WARN("rtl8168: XID 541 or a valid MAC address was not found\n"); break;
+    case BOOT_RTL8168_TEST_RESET: BOOT_WARN("rtl8168: MAC reset did not complete\n"); break;
+    case BOOT_RTL8168_TEST_LINK: BOOT_WARN("rtl8168: PHY did not report link up after reset\n"); break;
+    case BOOT_RTL8168_TEST_TX: BOOT_WARN("rtl8168: transmit descriptor did not complete\n"); break;
+    case BOOT_RTL8168_TEST_RX: BOOT_WARN("rtl8168: transmit completed; no matching peer reply\n"); break;
+    case BOOT_RTL8168_TEST_STOP: BOOT_WARN("rtl8168: cannot confirm DMA stopped; power off this VM before retrying\n"); break;
+    default: BOOT_WARN("rtl8168: packet test rejected\n"); break;
+    }
+    boot_exit(1);
+}
+
 BOOT_MAIN void _start(const BootArgs *args) {
+    if (args->count == 2 && command_is(args->word[1], "test")) packet_test();
     if (args->count != 1) {
-        BOOT_WARN("usage: rtl8168\n");
+        BOOT_WARN("usage: rtl8168 [test]\n");
         boot_exit(1);
     }
     BootRtl8168Info info;
@@ -58,8 +98,7 @@ BOOT_MAIN void _start(const BootArgs *args) {
     case BOOT_RTL8168_REGISTERS:
         field("ChipCmd=0x", info.chip_command, 2);
         field(" PHYstatus=0x", info.phy_status, 2);
-        if (info.phy_status & 2) COMMAND_TEXT(" link=up");
-        else COMMAND_TEXT(" link=down");
+        show_link(info.link);
         COMMAND_TEXT("\nMAC=");
         for (usize i = 0; i < sizeof info.mac; i++) field(i ? ":" : "", info.mac[i], 2);
         COMMAND_TEXT("\n");

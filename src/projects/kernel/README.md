@@ -407,17 +407,65 @@ not found). On UEFI it adds a live read of `TxConfig` from the assigned
 the function is confirmed in D0, and BAR2 is a page-aligned address below
 4 GiB that does not overlap tracked RAM or PCI ECAM. Only XID `541`
 allows the additional MAC, `ChipCmd`, and `PHYstatus` reads. The link
-indicator reflects the current PHY status; a down link does not prove a
-fault because the diagnostic does not bring up the PHY. You can compare
-the report with the cable unplugged and plugged in.
+report shows negotiated speed and duplex when the PHY reports an
+unambiguous speed. An all-ones PHY read reports unknown, not link up.
+A down link does not prove a fault because the diagnostic does not bring
+up the PHY. Compare cable-in and cable-out reports with Linux `ethtool`.
 
-Greenfield does not resize BARs, enable decoding or bus mastering, reset
-the NIC, write MAC/PHY registers, load firmware, set up interrupts, or
-start DMA. A PCI-only report or a skipped-register reason is useful
-bring-up data. `make kernel-rtl8168-check` exercises the register decode
-and skip paths with fixtures; QEMU's RTL8139 is a different chip.
+The plain `rtl8168` command does not claim the device or write registers.
+A PCI-only report or a skipped-register reason is useful bring-up data.
 The register offsets and XID encoding can be cross-checked against the
 [Linux r8169 driver](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/realtek/r8169_main.c).
+
+#### Experimental VFIO packet test
+
+Build a separate image with `make kernel KERNEL_BOOT=uefi KERNEL_UEFI_RTL8168_TEST=1`.
+Keep the **host** IOMMU enabled, and do not add a **guest** IOMMU. The
+active test is disabled on bare metal, in the default build, and if the
+guest sees an IOMMU. QEMU's RTL8139 model is not a substitute for this NIC.
+
+On the Lenovo, `0000:08:00.0` shares IOMMU group 7 with Wi-Fi, SATA,
+and a USB controller. Unbinding just `r8169` does not make the group
+viable. Before changing bindings, confirm that no storage, network route,
+or console input depends on the affected devices, that the NIC's bus
+reset is contained, and that the original drivers can be restored. Assign
+only the NIC to the guest. After the guest exits, restore the original
+drivers and check that the host devices and interfaces are back.
+
+Once an administrator has made the group viable and granted the VM
+process access to KVM and VFIO, start the guest from the repository root.
+Set `EFI_DIR` to the firmware directory described above. On Ubuntu, if
+the files are named `OVMF_CODE_4M.fd` and `OVMF_VARS_4M.fd`, use a local
+directory with symlinks to that matching pair under the launcher names.
+
+```sh
+sh src/projects/kernel/uefi-qemu.sh "$EFI_DIR" \
+    build/kernel/x86_64/uefi/rtl8168-test/esp qemu-system-x86_64 \
+    -machine q35,accel=kvm -cpu host -m 128M -nodefaults -nic none \
+    -display none -serial stdio -monitor none -no-reboot -device VGA \
+    -device isa-debug-exit,iobase=0xf4,iosize=4 \
+    -device pcie-root-port,id=rtl-port,chassis=1,slot=1 \
+    -device vfio-pci,host=0000:08:00.0,bus=rtl-port
+```
+
+On Linux, use the USB NIC on the isolated cable as the peer, not the
+Internet uplink. No IP addresses are needed for the packet test. For
+example, with the Lenovo's current peer interface:
+
+```sh
+sudo python3 src/projects/kernel/tests/rtl8168-peer.py enx3c18a09d527d
+```
+
+In the Greenfield shell run `rtl8168 test`. The driver checks the PCI
+variant, XID and MAC, masks interrupts, and polls one TX and one matching
+RX frame. It stops DMA before returning. If teardown cannot be confirmed,
+power off the VM before retrying. The test relies on an already usable PHY;
+it does not load Realtek firmware or configure PHY autonegotiation. It is
+not yet connected to `netinfo`, `ping`, DHCP, or the TCP stack.
+
+`make kernel-rtl8168-check` exercises register diagnostics, DMA ownership,
+the request/reply exchange, timeouts, and fail-closed teardown with a
+software fixture. The fixture does not verify physical hardware.
 
 ## Boot and program loading
 

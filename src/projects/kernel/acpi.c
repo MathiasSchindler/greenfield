@@ -141,6 +141,7 @@ bool acpi_discover(const UefiBoot *boot, AcpiInfo *info) {
         u64 addr = le64(p + i);
         const u8 *head = acpi_range(boot, addr, 36);
         if (!head) continue;
+        if (sig(head, "DMAR", 4) || sig(head, "VIOT", 4)) info->other_iommu_present = true;
         bool is_madt = sig(head, "APIC", 4), is_mcfg = sig(head, "MCFG", 4);
         bool is_ivrs = sig(head, "IVRS", 4), is_fadt = sig(head, "FACP", 4);
         if (!is_madt && !is_mcfg && !is_ivrs && !is_fadt) continue;

@@ -52,6 +52,7 @@
 #define BOOT_RTL8168_INFO 47
 #define BOOT_PROCESSES 48
 #define BOOT_SLEEP 49
+#define BOOT_RTL8168_TEST 50
 
 #ifndef __ASSEMBLER__
 #include "base.h"

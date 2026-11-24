@@ -13,7 +13,7 @@ typedef struct Space {
     usize entry;
     u32 output, link_generation;
     bool may_shutdown, may_net, may_configure_net, on_ap, may_background, net_opened;
-    bool may_query, query_worker, may_block, may_input, may_sched_bench;
+    bool may_query, query_worker, may_block, may_input, may_sched_bench, may_test_rtl8168;
     BootSchedSample sched_sample;
 #ifdef GREENFIELD_DOCS_AES
     _Alignas(16) u8 fxstate[512];

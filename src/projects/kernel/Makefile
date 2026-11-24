@@ -24,6 +24,15 @@ KERNEL_TCP_CLOSE_RESERVE ?= 0
 KERNEL_GND_PORT ?= 18084
 KERNEL_GND_RAM ?= 2G
 KERNEL_UEFI_LENOVO_XHCI ?= 0
+KERNEL_UEFI_RTL8168_TEST ?= 0
+ifneq ($(KERNEL_UEFI_RTL8168_TEST),0)
+ifneq ($(KERNEL_UEFI_RTL8168_TEST),1)
+$(error KERNEL_UEFI_RTL8168_TEST must be 0 or 1)
+endif
+ifneq ($(KERNEL_BOOT):$(KERNEL_UEFI_RTL8168_TEST),uefi:1)
+$(error KERNEL_UEFI_RTL8168_TEST=1 requires UEFI)
+endif
+endif
 ifneq ($(words $(filter 0 1,$(KERNEL_UEFI_LENOVO_XHCI))),1)
 $(error KERNEL_UEFI_LENOVO_XHCI must be 0 or 1)
 endif
@@ -106,6 +115,7 @@ endif
 ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),/rtl8168-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BOOT_TRACE)),/boot-trace)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
@@ -122,6 +132,7 @@ OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o)
 KERNEL_FLAGS := -DGREENFIELD_UEFI $(if $(filter 1,$(KERNEL_UEFI_FAULT)),-DUEFI_FAULT_TEST)
 KERNEL_FLAGS += $(if $(filter trap,$(KERNEL_UEFI_FAULT)),-DUEFI_TRAP_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),-DUEFI_LENOVO_XHCI)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),-DUEFI_RTL8168_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_BOOT_TRACE)),-DUEFI_BOOT_TRACE)
 KERNEL_LINK := --defsym=kernel_load_base=0x2000000 -e uefi_entry
 QEMU_BOOT := sh uefi-qemu.sh "$(EFI_DIR)" "$(BUILD)/esp" "$(QEMU)"
@@ -350,15 +361,15 @@ $(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h port.h $(ROOT)/
 	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_NET_TX_FAULT)),-DNET_TX_FAULT_TEST) -c $< -o $@
 
 $(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h pci.h $(SHARED)/rtl8168_info.h $(SHARED)/base.h Makefile | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 .PHONY: kernel-rtl8168-check
 kernel-rtl8168-check: $(BUILD)/rtl8168-check
 	$(BUILD)/rtl8168-check
-	@echo 'PASS: RTL8168H PCI preflight and read-only register snapshot'
+	@echo 'PASS: RTL8168H register diagnostics and bounded DMA packet exchange'
 
 $(BUILD)/rtl8168-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h pci.h $(SHARED)/rtl8168_info.h $(SHARED)/base.h Makefile | $(BUILD)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -I. -I$(SHARED) \
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_TEST -I. -I$(SHARED) \
 		tests/rtl8168-check.c drivers/rtl8168.c -o $@
 
 $(BUILD)/ramfs.o: ramfs.c ramfs.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)

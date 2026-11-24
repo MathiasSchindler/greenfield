@@ -14,7 +14,7 @@ typedef struct AcpiInfo {
     u32 cpus, io_apics;
     u32 apic_ids[BOOT_MAX_CPUS];
     PciEcam ecam;
-    bool ivrs_present, ivrs_valid, ivrs_units_valid;
+    bool ivrs_present, ivrs_valid, ivrs_units_valid, other_iommu_present;
     u32 iommu_count;
     AmdIommu iommu[4];
     u16 reset_port;

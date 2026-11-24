@@ -53,6 +53,9 @@ static bool efi_booted, serial_present, efi_qemu;
 #ifdef UEFI_LENOVO_XHCI
 static u32 iommu_pci_count, lenovo_xhci_count;
 #endif
+#ifdef UEFI_RTL8168_TEST
+static bool efi_iommu_pci;
+#endif
 #endif
 
 static BootChain boot_chain;
@@ -402,6 +405,10 @@ static void uefi_clock_init(void) {
 
 static void uefi_record_pci(const PciDevice *dev) {
     save_pci(dev);
+#ifdef UEFI_RTL8168_TEST
+    if (dev->class_code >> 8 == 0x0806 || (dev->vendor == 0x1af4 && dev->device == 0x1057))
+        efi_iommu_pci = true;
+#endif
 #ifdef UEFI_BOOT_TRACE
     serial_text("kernel: PCI ");
     console_hex(dev->bus, 2);
@@ -464,23 +471,45 @@ static void uefi_pci_init(const PciEcam *range) {
     pci_scanned = true;
 }
 
-static void uefi_rtl8168_read(BootRtl8168Info *info) {
-    if (info->state != BOOT_RTL8168_PCI_ONLY) return;
+static volatile u8 *uefi_rtl8168_map(u64 bar, bool write) {
     const PciEcam *range = &uefi_devices.ecam;
     u64 first = range->base + ((u64)range->first_bus << 20);
     u64 end = range->base + (((u64)range->last_bus + 1) << 20);
-    u64 bar = info->bar2;
-    if (bar >= (1ull << 32) || !vm_mmio_range(bar, PAGE) || (bar >= first && bar < end)) {
-        info->state = BOOT_RTL8168_BAD_BAR;
-        return;
-    }
-    // This aperture is only used on the boot CPU, with interrupts disabled.
-    rtl8168_pt[0] = bar | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
+    if (bar >= (1ull << 32) || !vm_mmio_range(bar, PAGE) || (bar >= first && bar < end)) return 0;
+    rtl8168_pt[0] = bar | PTE_PRESENT | PTE_NX | PTE_UNCACHED | (write ? PTE_WRITE : 0);
     __asm__ volatile("invlpg (%0)" :: "r"(RTL8168_VIRTUAL) : "memory");
-    rtl8168_read_registers((const volatile u8 *)RTL8168_VIRTUAL, info);
+    return (volatile u8 *)RTL8168_VIRTUAL;
+}
+
+static void uefi_rtl8168_unmap(void) {
     rtl8168_pt[0] = 0;
     __asm__ volatile("invlpg (%0)" :: "r"(RTL8168_VIRTUAL) : "memory");
 }
+
+static void uefi_rtl8168_read(BootRtl8168Info *info) {
+    if (info->state != BOOT_RTL8168_PCI_ONLY) return;
+    volatile u8 *mmio = uefi_rtl8168_map(info->bar2, false);
+    if (!mmio) { info->state = BOOT_RTL8168_BAD_BAR; return; }
+    rtl8168_read_registers(mmio, info);
+    uefi_rtl8168_unmap();
+}
+
+#ifdef UEFI_RTL8168_TEST
+static i64 uefi_rtl8168_test(void) {
+    if (!efi_booted || !efi_qemu || efi_iommu_pci || uefi_devices.ivrs_present ||
+        uefi_devices.other_iommu_present || !uptime_scale) return BOOT_UNSUPPORTED;
+    if (!rtl8168_pci.vendor) return BOOT_NOT_FOUND;
+    if (rtl8168_ambiguous) return BOOT_NO_SPACE;
+    BootRtl8168Info info;
+    rtl8168_read_pci(&rtl8168_pci, &info);
+    if (info.state != BOOT_RTL8168_PCI_ONLY && info.state != BOOT_RTL8168_MEM_OFF) return BOOT_RTL8168_TEST_PCI;
+    volatile u8 *mmio = uefi_rtl8168_map(info.bar2, true);
+    if (!mmio) return BOOT_RTL8168_TEST_PCI;
+    i64 result = rtl8168_packet_test(&rtl8168_pci, mmio, &info, clock_ns);
+    uefi_rtl8168_unmap();
+    return result;
+}
+#endif
 
 static void uefi_map_usb(u64 address, usize size, bool write) {
     vm_set_kernel_slot(2, (u64)usb_pdpt | PTE_WRITE | PTE_PRESENT);
@@ -1238,6 +1267,14 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         }
         return frame;
     }
+    case BOOT_RTL8168_TEST:
+        if (cpu != &boot_cpu || !current->may_test_rtl8168 || arg || len) break;
+#ifdef UEFI_RTL8168_TEST
+        frame->rax = (u64)uefi_rtl8168_test();
+#else
+        frame->rax = (u64)BOOT_UNSUPPORTED;
+#endif
+        return frame;
     case BOOT_MEM_INFO:
         if (cpu != &boot_cpu || len != sizeof(BootMemInfo) || arg % _Alignof(BootMemInfo) ||
             !user_range(&current->vm, arg, len, true)) break;
