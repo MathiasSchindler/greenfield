@@ -21,10 +21,16 @@ static u8 *const model = (u8 *)model_registers;
 static u64 ticks;
 static u64 phy_wake, phy_restart;
 static u8 negotiated_link;
+#ifdef UEFI_RTL8168_NET
+enum { RING_SLOTS = 32 };
+#else
+enum { RING_SLOTS = 4 };
 static u32 kicks, bursts, short_frames, full_frames, tx_head, rx_head;
 static bool bulk, corrupt_bulk, drop_first_short;
+static bool tx_stall, rx_stall;
+#endif
 static bool ocp_timeout, ocp_unreadable;
-static bool tx_stall, rx_stall, reset_stall, armed, sent, bad_dma;
+static bool reset_stall, armed, sent, bad_dma;
 
 typedef struct TestDescriptor {
     u32 status, options;
@@ -41,10 +47,10 @@ void pci_write16(const PciDevice *dev, usize offset, u16 value) {
     if (value & 4) {
         TestDescriptor *tx = ring(0x20), *rx = ring(0xe4);
         if (!tx || !rx || (usize)tx % 256 || (usize)rx % 256 ||
-            (value & 0x402) != 0x402 || !armed || !(model[0x6c] & 2) ||
+            (value & 0x402) != 0x402 || !armed ||
             model[0x37] || model[0x3c] || model[0x3d] ||
-            tx[0].status || tx[3].status != 0x40000000u || rx[0].status != 0x80000800u ||
-            rx[3].status != 0xc0000800u) bad_dma = true;
+            tx[0].status || tx[RING_SLOTS - 1].status != 0x40000000u || rx[0].status != 0x80000800u ||
+            rx[RING_SLOTS - 1].status != 0xc0000800u) bad_dma = true;
     }
     pci[1] = (pci[1] & 0xffff0000u) | value;
 }
@@ -71,7 +77,9 @@ static u64 model_now(void) {
             model[0x38] = 0;
             armed = true;
         }
-    } else if (model[0x38] == 0x40 && !tx_stall) {
+    }
+#ifdef UEFI_RTL8168_TEST
+    else if (model[0x38] == 0x40 && !tx_stall) {
         TestDescriptor *tx = ring(0x20), *rx = ring(0xe4);
         if (!tx || !rx || !(pci[1] & 4) || model[0x37] != 0x0c) {
             bad_dma = true;
@@ -115,9 +123,11 @@ static u64 model_now(void) {
         if (slots > 1) bursts++;
         sent = true;
     }
+#endif
     return ticks;
 }
 
+#ifdef UEFI_RTL8168_TEST
 static i64 exchange_with(const PciDevice *dev, u8 phy, BootRtl8168Load *load) {
     BootRtl8168Info info;
     for (usize i = 0; i < 64; i++) model_registers[i] = 0;
@@ -133,6 +143,56 @@ static i64 exchange_with(const PciDevice *dev, u8 phy, BootRtl8168Load *load) {
 }
 
 static i64 exchange(const PciDevice *dev, u8 phy) { return exchange_with(dev, phy, 0); }
+#else
+static int wired(const PciDevice *dev) {
+    BootRtl8168Info info;
+    rtl8168_read_pci(dev, &info);
+    model_registers[0x40 / 4] = 0x54100000;
+    model[0] = 2;
+    pci[0x68 / 4] = 1u << 21;
+    if (rtl8168_start(dev, model, &info, model_now) != BOOT_RTL8168_TEST_PCI || (pci[1] & 4)) return 32;
+    pci[0x68 / 4] = 0;
+    rtl8168_read_pci(dev, &info);
+    if (rtl8168_start(dev, model, &info, model_now) || !rtl8168_active() || rtl8168_link() ||
+        !phy_restart || (model_registers[0x44 / 4] & 0xf) != 0xa) return 33;
+    u8 mac[6] = {0};
+    if (!rtl8168_open(mac) || mac[0] != 2) return 34;
+    u32 generation = rtl8168_generation();
+    model[0x6c] = negotiated_link = 0x13;
+    if (!rtl8168_link() || rtl8168_generation() == generation) return 35;
+    generation = rtl8168_generation();
+    model[0x3e] = 0x20;
+    u32 changed = rtl8168_generation();
+    model[0x3e] = model[0x3f] = 0;
+    if (changed == generation || !rtl8168_link() || changed != rtl8168_generation()) return 36;
+
+    TestDescriptor *tx = ring(0x20), *rx = ring(0xe4);
+    u8 head[14] = {0xff}, tail[] = {7, 8, 9};
+    for (usize i = 0; i < RING_SLOTS; i++)
+        if (rtl8168_queue(head, sizeof head, tail, sizeof tail) != 17) return 37;
+    head[0] = tail[0] = 0;
+    const u8 *packet = (const u8 *)(usize)tx[0].address;
+    if (packet[0] != 0xff || packet[14] != 7 || packet[16] != 9 || packet[17] || packet[59] ||
+        tx[0].status != 0xb000003cu || tx[RING_SLOTS - 1].status != 0xf000003cu) return 38;
+    if (rtl8168_queue(head, sizeof head, 0, 0) != BOOT_NO_SPACE || rtl8168_tx_ready()) return 39;
+    rtl8168_kick();
+    if (model[0x38] != 0x40) return 40;
+    tx[0].status &= 0x7fffffffu;
+    if (!rtl8168_tx_ready() || !rtl8168_service(ticks) ||
+        rtl8168_queue(head, sizeof head, 0, 0) != 14 || packet[0] || packet[14]) return 41;
+
+    rx[0].status = 0x30000000u | (1u << 21) | 64u;
+    rx[1].status = 0x30000000u | 64u;
+    u8 *frame;
+    if (!rtl8168_rx_ready() || rtl8168_rx_peek(&frame) != 60 || frame != (u8 *)(usize)rx[1].address ||
+        rx[0].status != 0x80000800u) return 42;
+    rtl8168_rx_release();
+    if (rtl8168_rx_ready() || rx[1].status != 0x80000800u) return 43;
+    if (rtl8168_service(rtl8168_deadline()) || rtl8168_active() || (pci[1] & 4) ||
+        rtl8168_stat(BOOT_NET_TX_RESETS) != 1 || !rtl8168_stop() || bad_dma || invalid_read) return 44;
+    return 0;
+}
+#endif
 
 int main(void) {
     PciDevice dev = {.class_code = 0x020000, .vendor = 0x10ec, .device = 0x8139, .bus = 8, .revision = 0x15};
@@ -202,6 +262,9 @@ int main(void) {
     if (info.state != BOOT_RTL8168_LAYOUT || invalid_read) return 11;
 
     dev.revision = 0x15;
+#ifdef UEFI_RTL8168_NET
+    return wired(&dev);
+#else
     pci[0x50 / 4] |= 1u << 16;
     if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_PCI || armed || sent) return 25;
     pci[0x50 / 4] &= ~(1u << 16);
@@ -244,4 +307,5 @@ int main(void) {
     if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_STOP || (pci[1] & 4)) return 23;
     if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_STOP || armed || sent || bad_dma || invalid_read) return 24;
     return 0;
+#endif
 }

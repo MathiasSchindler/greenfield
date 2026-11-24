@@ -31,6 +31,7 @@ BOOT_MAIN void _start(const BootArgs *args) {
         if (dev.driver == BOOT_PCI_XHCI) COMMAND_TEXT("xhci");
         else if (dev.driver == BOOT_PCI_VIRTIO_NET) COMMAND_TEXT("virtio-net");
         else if (dev.driver == BOOT_PCI_VIRTIO_BLOCK) COMMAND_TEXT("virtio-blk");
+        else if (dev.driver == BOOT_PCI_RTL8168) COMMAND_TEXT("rtl8168h");
         else COMMAND_TEXT("unclaimed");
         COMMAND_TEXT("\n");
     }

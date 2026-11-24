@@ -264,7 +264,7 @@ if (secondary > 4) {
     console.log(`PASS: ring-3 work and page reclamation on all ${secondary} secondary CPUs`);
 }
 const lowMemoryQemu = [...qemu];
-lowMemoryQemu[lowMemoryQemu.indexOf("-m") + 1] = "2560K";
+lowMemoryQemu[lowMemoryQemu.indexOf("-m") + 1] = "2624K";
 lowMemoryQemu[lowMemoryQemu.indexOf("-smp") + 1] = "1";
 await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "probe\n", "meminfo\n", "exit\n"], output => {
     const start = output.indexOf(`${prompt}meminfo\n`);

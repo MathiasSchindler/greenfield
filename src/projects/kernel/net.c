@@ -4,6 +4,7 @@
 #include "vm.h"
 #include "elf.h"
 #include "drivers/virtio_net.h"
+#include "drivers/rtl8168.h"
 #include "port.h"
 #include "kernel_boot.h"
 
@@ -28,18 +29,62 @@ static BootNetConfig network_config = {
 };
 static u32 config_generation;
 
-BootNetInfo net_info(u32 state) {
-    BootNetInfo info = {.state = state};
+#ifdef UEFI_RTL8168_NET
+static bool rtl_selected;
+#define NIC(op, ...) (rtl_selected ? rtl8168_##op(__VA_ARGS__) : virtio_net_##op(__VA_ARGS__))
+void net_select_rtl8168(void) {
+    rtl_selected = true;
+    network_config = (BootNetConfig){0};
+}
+#else
+#define NIC(op, ...) virtio_net_##op(__VA_ARGS__)
+#endif
+
+bool net_link(void) { return NIC(link); }
+bool net_rx_ready(void) { return NIC(rx_ready); }
+bool net_tx_ready(void) { return NIC(tx_ready); }
+u64 net_deadline(void) { return NIC(deadline); }
+
+bool net_ready(void) {
+#ifdef UEFI_RTL8168_NET
+    if (rtl_selected) return !rtl8168_active() || net_rx_ready() || net_tx_ready();
+#endif
+    return virtio_net_ready();
+}
+
+u32 net_irq(void) {
+#ifdef UEFI_RTL8168_NET
+    if (rtl_selected) return 0;
+#endif
+    return virtio_net_irq();
+}
+
+void net_arm(void) { virtio_net_arm(); }
+void net_disarm(void) { virtio_net_disarm(); }
+
+BootNetInfo net_info(u32 state, u32 driver) {
+    BootNetInfo info = {.state = state, .driver = driver};
     if (state >= BOOT_NET_UNKNOWN) {
         info.config = network_config;
         if (info.config.kind == BOOT_NET_DHCP &&
-            (config_generation != virtio_net_generation() || clock_ns() >= info.config.expires))
+            (config_generation != NIC(generation) || clock_ns() >= info.config.expires))
             info.config.address = 0;
     }
     return info;
 }
 
 bool net_service(u64 now) {
+#ifdef UEFI_RTL8168_NET
+    if (rtl_selected) {
+        u64 resets = rtl8168_stat(BOOT_NET_TX_RESETS);
+        if (rtl8168_service(now)) return true;
+        if (rtl8168_stat(BOOT_NET_TX_RESETS) != resets) {
+            serial_text("kernel: RTL8168H TX stalled; stopped networking\n");
+            if (!rtl8168_stop()) serial_text("kernel: RTL8168H DMA stop could not be confirmed\n");
+        }
+        return false;
+    }
+#endif
     u64 resets = virtio_net_stat(BOOT_NET_TX_RESETS);
     if (virtio_net_service(now)) return true;
     if (virtio_net_stat(BOOT_NET_TX_RESETS) != resets)
@@ -48,7 +93,7 @@ bool net_service(u64 now) {
 }
 
 bool net_link_current(const Space *space) {
-    return space->link_generation == virtio_net_generation();
+    return space->link_generation == NIC(generation);
 }
 
 static void release_endpoint(usize i) {
@@ -161,7 +206,7 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget) {
     }
     while (*budget) {
         u8 *p;
-        i64 n = virtio_net_rx_peek(&p);
+        i64 n = NIC(rx_peek, &p);
         if (n <= 0) return n;
         (*budget)--;
         u32 key = net_packet_key(p, (usize)n);
@@ -197,16 +242,16 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget) {
                 net_copy(frame->bytes, p, (usize)n);
             }
         }
-        virtio_net_rx_release();
+        NIC(rx_release);
         if (direct) return n;
     }
     return 0;
 }
 
 void net_distribute(usize budget) {
-    if (!virtio_net_rx_ready()) return;
+    if (!net_rx_ready()) return;
     (void)net_read(0, 0, 0, &budget);
-    virtio_net_kick();
+    NIC(kick);
 }
 
 void net_interrupt_ack(void) {
@@ -233,9 +278,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     switch (op) {
     case BOOT_NET_OPEN:
         if (!current->may_net || len != 6 || !user_range(&current->vm, arg, len, true)) break;
-        if (virtio_net_open((u8 *)arg)) {
-            bool up = virtio_net_link();
-            u32 generation = virtio_net_generation();
+        if (NIC(open, (u8 *)arg)) {
+            bool up = net_link();
+            u32 generation = NIC(generation);
             if (config_generation != generation) {
                 if (network_config.kind == BOOT_NET_DHCP) network_config.address = 0;
                 config_generation = generation;
@@ -273,8 +318,16 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (read) {
             usize budget = 16;
             status = net_read(current, (u8 *)arg, len, &budget);
-            virtio_net_kick();
-        } else status = virtio_net_write((const u8 *)arg, len);
+            NIC(kick);
+        } else {
+#ifdef UEFI_RTL8168_NET
+            if (rtl_selected) {
+                status = rtl8168_queue((const u8 *)arg, len, 0, 0);
+                rtl8168_kick();
+            } else
+#endif
+                status = virtio_net_write((const u8 *)arg, len);
+        }
         return status;
     }
     case BOOT_NET_BATCH: {
@@ -302,6 +355,10 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         while (done < count) {
             BootNetFrame *p = &packet[done];
             if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget);
+#ifdef UEFI_RTL8168_NET
+            else if (rtl_selected)
+                result = rtl8168_queue(p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
+#endif
             else if (!p->tail_len) result = virtio_net_queue(p->bytes, p->len);
             else {
                 NetDmaSpan span[2];
@@ -320,12 +377,15 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             if (read) packet[done].len = (u32)result;
             done++;
         }
-        virtio_net_kick();
+        NIC(kick);
         return result < 0 && result != BOOT_NO_SPACE ? result : (i64)done;
     }
     case BOOT_NET_TX_PENDING: {
         if (!current->may_net || !len || len > VM_GRANULE || !user_range(&current->vm, arg, len, false)) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
+#ifdef UEFI_RTL8168_NET
+        if (rtl_selected) return 0;
+#endif
         while (len) {
             usize offset = arg % PAGE, n = min_size(len, PAGE - offset);
             if (virtio_net_loan_busy(user_physical(&current->vm, arg) + offset, n)) {
@@ -342,7 +402,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (arg == BOOT_NET_TIMER_ARMS) return (i64)net_timer_arms;
         if (arg == BOOT_NET_IRQ_WAITS) return (i64)net_irq_waits;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;
-        return (i64)(arg == BOOT_NET_IRQS ? net_irqs : virtio_net_stat(arg));
+        return (i64)(arg == BOOT_NET_IRQS ? net_irqs : NIC(stat, arg));
     default:
         break;
     }

@@ -9,7 +9,18 @@ struct Space;
 enum { NET_RX_BUDGET = 8 };
 
 bool net_service(u64 now);
-BootNetInfo net_info(u32 state);
+BootNetInfo net_info(u32 state, u32 driver);
+bool net_link(void);
+bool net_rx_ready(void);
+bool net_tx_ready(void);
+bool net_ready(void);
+void net_arm(void);
+void net_disarm(void);
+u32 net_irq(void);
+u64 net_deadline(void);
+#ifdef UEFI_RTL8168_NET
+void net_select_rtl8168(void);
+#endif
 bool net_link_current(const struct Space *space);
 bool net_owner_ready(const struct Space *space);
 void net_distribute(usize budget);

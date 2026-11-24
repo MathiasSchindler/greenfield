@@ -16,7 +16,11 @@ const compareAdverse = process.env.KERNEL_NETWORK_COMPARE_ADVERSE === "1";
 const commands = [
     "netinfo", "dhcp show", "dhcp static 10.7.0.45 255.255.255.0 10.7.0.1 10.7.0.53",
     "dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.53",
-    "dhcp show", "netinfo", "lspci", "dhcp", "dhcp renew", "dhcp show", "dig fixture.test.", "ping fixture.test",
+    "dhcp show", "netinfo", "lspci",
+    "curl https://192.0.2.80/", "curl http://192.0.2.80:9010/test > fetched", "cat fetched",
+    "curl -I http://192.0.2.80:9011/", "curl http://192.0.2.80:9012", "curl http://192.0.2.80:9013",
+    "curl http://192.0.2.80:9014", "curl http://192.0.2.80:9015", "tcpcheck 192.0.2.80 9016",
+    "dhcp", "dhcp renew", "dhcp show", "dig fixture.test.", "ping fixture.test",
     "traceroute fixture.test 3", "netcat fixture.test 9000 'hello world!'",
     `netcat 192.0.2.80 9001 ${fastText}`, "dhcp renew", "docs 9002 &", "dig fixture.test.",
     "ping fixture.test", "netprobe hold", "wait", "shutdown",
@@ -328,6 +332,38 @@ function reply(to, flags, seq, window, payload, port = 9000, dest = sourcePort,
     ipv4(to, server, address, 6, tcpSegment(server, address, port, dest, seq, next, flags, window, payload, mss, damaged));
 }
 
+const webReplies = [
+    ["HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 8\r\n\r", "\nfetched\n"],
+    ["HTTP/1.0 200 OK\r\nContent-Length: 8\r\n\r\n"],
+    ["HTTP/1.0 404 Missing\r\n\r\nhidden\n"],
+    ["HTTP/1.0 200 OK\r\nContent-Length: 99\r\n\r\nshort\n"],
+    ["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"],
+    ["HTTP/1.0 200 OK\r\n\r\nclose framed\n"],
+];
+let httpRequests = 0, tcpChecks = 0;
+
+function webTcp(to, data, port) {
+    const from = data.readUInt16BE(0), seq = data.readUInt32BE(4), flags = data[13];
+    const payload = data.subarray((data[12] >> 4) * 4);
+    const start = 7001;
+    if (flags === 2) {
+        if (port === 9016) tcpChecks++;
+        reply(to, 0x12, start - 1, 8192, Buffer.alloc(0), port, from, seq + 1, false, target, 1460);
+    } else if (payload.length) {
+        const method = port === 9011 ? "HEAD" : "GET";
+        assert.equal(payload.toString(), `${method} ${port === 9010 ? "/test" : "/"} HTTP/1.0\r\n` +
+            `Host: 192.0.2.80:${port}\r\nConnection: close\r\n\r\n`);
+        httpRequests++;
+        let next = start;
+        const chunks = webReplies[port - 9010];
+        for (const [i, text] of chunks.entries()) {
+            const bytes = Buffer.from(text);
+            reply(to, i === chunks.length - 1 ? 0x19 : 0x18, next, 8192, bytes, port, from, seq + payload.length);
+            next += bytes.length;
+        }
+    }
+}
+
 function processFrame(frame) {
     if (frame.length < 42) return;
     const type = frame.readUInt16BE(12);
@@ -397,7 +433,9 @@ function processFrame(frame) {
             return;
         }
         assert.equal(dest, target);
-        if (data.readUInt16BE(2) === 9001) fastTcp(to, data);
+        const dport = data.readUInt16BE(2);
+        if (dport >= 9010 && dport <= 9016) webTcp(to, data, dport);
+        else if (dport === 9001) fastTcp(to, data);
         else tcp(to, data);
     }
 }
@@ -470,6 +508,17 @@ try {
     assert.match(output, /ping fixture\.test\nreply from 192\.0\.2\.80 seq=1 time=\d+ us\n/);
     assert.match(output, /traceroute fixture\.test 3\n1  10\.7\.0\.1  \d+ us\n2  192\.0\.2\.80  \d+ us\n/);
     assert.match(output, /netcat fixture\.test 9000 'hello world!'\necho: hello\n/);
+    assert.match(output, /usage: curl .*IPv4 HTTP only.*\nexit status 2/);
+    assert.match(output, /cat fetched\nfetched\ngreenfield> /);
+    assert.match(output, /curl -I http:\/\/192\.0\.2\.80:9011\/\nHTTP\/1\.0 200 OK\nContent-Length: 8\n\ngreenfield> /);
+    assert.match(output, /curl: HTTP status 404\nexit status 1/);
+    assert(!output.includes("hidden\n"));
+    assert.match(output, /short\nfatal: curl: incomplete HTTP response\nexit status 1/);
+    assert.match(output, /curl: HTTP transfer encoding is not supported\nexit status 1/);
+    assert.match(output, /close framed\ngreenfield> /);
+    assert.match(output, /connected to 192\.0\.2\.80:9016 in \d+ us/);
+    assert.equal(httpRequests, webReplies.length);
+    assert.equal(tcpChecks, 1);
     assert(output.includes(`netcat 192.0.2.80 9001 ${fastText}\nfast recovery complete\n`));
     assert.match(output, /IPv4 lease expired; renew or reacquire it/);
     assert.equal(discovered, 1);

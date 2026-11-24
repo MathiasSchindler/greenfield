@@ -36,6 +36,8 @@ PROGRAM(dig,        net,     IMAGE_NET, "dig NAME (IPv4 DNS lookup)")
 PROGRAM(ping,       net,     IMAGE_NET, "ping HOST [COUNT (1..8)]")
 PROGRAM(traceroute, net,     IMAGE_NET, "traceroute HOST [HOPS (1..16)]")
 PROGRAM(netcat,     net,     IMAGE_NET, "netcat HOST PORT [TEXT]")
+PROGRAM(curl,       net,     IMAGE_NET, "curl [-I] http://HOST[:PORT][/PATH] (fetch body or headers)")
+PROGRAM(tcpcheck,   net,     IMAGE_NET, "tcpcheck HOST PORT (test and time a TCP connection)")
 PROGRAM(netinfo,    tool,    IMAGE_NET, "netinfo (show network driver, link, IPv4 configuration and counters)")
 PROGRAM(memprobe,   special, 0, "memprobe (check high-memory availability)")
 #ifndef GREENFIELD_GND

@@ -48,7 +48,7 @@ bool net_open(Net *net, bool need_lease) {
         return false;
     }
     if (opened) {
-        BOOT_WARN("network: no virtio NIC\n");
+        BOOT_WARN("network: no usable Ethernet NIC\n");
         return false;
     }
     if (boot_call(BOOT_NET_CONFIG, (usize)&net->config, sizeof net->config))

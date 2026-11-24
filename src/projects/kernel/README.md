@@ -488,7 +488,7 @@ RX frame. It stops DMA before returning. If teardown cannot be confirmed,
 power off the VM before retrying. If link is down, the test wakes the PHY,
 restarts autonegotiation, and waits up to five seconds for carrier. It
 does not load Realtek firmware or perform full cold PHY initialization.
-It is not yet connected to `netinfo`, `ping`, DHCP, or the TCP stack.
+This isolated test profile does not attach the device to the IP stack.
 
 On the Lenovo IdeaCentre 5 14ARE05, the onboard RTL8168H (XID `0x541`)
 recovered carrier after VFIO reset and completed a physical Ethernet
@@ -497,8 +497,40 @@ the onboard NIC after the guest exited. The same setup also matched all
 4096 full-size replies in one load run (267 ms, 185.4 Mb/s per direction).
 
 `make kernel-rtl8168-check` exercises register diagnostics, DMA ownership,
-the request/reply exchange, timeouts, and fail-closed teardown with a
-software fixture. The fixture does not verify physical hardware.
+the request/reply exchange, the polled Ethernet rings, and fail-closed
+teardown with a software fixture. The fixture does not verify physical hardware.
+
+#### Experimental Lenovo networking at boot
+
+```sh
+make -C src/projects/kernel kernel KERNEL_BOOT=uefi \
+    KERNEL_UEFI_LENOVO_XHCI=1 KERNEL_UEFI_RTL8168_NET=1
+```
+
+The EFI image is written to
+`build/kernel/x86_64/uefi/lenovo-xhci/rtl8168-net/esp/EFI/BOOT/BOOTX64.EFI`.
+The Lenovo's existing `Greenfield (Lenovo, UEFI)` GRUB entry chainloads
+`EFI/greenfield/BOOTX64.EFI` on the internal ESP. Updating that one file
+does not require changing GRUB or the default boot entry. Keep the
+previous EFI file available for rollback.
+
+This profile retains the Lenovo USB keyboard and attaches the allowlisted
+RTL8168H to the IPv4 stack if PCI identity, BAR2, power, and the DMA
+preflight pass. It will not disable active IOMMU translation. The NIC
+polls kernel-owned DMA rings and can receive unicast and broadcast frames.
+It starts without a static IPv4 address. The console reports driver and
+link state, then runs `dhcp` before the shell prompt. A failed or timed-out
+attempt does not prevent use of the shell. Check `netinfo` and `rtl8168`,
+or run `dhcp` again once carrier is up. Connect the onboard Ethernet port
+to a DHCP-enabled LAN; the direct cable to the Linux USB peer does not
+provide DHCP when Linux is not running. No Realtek firmware is loaded;
+carrier and lease acquisition after a full cold power cycle need separate
+validation on the Lenovo.
+
+With OVMF, `make kernel-check KERNEL_BOOT=uefi KERNEL_UEFI_LENOVO_XHCI=1
+KERNEL_UEFI_RTL8168_NET=1` checks the startup DHCP path using QEMU virtio-net.
+Set `KERNEL_BOOT_DHCP_NO_SERVER=1` in the environment to test the timeout.
+These checks do not replace a physical RTL8168H test.
 
 ## Boot and program loading
 
@@ -588,7 +620,8 @@ intended for untrusted workloads.
 
 ## Networking and Docs
 
-The network profiles and checks in this section require Multiboot.
+The QEMU network profiles and checks in this section require Multiboot.
+The client tools also work with the experimental Lenovo UEFI network profile.
 
 ### Network tools
 
@@ -604,6 +637,8 @@ ping 10.0.2.2
 dig example.com
 traceroute example.com 6
 netcat HOST PORT [TEXT]
+tcpcheck HOST PORT
+curl [-I] http://HOST[:PORT][/PATH]
 ```
 
 `dhcp` obtains the address, subnet mask, default gateway, and DNS server.
@@ -624,7 +659,14 @@ one probe by default or accepts a count up to 8. `traceroute` uses ICMP
 with a default of 8 hops (maximum 16); QEMU user-mode networking and other
 routers may hide hops or not respond. `netcat` is a bounded TCP client:
 it optionally sends one text argument, closes the write side, and prints
-the reply. It does not listen or stream terminal input.
+the reply. It does not listen or stream terminal input. `tcpcheck` times
+a TCP connection without sending application data. `curl` fetches a
+plain HTTP response body, or its headers with `-I`, and supports shell
+redirection (for example `curl http://10.0.2.2:8080/file > file`).
+It supports IPv4 literals and DNS names, Content-Length and
+connection-close framing, and a 30-second transfer deadline. It does not
+support HTTPS, redirects, or chunked bodies. A failed transfer can leave
+partial output.
 
 The outbound profile uses QEMU's user-mode network, so DHCP configures the
 guest's **virtual** network, not the physical LAN or the host. Normal
@@ -632,7 +674,7 @@ shell boots remain offline, and `KERNEL_NETWORK=docs` retains restricted,
 loopback-only forwarding.
 
 `netinfo` reports whether a PCI NIC is absent, unsupported, or handled
-by virtio-net. It shows link state when known, IPv4 configuration, and
+by virtio-net or RTL8168H. It shows link state when known, IPv4 configuration, and
 counters for interrupts, dropped endpoint packets, full TX queues, and TX
 resets. It does not acquire a lease or initialize the NIC.
 

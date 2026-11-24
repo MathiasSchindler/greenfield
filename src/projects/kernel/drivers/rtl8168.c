@@ -92,7 +92,7 @@ void rtl8168_read_registers(const volatile u8 *mmio, BootRtl8168Info *info) {
     info->state = BOOT_RTL8168_REGISTERS;
 }
 
-#ifdef UEFI_RTL8168_TEST
+#if defined(UEFI_RTL8168_TEST) || defined(UEFI_RTL8168_NET)
 enum {
     PCI_BUS_MASTER = 4, PCI_INTX_OFF = 0x400, PCI_TRANSACTIONS_PENDING = 1u << 21,
     TX_RING = 0x20, RX_RING = 0xe4, TX_POLL = 0x38, IRQ_MASK = 0x3c, IRQ_STATUS = 0x3e,
@@ -102,11 +102,11 @@ enum {
     RESET = 0x10, RX_ENABLE = 8, TX_ENABLE = 4, TX_KICK = 0x40,
     TX_SHORT_IFG = 3u << 24, TX_DMA_BURST = 7u << 8, TX_AUTO_FIFO = 1u << 7,
     RX_FETCH = (1u << 15) | (1u << 14), RX_EARLY_OFF = 1u << 11, RX_DMA_BURST = 7u << 8,
-    RX_OWN_MAC = 2,
+    RX_OWN_MAC = 2, RX_BROADCAST = 8, IRQ_LINK_CHANGE = 0x20,
     PHY_BMCR = 0xa400,
     BMCR_RESET = 1u << 15, BMCR_LOOPBACK = 1u << 14, BMCR_AN_ENABLE = 1u << 12,
     BMCR_POWER_DOWN = 1u << 11, BMCR_ISOLATE = 1u << 10, BMCR_AN_RESTART = 1u << 9,
-    RING_COUNT = 4, RX_BYTES = 2048, FRAME_BYTES = 60, FCS_BYTES = 4,
+    RX_BYTES = 2048, FRAME_BYTES = 60, FCS_BYTES = 4,
     RX_ERROR = 0x780000, RX_LENGTH = 0x3fff,
     DESC_END = 1u << 30, DESC_SINGLE = (1u << 29) | (1u << 28),
 };
@@ -122,6 +122,13 @@ enum {
 #define RTL_LOAD_NS 15000000000ull
 #define RTL_READY_NS 250000000ull
 
+#ifdef UEFI_RTL8168_NET
+enum { RING_COUNT = 32 };
+#else
+enum { RING_COUNT = 4 };
+static const u8 probe_signature[] = {'G', 'F', 'R', 'T', 'L', '1'};
+#endif
+
 typedef struct RtlDescriptor {
     u32 status, options;
     u64 address;
@@ -132,7 +139,6 @@ _Static_assert(sizeof(RtlDescriptor) == 16, "RTL8168 DMA descriptor layout");
 static _Alignas(256) volatile RtlDescriptor tx_ring[RING_COUNT], rx_ring[RING_COUNT];
 static _Alignas(256) u8 tx_buffers[RING_COUNT][RX_BYTES], rx_buffers[RING_COUNT][RX_BYTES];
 static bool dma_unconfirmed;
-static const u8 probe_signature[] = {'G', 'F', 'R', 'T', 'L', '1'};
 
 static volatile u16 *reg16(volatile u8 *mmio, usize offset) {
     return (volatile u16 *)(mmio + offset);
@@ -207,11 +213,6 @@ static bool restart_phy(volatile u8 *mmio, u64 (*now)(void)) {
     return phy_ocp(mmio, OCP_FLAG | bmcr | control | BMCR_AN_ENABLE | BMCR_AN_RESTART, now) != (u32)-1;
 }
 
-static bool link_up(volatile u8 *mmio) {
-    const u8 up = BOOT_RTL8168_LINK_VALID | BOOT_RTL8168_LINK_UP;
-    return (read_link(mmio[PHY_STATUS]) & up) == up;
-}
-
 static void ring_address(volatile u8 *mmio, usize offset, const volatile RtlDescriptor *ring) {
     u64 address = (usize)ring;
     *reg32(mmio, offset + 4) = (u32)(address >> 32);
@@ -222,20 +223,6 @@ static bool unicast_mac(const u8 *mac) {
     u8 bits = 0;
     for (usize i = 0; i < 6; i++) bits |= mac[i];
     return bits && !(mac[0] & 1);
-}
-
-static void prepare_frame(u8 *tx_buffer, const u8 *mac, u64 nonce, usize bytes) {
-    for (usize i = 0; i < 6; i++) {
-        tx_buffer[i] = 0xff;
-        tx_buffer[i + 6] = mac[i];
-    }
-    tx_buffer[12] = 0x88;
-    tx_buffer[13] = 0xb5;
-    for (usize i = 0; i < sizeof probe_signature; i++) tx_buffer[14 + i] = probe_signature[i];
-    tx_buffer[20] = 1;
-    for (usize i = 0; i < 8; i++) tx_buffer[21 + i] = (u8)(nonce >> (8 * i));
-    for (usize i = 29; i < bytes; i++)
-        tx_buffer[i] = bytes == FRAME_BYTES ? 0 : (u8)(i ^ tx_buffer[21 + (i % 8)]);
 }
 
 static void prepare_rings(volatile u8 *mmio) {
@@ -254,6 +241,98 @@ static void prepare_rings(volatile u8 *mmio) {
     mmio[CFG_LOCK] = 0;
     *reg32(mmio, MAC_MISC) &= ~((u32)RX_GATE);
     __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+static void release_rx(u32 slot) {
+    rx_ring[slot].options = 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    rx_ring[slot].status = DESC_OWN | (slot == RING_COUNT - 1 ? DESC_END : 0) | RX_BYTES;
+}
+
+static void enable_datapath(volatile u8 *mmio, u32 accept) {
+    mmio[CHIP_COMMAND] = RX_ENABLE | TX_ENABLE;
+    *reg32(mmio, TX_CONFIG) = TX_SHORT_IFG | TX_DMA_BURST | TX_AUTO_FIFO;
+    *reg32(mmio, RX_CONFIG) = RX_FETCH | RX_EARLY_OFF | RX_DMA_BURST | accept;
+}
+
+typedef struct RtlOwner {
+    const PciDevice *dev;
+    volatile u8 *mmio;
+    u64 (*now)(void);
+    u16 restore, owned;
+    u8 pcie;
+} RtlOwner;
+
+static bool supported(const PciDevice *dev, const BootRtl8168Info *info) {
+    return (info->state == BOOT_RTL8168_PCI_ONLY || info->state == BOOT_RTL8168_MEM_OFF) &&
+        info->power == 0 && info->subsystem_vendor == 0x17aa && info->subsystem_device == 0x3728 &&
+        info->pcie && info->pcie <= 0xf4 && info->pci_command != 0xffff &&
+        !(info->msi && (pci_read32(dev, info->msi) & (1u << 16))) &&
+        !(info->msix && (pci_read32(dev, info->msix) & (1u << 31)));
+}
+
+static bool fence(RtlOwner *owner) {
+    return pci_command(owner->dev, owner->owned) && wait_pci_idle(owner->dev, owner->pcie, owner->now);
+}
+
+static void stop_dma(RtlOwner *owner, bool reset) {
+    if (!fence(owner)) dma_unconfirmed = true;
+    if (reset && !reset_nic(owner->mmio, owner->now)) dma_unconfirmed = true;
+    if (!pci_command(owner->dev, owner->restore)) dma_unconfirmed = true;
+}
+
+static i64 start_dma(RtlOwner *owner, const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info,
+                     u64 (*now)(void), bool require_link) {
+    if (dma_unconfirmed) return BOOT_RTL8168_TEST_STOP;
+    if (!supported(dev, info)) return BOOT_RTL8168_TEST_PCI;
+    u16 restore = info->pci_command & (u16)~PCI_BUS_MASTER;
+    *owner = (RtlOwner){dev, mmio, now, restore, restore | PCI_COMMAND_MEMORY | PCI_INTX_OFF, info->pcie};
+    if (!fence(owner)) {
+        dma_unconfirmed = !pci_command(dev, restore);
+        return dma_unconfirmed ? BOOT_RTL8168_TEST_STOP : BOOT_RTL8168_TEST_PCI;
+    }
+    rtl8168_read_registers(mmio, info);
+    if (info->state != BOOT_RTL8168_REGISTERS || !unicast_mac(info->mac)) {
+        stop_dma(owner, false);
+        return dma_unconfirmed ? BOOT_RTL8168_TEST_STOP : BOOT_RTL8168_TEST_IDENTITY;
+    }
+    i64 result = BOOT_RTL8168_TEST_RESET;
+    if (!reset_nic(mmio, now)) goto fail;
+    if (!(read_link(mmio[PHY_STATUS]) & BOOT_RTL8168_LINK_UP)) {
+        result = BOOT_RTL8168_TEST_PHY;
+        if (!restart_phy(mmio, now)) goto fail;
+        u64 start = now();
+        while (!(read_link(mmio[PHY_STATUS]) & BOOT_RTL8168_LINK_UP)) {
+            if (now() - start >= RTL_LINK_NS) {
+                if (!require_link) break;
+                result = BOOT_RTL8168_TEST_LINK;
+                goto fail;
+            }
+            delay(now, RTL_LINK_POLL_NS);
+        }
+    }
+    prepare_rings(mmio);
+    if (pci_command(dev, owner->owned | PCI_BUS_MASTER)) return 0;
+    result = BOOT_RTL8168_TEST_PCI;
+fail:
+    stop_dma(owner, true);
+    return dma_unconfirmed ? BOOT_RTL8168_TEST_STOP : result;
+}
+#endif
+
+#ifdef UEFI_RTL8168_TEST
+static void prepare_frame(u8 *tx_buffer, const u8 *mac, u64 nonce, usize bytes) {
+    for (usize i = 0; i < 6; i++) {
+        tx_buffer[i] = 0xff;
+        tx_buffer[i + 6] = mac[i];
+    }
+    tx_buffer[12] = 0x88;
+    tx_buffer[13] = 0xb5;
+    for (usize i = 0; i < sizeof probe_signature; i++) tx_buffer[14 + i] = probe_signature[i];
+    tx_buffer[20] = 1;
+    for (usize i = 0; i < 8; i++) tx_buffer[21 + i] = (u8)(nonce >> (8 * i));
+    for (usize i = 29; i < bytes; i++)
+        tx_buffer[i] = bytes == FRAME_BYTES ? 0 : (u8)(i ^ tx_buffer[21 + (i % 8)]);
 }
 
 static bool received_reply(const u8 *frame, const u8 *request, usize bytes) {
@@ -315,9 +394,7 @@ static i64 exchange_burst(RtlExchange *exchange, u32 bytes, u32 batch, u64 rx_ns
                     break;
                 }
             }
-            rx_ring[rx].options = 0;
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            rx_ring[rx].status = DESC_OWN | (rx == RING_COUNT - 1 ? DESC_END : 0) | RX_BYTES;
+            release_rx(rx);
             exchange->rx = (rx + 1) % RING_COUNT;
         } else cpu_relax();
         if (!pending) return 0;
@@ -328,9 +405,7 @@ static i64 exchange_burst(RtlExchange *exchange, u32 bytes, u32 batch, u64 rx_ns
 }
 
 static i64 exchange_frames(volatile u8 *mmio, const u8 *mac, u64 (*now)(void), BootRtl8168Load *load) {
-    mmio[CHIP_COMMAND] = RX_ENABLE | TX_ENABLE;
-    *reg32(mmio, TX_CONFIG) = TX_SHORT_IFG | TX_DMA_BURST | TX_AUTO_FIFO;
-    *reg32(mmio, RX_CONFIG) = RX_FETCH | RX_EARLY_OFF | RX_DMA_BURST | RX_OWN_MAC;
+    enable_datapath(mmio, RX_OWN_MAC);
 
     RtlExchange exchange = {.mmio = mmio, .mac = mac, .now = now, .nonce = now()};
     if (!load) return exchange_burst(&exchange, FRAME_BYTES, 1, RTL_RX_NS, 0);
@@ -365,46 +440,142 @@ static i64 exchange_frames(volatile u8 *mmio, const u8 *mac, u64 (*now)(void), B
 
 i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info,
                         u64 (*now)(void), BootRtl8168Load *load) {
-    if (dma_unconfirmed) return BOOT_RTL8168_TEST_STOP;
-    if ((info->state != BOOT_RTL8168_PCI_ONLY && info->state != BOOT_RTL8168_MEM_OFF) ||
-        info->power != 0 || info->subsystem_vendor != 0x17aa || info->subsystem_device != 0x3728 ||
-        !info->pcie || info->pcie > 0xf4 || info->pci_command == 0xffff ||
-        (info->msi && (pci_read32(dev, info->msi) & (1u << 16))) ||
-        (info->msix && (pci_read32(dev, info->msix) & (1u << 31)))) return BOOT_RTL8168_TEST_PCI;
-
-    u16 restore = info->pci_command & (u16)~PCI_BUS_MASTER;
-    u16 owned = restore | PCI_COMMAND_MEMORY | PCI_INTX_OFF;
-    i64 result = BOOT_RTL8168_TEST_PCI;
-    if (!pci_command(dev, owned) || !wait_pci_idle(dev, info->pcie, now)) goto restore_command;
-    rtl8168_read_registers(mmio, info);
-    if (info->state != BOOT_RTL8168_REGISTERS || !unicast_mac(info->mac)) {
-        result = BOOT_RTL8168_TEST_IDENTITY;
-        goto restore_command;
-    }
-    result = BOOT_RTL8168_TEST_RESET;
-    if (!reset_nic(mmio, now)) goto stop_dma;
-    if (!link_up(mmio)) {
-        result = BOOT_RTL8168_TEST_PHY;
-        if (!restart_phy(mmio, now)) goto stop_dma;
-        u64 start = now();
-        while (!link_up(mmio)) {
-            if (now() - start >= RTL_LINK_NS) {
-                result = BOOT_RTL8168_TEST_LINK;
-                goto stop_dma;
-            }
-            delay(now, RTL_LINK_POLL_NS);
-        }
-    }
-    prepare_rings(mmio);
-    result = pci_command(dev, owned | PCI_BUS_MASTER) ? exchange_frames(mmio, info->mac, now, load) :
-             BOOT_RTL8168_TEST_PCI;
-
-stop_dma:
-    /* Confirm DMA is fenced before a later command is allowed to reuse the rings. */
-    dma_unconfirmed = !pci_command(dev, owned) || !wait_pci_idle(dev, info->pcie, now);
-    if (!reset_nic(mmio, now)) dma_unconfirmed = true;
-restore_command:
-    if (!pci_command(dev, restore)) dma_unconfirmed = true;
+    RtlOwner owner;
+    i64 result = start_dma(&owner, dev, mmio, info, now, true);
+    if (result) return result;
+    result = exchange_frames(mmio, info->mac, now, load);
+    stop_dma(&owner, true);
     return dma_unconfirmed ? BOOT_RTL8168_TEST_STOP : result;
+}
+#endif
+
+#ifdef UEFI_RTL8168_NET
+static RtlOwner nic;
+static u8 mac_address[6], phy_link;
+static bool active, tx_wait;
+static u32 generation, rx_head, tx_head, tx_tail, tx_pending;
+static u64 tx_deadlines[RING_COUNT], tx_full, tx_resets;
+
+i64 rtl8168_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void)) {
+    i64 result = start_dma(&nic, dev, mmio, info, now, false);
+    if (result) return result;
+    for (usize i = 0; i < 6; i++) mac_address[i] = info->mac[i];
+    enable_datapath(mmio, RX_OWN_MAC | RX_BROADCAST);
+    *reg16(mmio, IRQ_STATUS) = 0xffff;
+    phy_link = read_link(mmio[PHY_STATUS]);
+    generation = 1;
+    active = true;
+    return 0;
+}
+
+bool rtl8168_active(void) { return active; }
+
+bool rtl8168_stop(void) {
+    if (active) {
+        stop_dma(&nic, true);
+        active = false;
+        generation++;
+    }
+    return !dma_unconfirmed;
+}
+
+u32 rtl8168_generation(void) {
+    if (active) {
+        u8 link = read_link(nic.mmio[PHY_STATUS]);
+        u16 status = *reg16(nic.mmio, IRQ_STATUS);
+        bool changed = status != 0xffff && (status & IRQ_LINK_CHANGE);
+        if (changed) *reg16(nic.mmio, IRQ_STATUS) = IRQ_LINK_CHANGE;
+        if (changed || link != phy_link) generation++;
+        phy_link = link;
+    }
+    return generation;
+}
+
+bool rtl8168_link(void) {
+    (void)rtl8168_generation();
+    return active && (phy_link & BOOT_RTL8168_LINK_UP);
+}
+
+bool rtl8168_open(u8 *mac) {
+    if (!active) return false;
+    for (usize i = 0; i < 6; i++) mac[i] = mac_address[i];
+    return true;
+}
+
+u64 rtl8168_deadline(void) { return tx_pending && active ? tx_deadlines[tx_tail] : 0; }
+
+bool rtl8168_service(u64 now) {
+    if (!active) return false;
+    while (tx_pending && !(tx_ring[tx_tail].status & DESC_OWN)) {
+        tx_tail = (tx_tail + 1) % RING_COUNT;
+        tx_pending--;
+    }
+    if (tx_pending && now >= tx_deadlines[tx_tail]) {
+        tx_resets++;
+        (void)rtl8168_stop();
+        return false;
+    }
+    return true;
+}
+
+u64 rtl8168_stat(usize which) {
+    if (which == BOOT_NET_TX_FULL) return tx_full;
+    if (which == BOOT_NET_TX_RESETS) return tx_resets;
+    return 0;
+}
+
+bool rtl8168_tx_ready(void) {
+    bool ready = active && tx_wait && (tx_pending < RING_COUNT || !(tx_ring[tx_tail].status & DESC_OWN));
+    if (ready) tx_wait = false;
+    return ready;
+}
+
+i64 rtl8168_queue(const u8 *head, usize len, const u8 *tail, usize tail_len) {
+    if (!active) return BOOT_NOT_FOUND;
+    if (len < 14 || len > BOOT_NET_FRAME_MAX || tail_len > BOOT_NET_FRAME_MAX - len) return BOOT_INVALID;
+    if (tx_pending == RING_COUNT) {
+        tx_wait = true;
+        tx_full++;
+        return BOOT_NO_SPACE;
+    }
+    u32 slot = tx_head;
+    for (usize i = 0; i < len; i++) tx_buffers[slot][i] = head[i];
+    for (usize i = 0; i < tail_len; i++) tx_buffers[slot][len + i] = tail[i];
+    usize size = len + tail_len;
+    for (usize i = size; i < FRAME_BYTES; i++) tx_buffers[slot][i] = 0;
+    tx_deadlines[slot] = nic.now() + RTL_TX_NS;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    tx_ring[slot].status = DESC_OWN | DESC_SINGLE | (u32)(size < FRAME_BYTES ? FRAME_BYTES : size) |
+                           (slot == RING_COUNT - 1 ? DESC_END : 0);
+    tx_head = (slot + 1) % RING_COUNT;
+    tx_pending++;
+    return (i64)size;
+}
+
+void rtl8168_kick(void) {
+    if (active && tx_pending) nic.mmio[TX_POLL] = TX_KICK;
+}
+
+bool rtl8168_rx_ready(void) { return active && !(rx_ring[rx_head].status & DESC_OWN); }
+
+void rtl8168_rx_release(void) {
+    release_rx(rx_head);
+    rx_head = (rx_head + 1) % RING_COUNT;
+}
+
+i64 rtl8168_rx_peek(u8 **frame) {
+    for (u32 i = 0; i < RING_COUNT && active; i++) {
+        u32 status = rx_ring[rx_head].status;
+        if (status & DESC_OWN) break;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        u32 size = status & RX_LENGTH;
+        if ((status & (DESC_SINGLE | RX_ERROR)) == DESC_SINGLE &&
+            size >= 14 + FCS_BYTES && size <= BOOT_NET_FRAME_MAX + FCS_BYTES) {
+            *frame = rx_buffers[rx_head];
+            return (i64)(size - FCS_BYTES);
+        }
+        rtl8168_rx_release();
+    }
+    return 0;
 }
 #endif

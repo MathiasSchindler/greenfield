@@ -489,6 +489,13 @@ static void list_jobs(void) {
 }
 
 BOOT_MAIN void _start(void) {
+#ifdef BOOT_AUTO_DHCP
+    static const BootArgs dhcp = {.count = 1, .word = {"dhcp"}};
+    BOOT_PRINT("network: attempting DHCP\n");
+    if (boot_call(BOOT_RUN, (usize)&dhcp, sizeof dhcp))
+        BOOT_WARN("network: boot DHCP failed; run netinfo or retry dhcp\n");
+    else BOOT_PRINT("network: boot DHCP configured IPv4\n");
+#endif
     static History history;
     BootArgs args;
     for (;;) {

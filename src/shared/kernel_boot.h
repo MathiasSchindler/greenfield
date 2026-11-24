@@ -90,7 +90,7 @@ typedef struct BootPciInfo {
     u8 bus, slot, function, revision;
     u8 driver;
 } BootPciInfo;
-enum { BOOT_PCI_UNCLAIMED, BOOT_PCI_XHCI, BOOT_PCI_VIRTIO_NET, BOOT_PCI_VIRTIO_BLOCK };
+enum { BOOT_PCI_UNCLAIMED, BOOT_PCI_XHCI, BOOT_PCI_VIRTIO_NET, BOOT_PCI_VIRTIO_BLOCK, BOOT_PCI_RTL8168 };
 
 typedef struct BootUsbInfo {
     u32 route;
@@ -177,7 +177,7 @@ typedef struct BootNetConfig {
 enum { BOOT_NET_ABSENT, BOOT_NET_UNSUPPORTED, BOOT_NET_INACTIVE, BOOT_NET_UNKNOWN, BOOT_NET_DOWN, BOOT_NET_UP };
 typedef struct BootNetInfo {
     BootNetConfig config;
-    u32 state;
+    u32 state, driver;
 } BootNetInfo;
 
 enum { BOOT_LOG_TEXT = 112 };

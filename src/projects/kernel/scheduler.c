@@ -4,7 +4,6 @@
 #include "port.h"
 #include "process.h"
 #include "query.h"
-#include "drivers/virtio_net.h"
 
 enum { QUANTUM_TICKS = 5000000, TASKS = BOOT_BACKGROUND_MAX + 1 };
 _Static_assert(BOOT_PROC_MAX >= BOOT_BACKGROUND_MAX + BOOT_DEPTH + BOOT_MAX_CPUS,
@@ -101,7 +100,7 @@ static u32 reap(Task *job) {
 static void net_finish_wait(void) {
     out8(0xa1, 0xff);
     out8(0x21, 0xff);
-    virtio_net_disarm();
+    net_disarm();
 }
 
 static void run_remote(Task *job, Cpu *cpu) {
@@ -182,10 +181,10 @@ static IdleWait service_waiters(bool idle) {
     bool tx = false, device_ok = true;
     if (wait.network) {
         net_distribute(idle ? 1 : NET_RX_BUDGET);
-        if (idle) virtio_net_arm();
-        tx = virtio_net_tx_ready();
+        if (idle) net_arm();
+        tx = net_tx_ready();
         device_ok = net_service(now);
-        if (device_ok) earlier(&wait, virtio_net_deadline());
+        if (device_ok) earlier(&wait, net_deadline());
     }
     for (u32 slot = 0; slot < TASKS; slot++) {
         Task *task = &tasks[slot];
@@ -215,7 +214,7 @@ static IdleWait service_waiters(bool idle) {
 }
 
 static void wait_for_interrupt(IdleWait wait) {
-    u32 irq = wait.network ? virtio_net_irq() : 0;
+    u32 irq = wait.network ? net_irq() : 0;
     bool timer = wait.deadline || (wait.network && !irq);
     u8 master = 0xff;
     if (wait.console) master &= (u8)~0x10u;
@@ -270,7 +269,7 @@ static SysFrame *schedule(Cpu *cpu) {
             return dispatch(cpu);
         }
         /* Recheck RX after arming to avoid sleeping through a concurrently posted descriptor. */
-        if (wait.network && virtio_net_rx_ready()) continue;
+        if (wait.network && net_rx_ready()) continue;
         wait_for_interrupt(wait);
     }
 }
@@ -534,12 +533,12 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     }
     case BOOT_NET_IDLE: {
         if (!current->net_opened || len) break;
-        if (!virtio_net_link() || !net_link_current(current)) {
+        if (!net_link() || !net_link_current(current)) {
             frame->rax = (u64)BOOT_NET_LINK_CHANGED;
             return frame;
         }
         u64 now = clock_ns();
-        if (net_owner_ready(current) || virtio_net_ready()) {
+        if (net_owner_ready(current) || net_ready()) {
             frame->rax = net_service(now) ? 0 : (u64)BOOT_NOT_FOUND;
             net_finish_wait();
             return frame;

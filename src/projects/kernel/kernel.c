@@ -53,7 +53,7 @@ static bool efi_booted, serial_present, efi_qemu;
 #ifdef UEFI_LENOVO_XHCI
 static u32 iommu_pci_count, lenovo_xhci_count;
 #endif
-#ifdef UEFI_RTL8168_TEST
+#if defined(UEFI_RTL8168_TEST) || defined(UEFI_RTL8168_NET)
 static bool efi_iommu_pci;
 #endif
 #endif
@@ -109,6 +109,9 @@ i64 platform_reboot(void) {
         virtual = qemu_platform();
     if (!port && virtual) { port = 0xcf9; value = 0x06; }
     if (!port) return BOOT_UNSUPPORTED;
+#ifdef UEFI_RTL8168_NET
+    if (!rtl8168_stop()) serial_text("kernel: RTL8168H DMA stop could not be confirmed\n");
+#endif
     serial_text("reboot: requesting system reset\n");
     out8(port, value);
     u64 start = clock_ns();
@@ -117,6 +120,9 @@ i64 platform_reboot(void) {
 }
 
 _Noreturn void stop(u32 code) {
+#ifdef UEFI_RTL8168_NET
+    if (!rtl8168_stop()) serial_text("kernel: RTL8168H DMA stop could not be confirmed\n");
+#endif
 #ifdef GREENFIELD_UEFI
     if (efi_booted) xhci_keyboard_stop();
 #endif
@@ -303,6 +309,10 @@ static void scan_pci(void) {
 }
 
 static u8 pci_driver(const BootPciInfo *dev) {
+#ifdef UEFI_RTL8168_NET
+    if (rtl8168_active() && dev->bus == rtl8168_pci.bus && dev->slot == rtl8168_pci.slot &&
+        dev->function == rtl8168_pci.function) return BOOT_PCI_RTL8168;
+#endif
 #ifdef GREENFIELD_UEFI
     BootUsbInfo keyboard;
     if (uefi_xhci.config && dev->bus == uefi_xhci.bus && dev->slot == uefi_xhci.slot &&
@@ -405,7 +415,7 @@ static void uefi_clock_init(void) {
 
 static void uefi_record_pci(const PciDevice *dev) {
     save_pci(dev);
-#ifdef UEFI_RTL8168_TEST
+#if defined(UEFI_RTL8168_TEST) || defined(UEFI_RTL8168_NET)
     if (dev->class_code >> 8 == 0x0806 || (dev->vendor == 0x1af4 && dev->device == 0x1057))
         efi_iommu_pci = true;
 #endif
@@ -489,6 +499,12 @@ static void uefi_rtl8168_unmap(void) {
 
 static void uefi_rtl8168_read(BootRtl8168Info *info) {
     if (info->state != BOOT_RTL8168_PCI_ONLY) return;
+#ifdef UEFI_RTL8168_NET
+    if (rtl8168_active()) {
+        rtl8168_read_registers((const volatile u8 *)RTL8168_VIRTUAL, info);
+        return;
+    }
+#endif
     volatile u8 *mmio = uefi_rtl8168_map(info->bar2, false);
     if (!mmio) { info->state = BOOT_RTL8168_BAD_BAR; return; }
     rtl8168_read_registers(mmio, info);
@@ -523,7 +539,7 @@ static void uefi_map_usb(u64 address, usize size, bool write) {
 }
 
 #ifdef UEFI_LENOVO_XHCI
-static const char *check_amd_dma(void) {
+static const char *check_amd_dma_units(void) {
     const AcpiInfo *info = &uefi_devices;
     if (!info->ivrs_present)
         return iommu_pci_count ? "IOMMU is visible without a usable IVRS table" : 0;
@@ -543,9 +559,59 @@ static const char *check_amd_dma(void) {
         uefi_map_usb(base, PAGE, false);
         u64 control = *(const volatile u64 *)(XHCI_VIRTUAL + 0x18);
         uefi_map_usb(0, 0, false);
-        if (control & 1) return "AMD-Vi is active; USB DMA and MSI not enabled";
+        if (control & 1) return "AMD-Vi is active; identity DMA is unsafe";
     }
     return 0;
+}
+
+static const char *check_amd_dma(void) {
+    static bool checked;
+    static const char *failure;
+    if (!checked) {
+        failure = check_amd_dma_units();
+        checked = true;
+    }
+    return failure;
+}
+#endif
+
+#ifdef UEFI_RTL8168_NET
+static void uefi_rtl8168_net_init(void) {
+    if (efi_qemu && !rtl8168_pci.vendor) return;
+    const char *failure = 0;
+    if (!rtl8168_pci.vendor || rtl8168_ambiguous) failure = "missing or ambiguous controller";
+    else if (uefi_devices.other_iommu_present || (efi_qemu && (efi_iommu_pci || uefi_devices.ivrs_present)))
+        failure = "unsupported IOMMU configuration";
+    else failure = check_amd_dma();
+    if (!failure) {
+        BootRtl8168Info info;
+        rtl8168_read_pci(&rtl8168_pci, &info);
+        volatile u8 *mmio = 0;
+        if (info.state == BOOT_RTL8168_PCI_ONLY || info.state == BOOT_RTL8168_MEM_OFF)
+            mmio = uefi_rtl8168_map(info.bar2, true);
+        if (!mmio) failure = "unsupported PCI power state or BAR2 layout";
+        else {
+            i64 status = rtl8168_start(&rtl8168_pci, mmio, &info, clock_ns);
+            if (!status) {
+                net_select_rtl8168();
+                serial_text(net_link() ? "kernel: RTL8168H ready, link up\n" :
+                                         "kernel: RTL8168H ready, link down\n");
+                return;
+            }
+            uefi_rtl8168_unmap();
+            switch (status) {
+            case BOOT_RTL8168_TEST_PCI: failure = "unsupported PCI state or DMA ownership"; break;
+            case BOOT_RTL8168_TEST_IDENTITY: failure = "unsupported XID or invalid MAC address"; break;
+            case BOOT_RTL8168_TEST_RESET: failure = "controller reset timed out"; break;
+            case BOOT_RTL8168_TEST_PHY: failure = "PHY wake or autonegotiation restart failed"; break;
+            case BOOT_RTL8168_TEST_STOP: failure = "DMA stop could not be confirmed"; break;
+            default: failure = "unexpected startup error"; break;
+            }
+        }
+    }
+    serial_text("kernel: RTL8168H unavailable: ");
+    serial_text(failure);
+    console_byte('\n');
 }
 #endif
 
@@ -1208,12 +1274,21 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         if (cpu != &boot_cpu || len != sizeof(BootNetInfo) || arg % _Alignof(BootNetInfo) ||
             !user_range(&current->vm, arg, len, true)) break;
         scan_pci();
-        u32 state = BOOT_NET_ABSENT;
+        u32 state = BOOT_NET_ABSENT, driver = BOOT_PCI_UNCLAIMED;
+#ifdef UEFI_RTL8168_NET
+        if (rtl8168_generation()) {
+            state = rtl8168_active() ? (net_link() ? BOOT_NET_UP : BOOT_NET_DOWN) : BOOT_NET_INACTIVE;
+            *(BootNetInfo *)arg = net_info(state, BOOT_PCI_RTL8168);
+            frame->rax = 0;
+            return frame;
+        }
+#endif
         for (usize i = 0; i < pci_count; i++) {
             const BootPciInfo *dev = &pci_inventory[i];
             if ((dev->class_code >> 16) != 2) continue;
             if (!dev->bus && !dev->function && dev->vendor == 0x1af4 && dev->device == 0x1000) {
                 state = virtio_net_state();
+                driver = BOOT_PCI_VIRTIO_NET;
                 break;
             }
             state = BOOT_NET_UNSUPPORTED;
@@ -1222,7 +1297,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
             frame->rax = (u64)BOOT_NO_SPACE;
             return frame;
         }
-        *(BootNetInfo *)arg = net_info(state);
+        *(BootNetInfo *)arg = net_info(state, driver);
         frame->rax = 0;
         return frame;
     }
@@ -1325,6 +1400,9 @@ static _Noreturn void kernel_start(void) {
 #endif
     boot_mark(BOOT_AP_READY);
 #ifdef GREENFIELD_UEFI
+#ifdef UEFI_RTL8168_NET
+    if (efi_booted) uefi_rtl8168_net_init();
+#endif
     if (efi_booted && !usb_overlapped) uefi_keyboard_init();
 #else
     (void)usb_overlapped;

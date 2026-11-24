@@ -11,6 +11,8 @@ const duration = Number(seconds);
 assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
 const trace = process.env.KERNEL_BOOT_TRACE === "1";
 const overlap = process.env.KERNEL_FAST_BOOT === "1" && Number(cpus) > 1;
+const bootDhcp = process.env.KERNEL_UEFI_RTL8168_NET === "1";
+const noDhcp = process.env.KERNEL_BOOT_DHCP_NO_SERVER === "1";
 const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
 const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? "" : "";
 assert(["", "active", "inactive"].includes(iommu));
@@ -41,6 +43,8 @@ const downstream = fault !== "0" ? [] : [
     "-device", "nvme,bus=inventory-disk,drive=inventory-media,serial=inventory",
 ];
 if (iommu) downstream.push("-device", "amd-iommu");
+if (bootDhcp) downstream.push("-netdev", `user,id=dhcp,restrict=on${noDhcp ? ",ipv4=off" : ""}`,
+    "-device", "virtio-net-pci,netdev=dhcp,disable-modern=on");
 if (iommu === "active") downstream.push("-S", "-qtest", `unix:${qtest},server=on,wait=off`, "-qtest-log", "/dev/null");
 const guest = spawn(timeout, [seconds, ...qemu, ...downstream, "-qmp", `unix:${monitor},server=on,wait=off`],
     { stdio: ["pipe", "pipe", "inherit"] });
@@ -151,7 +155,7 @@ async function checkShell(command) {
     assert.match(output, /kernel: PCI ECAM base=0x[0-9a-f]{16} buses=00-ff\n/);
     const bootInventory = [...output.matchAll(/^kernel: PCI ([\da-f]{2}:.+)$/gm)].map(match => match[1]);
     const verifyInventory = async pci => {
-        const inventory = [...pci.matchAll(/^([\da-f]{2}):([\da-f]{2})\.([0-7]) ([\da-f]{4}):([\da-f]{4}) class=([\da-f]{6}) rev=([\da-f]{2}) driver=(\w+)$/gm)];
+        const inventory = [...pci.matchAll(/^([\da-f]{2}):([\da-f]{2})\.([0-7]) ([\da-f]{4}):([\da-f]{4}) class=([\da-f]{6}) rev=([\da-f]{2}) driver=([\w-]+)$/gm)];
         assert.equal(inventory.length, pci.split("\n").length);
         const bdf = (bus, slot, fn) => `${bus}:${slot}.${fn}`;
         const fromGuest = new Map(inventory.map(([, bus, slot, fn, vendor, device, cls]) => [
@@ -253,7 +257,19 @@ async function checkShell(command) {
     assert([...log.matchAll(/^\[\d+\.(\d{3}) ms\]/gm)].some(match => match[1] !== "000"),
         "expected dmesg to preserve sub-millisecond timing");
     assert.equal(/kernel: PCI [\da-f]{2}:/.test(log), trace);
-    assert.match(await shell("netinfo"), /^driver: none \(unsupported PCI network device\)$/m);
+    const netinfo = await shell("netinfo");
+    if (bootDhcp) {
+        const startup = output.split("greenfield> ")[0];
+        assert.match(startup, /network: attempting DHCP\n/);
+        assert.match(netinfo, /^driver: virtio-net$/m);
+        if (noDhcp) {
+            assert.match(startup, /dhcp: no lease acknowledged\nnetwork: boot DHCP failed;/);
+            assert.match(netinfo, /^IPv4: (?!DHCP)/m);
+        } else {
+            assert.match(startup, /address 10\.0\.2\.15 mask 255\.255\.255\.0 gateway 0\.0\.0\.0 dns 0\.0\.0\.0\nnetwork: boot DHCP configured IPv4\n/);
+            assert.match(netinfo, /^IPv4: DHCP$/m);
+        }
+    } else assert.match(netinfo, /^driver: none \(unsupported PCI network device\)$/m);
     // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.
     const started = performance.now();
     assert.equal(await shell("cpuburn 250"), "exit status 10");
@@ -339,7 +355,7 @@ try {
     const gop = /kernel: GOP ([1-9]\d*)x([1-9]\d*) stride=([1-9]\d*)\n/.exec(output);
     assert(gop && Number(gop[3]) >= Number(gop[1]));
     if (iommu === "active") {
-        assert.match(output, /USB keyboard unavailable: AMD-Vi is active; USB DMA and MSI not enabled/);
+        assert.match(output, /USB keyboard unavailable: AMD-Vi is active; identity DMA is unsafe/);
         assert(!output.includes("USB HID boot keyboard ready"));
         guest.stdin.end("shutdown\n");
         assert.equal((await exited)[0], 33);
