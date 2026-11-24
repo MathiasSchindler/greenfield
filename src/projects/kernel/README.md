@@ -448,6 +448,16 @@ transcripts, and returns success only if both sides confirm the exchange.
 For a manual run, start the Linux peer below in a second terminal after
 the guest reaches the shell.
 
+Run `sh src/projects/kernel/tests/rtl8168-vfio-lenovo.sh --load` from the
+repository root to exchange 4096 full-size Ethernet
+frames (1514 bytes before FCS) in bursts of up to four. The load waits
+for a short readiness echo and checks one full-size frame before sending
+bursts. Greenfield checks the nonce and payload of each echo, reports TX
+completions and matched RX replies, and limits the data phase to 15
+seconds. TX completion alone does not prove a frame was delivered. The
+reported rate is for one direction of the verified echo traffic; it
+includes the Linux USB peer and QEMU overhead and is not the NIC's line rate.
+
 Once an administrator has made the group viable and granted the VM
 process access to KVM and VFIO, start the guest from the repository root.
 Set `EFI_DIR` to the firmware directory described above. On Ubuntu, if
@@ -483,7 +493,8 @@ It is not yet connected to `netinfo`, `ping`, DHCP, or the TCP stack.
 On the Lenovo IdeaCentre 5 14ARE05, the onboard RTL8168H (XID `0x541`)
 recovered carrier after VFIO reset and completed a physical Ethernet
 round trip with a directly connected USB RTL8153 peer. Linux reclaimed
-the onboard NIC after the guest exited.
+the onboard NIC after the guest exited. The same setup also matched all
+4096 full-size replies in one load run (267 ms, 185.4 Mb/s per direction).
 
 `make kernel-rtl8168-check` exercises register diagnostics, DMA ownership,
 the request/reply exchange, timeouts, and fail-closed teardown with a

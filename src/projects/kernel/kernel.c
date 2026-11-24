@@ -496,7 +496,7 @@ static void uefi_rtl8168_read(BootRtl8168Info *info) {
 }
 
 #ifdef UEFI_RTL8168_TEST
-static i64 uefi_rtl8168_test(void) {
+static i64 uefi_rtl8168_test(BootRtl8168Load *load) {
     if (!efi_booted || !efi_qemu || efi_iommu_pci || uefi_devices.ivrs_present ||
         uefi_devices.other_iommu_present || !uptime_scale) return BOOT_UNSUPPORTED;
     if (!rtl8168_pci.vendor) return BOOT_NOT_FOUND;
@@ -506,7 +506,7 @@ static i64 uefi_rtl8168_test(void) {
     if (info.state != BOOT_RTL8168_PCI_ONLY && info.state != BOOT_RTL8168_MEM_OFF) return BOOT_RTL8168_TEST_PCI;
     volatile u8 *mmio = uefi_rtl8168_map(info.bar2, true);
     if (!mmio) return BOOT_RTL8168_TEST_PCI;
-    i64 result = rtl8168_packet_test(&rtl8168_pci, mmio, &info, clock_ns);
+    i64 result = rtl8168_packet_test(&rtl8168_pci, mmio, &info, clock_ns, load);
     uefi_rtl8168_unmap();
     return result;
 }
@@ -1268,14 +1268,19 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         }
         return frame;
     }
-    case BOOT_RTL8168_TEST:
-        if (cpu != &boot_cpu || !current->may_test_rtl8168 || arg || len) break;
+    case BOOT_RTL8168_TEST: {
+        if (cpu != &boot_cpu || !current->may_test_rtl8168) break;
+        if ((arg || len) && (!arg || len != sizeof(BootRtl8168Load) || arg % _Alignof(BootRtl8168Load) ||
+                            !user_range(&current->vm, arg, len, true))) break;
 #ifdef UEFI_RTL8168_TEST
-        frame->rax = (u64)uefi_rtl8168_test();
+        BootRtl8168Load load = {0};
+        frame->rax = (u64)uefi_rtl8168_test(arg ? &load : 0);
+        if (arg) *(BootRtl8168Load *)arg = load;
 #else
         frame->rax = (u64)BOOT_UNSUPPORTED;
 #endif
         return frame;
+    }
     case BOOT_MEM_INFO:
         if (cpu != &boot_cpu || len != sizeof(BootMemInfo) || arg % _Alignof(BootMemInfo) ||
             !user_range(&current->vm, arg, len, true)) break;

@@ -119,6 +119,8 @@ enum {
 #define RTL_LINK_NS 5000000000ull
 #define RTL_TX_NS 100000000ull
 #define RTL_RX_NS 1000000000ull
+#define RTL_LOAD_NS 15000000000ull
+#define RTL_READY_NS 250000000ull
 
 typedef struct RtlDescriptor {
     u32 status, options;
@@ -128,7 +130,7 @@ _Static_assert(sizeof(RtlDescriptor) == 16, "RTL8168 DMA descriptor layout");
 
 /* These UEFI image addresses are identity-mapped, and never enter the page allocator. */
 static _Alignas(256) volatile RtlDescriptor tx_ring[RING_COUNT], rx_ring[RING_COUNT];
-static _Alignas(256) u8 tx_buffer[FRAME_BYTES], rx_buffers[RING_COUNT][RX_BYTES];
+static _Alignas(256) u8 tx_buffers[RING_COUNT][RX_BYTES], rx_buffers[RING_COUNT][RX_BYTES];
 static bool dma_unconfirmed;
 static const u8 probe_signature[] = {'G', 'F', 'R', 'T', 'L', '1'};
 
@@ -222,8 +224,7 @@ static bool unicast_mac(const u8 *mac) {
     return bits && !(mac[0] & 1);
 }
 
-static void prepare_rings(volatile u8 *mmio, const u8 *mac, u64 nonce) {
-    for (usize i = 0; i < FRAME_BYTES; i++) tx_buffer[i] = 0;
+static void prepare_frame(u8 *tx_buffer, const u8 *mac, u64 nonce, usize bytes) {
     for (usize i = 0; i < 6; i++) {
         tx_buffer[i] = 0xff;
         tx_buffer[i + 6] = mac[i];
@@ -233,10 +234,14 @@ static void prepare_rings(volatile u8 *mmio, const u8 *mac, u64 nonce) {
     for (usize i = 0; i < sizeof probe_signature; i++) tx_buffer[14 + i] = probe_signature[i];
     tx_buffer[20] = 1;
     for (usize i = 0; i < 8; i++) tx_buffer[21 + i] = (u8)(nonce >> (8 * i));
+    for (usize i = 29; i < bytes; i++)
+        tx_buffer[i] = bytes == FRAME_BYTES ? 0 : (u8)(i ^ tx_buffer[21 + (i % 8)]);
+}
 
+static void prepare_rings(volatile u8 *mmio) {
     for (usize i = 0; i < RING_COUNT; i++) {
         u32 end = i == RING_COUNT - 1 ? DESC_END : 0;
-        tx_ring[i] = (RtlDescriptor){.status = end, .address = (usize)tx_buffer};
+        tx_ring[i] = (RtlDescriptor){.status = end, .address = (usize)tx_buffers[i]};
         rx_ring[i] = (RtlDescriptor){.status = DESC_OWN | end | RX_BYTES, .address = (usize)rx_buffers[i]};
     }
     mmio[CFG_LOCK] = 0xc0;
@@ -251,44 +256,115 @@ static void prepare_rings(volatile u8 *mmio, const u8 *mac, u64 nonce) {
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
-static bool received_reply(const u8 *frame) {
+static bool received_reply(const u8 *frame, const u8 *request, usize bytes) {
     if (!unicast_mac(frame + 6) || frame[20] != 2) return false;
-    for (usize i = 0; i < 6; i++) if (frame[i] != tx_buffer[i + 6]) return false;
-    for (usize i = 12; i < 29; i++) if (i != 20 && frame[i] != tx_buffer[i]) return false;
+    for (usize i = 0; i < 6; i++) if (frame[i] != request[i + 6]) return false;
+    for (usize i = 12; i < bytes; i++) if (i != 20 && frame[i] != request[i]) return false;
     return true;
 }
 
-static i64 exchange_frame(volatile u8 *mmio, u64 (*now)(void)) {
+typedef struct RtlExchange {
+    volatile u8 *mmio;
+    const u8 *mac;
+    u64 (*now)(void);
+    u64 nonce, start;
+    u32 tx, rx;
+} RtlExchange;
+
+static i64 exchange_burst(RtlExchange *exchange, u32 bytes, u32 batch, u64 rx_ns, BootRtl8168Load *load) {
+    u64 (*now)(void) = exchange->now;
+    u32 head = exchange->tx;
+    for (u32 i = 0; i < batch; i++)
+        prepare_frame(tx_buffers[(head + i) % RING_COUNT], exchange->mac, exchange->nonce++, bytes);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    // Publish the head last, so the NIC cannot see an incomplete burst.
+    for (u32 i = batch; i-- > 0;) {
+        u32 slot = (head + i) % RING_COUNT;
+        tx_ring[slot].status = DESC_OWN | DESC_SINGLE | bytes | (slot == RING_COUNT - 1 ? DESC_END : 0);
+    }
+    exchange->mmio[TX_POLL] = TX_KICK;
+
+    u64 kick = now();
+    for (u32 i = 0; i < batch; i++) {
+        u32 slot = (head + i) % RING_COUNT;
+        while (tx_ring[slot].status & DESC_OWN) {
+            u64 time = now();
+            if (time - kick >= RTL_TX_NS || (load && time - exchange->start >= RTL_LOAD_NS))
+                return BOOT_RTL8168_TEST_TX;
+            cpu_relax();
+        }
+        if (load) load->transmitted++;
+    }
+    exchange->tx = (head + batch) % RING_COUNT;
+
+    u32 pending = (1u << batch) - 1;
+    u64 wait = now();
+    do {
+        u32 rx = exchange->rx;
+        u32 status = rx_ring[rx].status;
+        if (!(status & DESC_OWN)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (load) load->rx_descriptors++;
+            if ((status & (DESC_SINGLE | RX_ERROR | RX_LENGTH)) == (DESC_SINGLE | (bytes + FCS_BYTES))) {
+                for (u32 i = 0; i < batch; i++) {
+                    u32 bit = 1u << i;
+                    if (!(pending & bit) || !received_reply(rx_buffers[rx], tx_buffers[(head + i) % RING_COUNT], bytes))
+                        continue;
+                    pending &= ~bit;
+                    if (load) load->received++;
+                    break;
+                }
+            }
+            rx_ring[rx].options = 0;
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            rx_ring[rx].status = DESC_OWN | (rx == RING_COUNT - 1 ? DESC_END : 0) | RX_BYTES;
+            exchange->rx = (rx + 1) % RING_COUNT;
+        } else cpu_relax();
+        if (!pending) return 0;
+        u64 time = now();
+        if (time - wait >= rx_ns || (load && time - exchange->start >= RTL_LOAD_NS))
+            return BOOT_RTL8168_TEST_RX;
+    } while (true);
+}
+
+static i64 exchange_frames(volatile u8 *mmio, const u8 *mac, u64 (*now)(void), BootRtl8168Load *load) {
     mmio[CHIP_COMMAND] = RX_ENABLE | TX_ENABLE;
     *reg32(mmio, TX_CONFIG) = TX_SHORT_IFG | TX_DMA_BURST | TX_AUTO_FIFO;
     *reg32(mmio, RX_CONFIG) = RX_FETCH | RX_EARLY_OFF | RX_DMA_BURST | RX_OWN_MAC;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    tx_ring[0].status = DESC_OWN | DESC_SINGLE | FRAME_BYTES;
-    mmio[TX_POLL] = TX_KICK;
 
-    u64 start = now();
-    while (tx_ring[0].status & DESC_OWN) {
-        if (now() - start >= RTL_TX_NS) return BOOT_RTL8168_TEST_TX;
-        cpu_relax();
+    RtlExchange exchange = {.mmio = mmio, .mac = mac, .now = now, .nonce = now()};
+    if (!load) return exchange_burst(&exchange, FRAME_BYTES, 1, RTL_RX_NS, 0);
+
+    // The USB peer may not be ready to receive at the instant the PHY reports link.
+    i64 result = 0;
+    for (u32 attempt = 0; attempt < 4; attempt++) {
+        result = exchange_burst(&exchange, FRAME_BYTES, 1, RTL_READY_NS, 0);
+        if (result != BOOT_RTL8168_TEST_RX) break;
     }
-    start = now();
-    usize i = 0;
-    do {
-        u32 status = rx_ring[i].status;
-        if (!(status & DESC_OWN)) {
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if ((status & (DESC_SINGLE | RX_ERROR | RX_LENGTH)) == (DESC_SINGLE | (FRAME_BYTES + FCS_BYTES)) &&
-                received_reply(rx_buffers[i])) return 0;
-            rx_ring[i].options = 0;
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            rx_ring[i].status = DESC_OWN | (i == RING_COUNT - 1 ? DESC_END : 0) | RX_BYTES;
-            i = (i + 1) % RING_COUNT;
-        } else cpu_relax();
-    } while (now() - start < RTL_RX_NS);
-    return BOOT_RTL8168_TEST_RX;
+    if (result == BOOT_RTL8168_TEST_RX) result = BOOT_RTL8168_TEST_PEER;
+    if (!result) {
+        load->ready = 1;
+        exchange.start = now();
+        // Confirm full-size frames work individually before filling the ring.
+        result = exchange_burst(&exchange, BOOT_RTL8168_LOAD_FRAME_BYTES, 1, RTL_RX_NS, load);
+        while (!result && load->transmitted < BOOT_RTL8168_LOAD_FRAMES) {
+            if (now() - exchange.start >= RTL_LOAD_NS) {
+                result = BOOT_RTL8168_TEST_RX;
+                break;
+            }
+            u32 remaining = BOOT_RTL8168_LOAD_FRAMES - load->transmitted;
+            u32 batch = remaining < RING_COUNT ? remaining : RING_COUNT;
+            result = exchange_burst(&exchange, BOOT_RTL8168_LOAD_FRAME_BYTES, batch, RTL_RX_NS, load);
+        }
+        load->elapsed_ns = now() - exchange.start;
+    }
+    load->irq_status = *reg16(mmio, IRQ_STATUS);
+    load->phy_status = mmio[PHY_STATUS];
+    return result;
 }
 
-i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void)) {
+i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info,
+                        u64 (*now)(void), BootRtl8168Load *load) {
     if (dma_unconfirmed) return BOOT_RTL8168_TEST_STOP;
     if ((info->state != BOOT_RTL8168_PCI_ONLY && info->state != BOOT_RTL8168_MEM_OFF) ||
         info->power != 0 || info->subsystem_vendor != 0x17aa || info->subsystem_device != 0x3728 ||
@@ -319,8 +395,9 @@ i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info
             delay(now, RTL_LINK_POLL_NS);
         }
     }
-    prepare_rings(mmio, info->mac, now());
-    result = pci_command(dev, owned | PCI_BUS_MASTER) ? exchange_frame(mmio, now) : BOOT_RTL8168_TEST_PCI;
+    prepare_rings(mmio);
+    result = pci_command(dev, owned | PCI_BUS_MASTER) ? exchange_frames(mmio, info->mac, now, load) :
+             BOOT_RTL8168_TEST_PCI;
 
 stop_dma:
     /* Confirm DMA is fenced before a later command is allowed to reuse the rings. */

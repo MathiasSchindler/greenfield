@@ -16,7 +16,7 @@ enum {
 enum {
     BOOT_RTL8168_TEST_PCI = 1, BOOT_RTL8168_TEST_IDENTITY, BOOT_RTL8168_TEST_RESET,
     BOOT_RTL8168_TEST_LINK, BOOT_RTL8168_TEST_TX, BOOT_RTL8168_TEST_RX, BOOT_RTL8168_TEST_STOP,
-    BOOT_RTL8168_TEST_PHY
+    BOOT_RTL8168_TEST_PHY, BOOT_RTL8168_TEST_PEER
 };
 typedef struct BootRtl8168Info {
     u64 bar2;
@@ -26,5 +26,14 @@ typedef struct BootRtl8168Info {
     u8 chip_command, phy_status, mac[6], link;
 } BootRtl8168Info;
 _Static_assert(sizeof(BootRtl8168Info) == 64, "RTL8168 diagnostic ABI");
+
+enum { BOOT_RTL8168_LOAD_FRAMES = 4096, BOOT_RTL8168_LOAD_FRAME_BYTES = 1514 };
+typedef struct BootRtl8168Load {
+    u64 elapsed_ns;
+    u32 transmitted, received, rx_descriptors;
+    u16 irq_status;
+    u8 phy_status, ready;
+} BootRtl8168Load;
+_Static_assert(sizeof(BootRtl8168Load) == 24, "RTL8168 load result ABI");
 
 #endif

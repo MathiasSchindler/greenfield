@@ -37,7 +37,7 @@ def send(guest, command):
     guest.stdin.flush()
 
 
-def probe(interface, command):
+def probe(interface, mode, command):
     guest = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT)
     peer = None
@@ -46,22 +46,24 @@ def probe(interface, command):
         send(guest, b"rtl8168")
         wait_for(guest, PROMPT, 5, "RTL8168 diagnostics")
         peer_script = Path(__file__).with_name("rtl8168-peer.py").resolve()
-        peer = subprocess.Popen(["sudo", "-n", "python3", "-I", str(peer_script), interface,
-                                 "--timeout", "12"], stdin=subprocess.DEVNULL,
+        peer_args = ["--load", "--timeout", "26"] if mode == "load" else ["--timeout", "12"]
+        peer = subprocess.Popen(["sudo", "-n", "python3", "-I", str(peer_script), interface, *peer_args],
+                                stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         show(b"\nUSB peer:\n")
         wait_for(peer, f"Waiting on {interface} ".encode(), 5, "USB peer")
         show(b"\nGreenfield packet test:\n")
-        send(guest, b"rtl8168 test")
-        result = wait_for(guest, PROMPT, 10, "RTL8168 test")
+        send(guest, f"rtl8168 {mode}".encode())
+        result = wait_for(guest, PROMPT, 25 if mode == "load" else 10, f"RTL8168 {mode}")
         rest, _ = guest.communicate(input=b"exit\n", timeout=5)
         show(rest)
         if guest.returncode not in (0, 33):
             raise RuntimeError(f"QEMU exited with status {guest.returncode}")
-        rest, _ = peer.communicate(timeout=13)
+        rest, _ = peer.communicate(timeout=27 if mode == "load" else 13)
         show(rest)
-        if SUCCESS not in result.splitlines() or peer.returncode != 0:
-            raise RuntimeError("guest and USB peer did not confirm a packet round trip")
+        success = b"rtl8168: load complete" if mode == "load" else SUCCESS
+        if success not in result.splitlines() or peer.returncode != 0:
+            raise RuntimeError("guest and USB peer did not confirm the requested packet exchanges")
     finally:
         if guest.poll() is None:
             guest.kill()
@@ -80,11 +82,11 @@ def on_term(signum, _frame):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        sys.exit(f"usage: {sys.argv[0]} INTERFACE QEMU [ARGS ...]")
+    if len(sys.argv) < 4 or sys.argv[2] not in ("test", "load"):
+        sys.exit(f"usage: {sys.argv[0]} INTERFACE (test|load) QEMU [ARGS ...]")
     signal.signal(signal.SIGTERM, on_term)
     try:
-        probe(sys.argv[1], sys.argv[2:])
+        probe(sys.argv[1], sys.argv[2], sys.argv[3:])
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:

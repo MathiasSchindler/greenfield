@@ -21,6 +21,8 @@ static u8 *const model = (u8 *)model_registers;
 static u64 ticks;
 static u64 phy_wake, phy_restart;
 static u8 negotiated_link;
+static u32 kicks, bursts, short_frames, full_frames, tx_head, rx_head;
+static bool bulk, corrupt_bulk, drop_first_short;
 static bool ocp_timeout, ocp_unreadable;
 static bool tx_stall, rx_stall, reset_stall, armed, sent, bad_dma;
 
@@ -48,7 +50,7 @@ void pci_write16(const PciDevice *dev, usize offset, u16 value) {
 }
 
 static u64 model_now(void) {
-    ticks += 10000000;
+    ticks += (pci[1] & 4) ? 100000 : 10000000;
     u32 *ocp = &model_registers[0xb8 / 4];
     if (*ocp == 0x52000000u && !ocp_timeout) {
         if (ocp_unreadable) *ocp = (u32)-1;
@@ -71,41 +73,66 @@ static u64 model_now(void) {
         }
     } else if (model[0x38] == 0x40 && !tx_stall) {
         TestDescriptor *tx = ring(0x20), *rx = ring(0xe4);
-        if (!tx || !rx || !(pci[1] & 4) || model[0x37] != 0x0c || tx[0].status != 0xb000003cu) {
+        if (!tx || !rx || !(pci[1] & 4) || model[0x37] != 0x0c) {
             bad_dma = true;
             return ticks;
         }
-        const u8 *request = (const u8 *)(usize)tx[0].address;
-        if (request[0] != 0xff || request[5] != 0xff || request[6] != 2 ||
-            request[12] != 0x88 || request[13] != 0xb5 || request[14] != 'G' ||
-            request[19] != '1' || request[20] != 1 || request[59]) bad_dma = true;
-        if (!rx_stall) for (usize i = 0; i < 2; i++) {
-            u8 *reply = (u8 *)(usize)rx[i].address;
-            for (usize n = 0; n < 60; n++) reply[n] = request[n];
+        u32 bytes = tx[tx_head].status & 0x3fffu, slots = 0;
+        bool small = bytes == 60;
+        while (slots < 4 && (tx[(tx_head + slots) % 4].status & 0x80000000u)) slots++;
+        if (!slots || (small && slots != 1) || (!small && (!bulk || bytes != BOOT_RTL8168_LOAD_FRAME_BYTES)))
+            bad_dma = true;
+        for (u32 i = 0; i < slots; i++) {
+            u32 slot = (tx_head + i) % 4;
+            const u8 *request = (const u8 *)(usize)tx[slot].address;
+            u32 desc = 0xb0000000u | bytes | (slot == 3 ? 0x40000000u : 0);
+            if (tx[slot].status != desc || (i && tx[slot].address == tx[(slot + 3) % 4].address) ||
+                request[0] != 0xff || request[5] != 0xff || request[6] != 2 ||
+                request[12] != 0x88 || request[13] != 0xb5 || request[14] != 'G' ||
+                request[19] != '1' || request[20] != 1 || (small && request[59])) bad_dma = true;
+            tx[slot].status &= 0x7fffffffu;
+        }
+        u32 replies = rx_stall || (small && drop_first_short && !short_frames) ? 0 : (bulk ? slots : 2);
+        for (u32 i = 0; i < replies; i++) {
+            u32 tx_slot = (tx_head + (bulk ? slots - 1 - i : 0)) % 4;
+            const u8 *request = (const u8 *)(usize)tx[tx_slot].address;
+            if (rx[rx_head].status != (rx_head == 3 ? 0xc0000800u : 0x80000800u)) bad_dma = true;
+            u8 *reply = (u8 *)(usize)rx[rx_head].address;
+            for (usize n = 0; n < bytes; n++) reply[n] = request[n];
             for (usize n = 0; n < 6; n++) reply[n] = request[6 + n];
             reply[6] = 4;
             reply[20] = 2;
-            if (!i) reply[21] ^= 1;
-            rx[i].status = 0x30000040u;
+            if (!i && !bulk) reply[21] ^= 1;
+            if (!i && slots > 1 && corrupt_bulk) reply[bytes - 1] ^= 1;
+            rx[rx_head].status = 0x30000000u | (bytes + 4);
+            rx_head = (rx_head + 1) % 4;
         }
-        tx[0].status &= 0x7fffffffu;
+        tx_head = (tx_head + slots) % 4;
+        if (small) short_frames += slots;
+        else full_frames += slots;
         model[0x38] = 0;
+        kicks++;
+        if (slots > 1) bursts++;
         sent = true;
     }
     return ticks;
 }
 
-static i64 exchange(const PciDevice *dev, u8 phy) {
+static i64 exchange_with(const PciDevice *dev, u8 phy, BootRtl8168Load *load) {
     BootRtl8168Info info;
     for (usize i = 0; i < 64; i++) model_registers[i] = 0;
     model_registers[0x40 / 4] = 0x54100000;
     model[0] = 2;
     phy_wake = phy_restart = 0;
     negotiated_link = phy;
+    kicks = bursts = short_frames = full_frames = tx_head = rx_head = 0;
+    bulk = load != 0;
     armed = sent = false;
     rtl8168_read_pci(dev, &info);
-    return rtl8168_packet_test(dev, model, &info, model_now);
+    return rtl8168_packet_test(dev, model, &info, model_now, load);
 }
+
+static i64 exchange(const PciDevice *dev, u8 phy) { return exchange_with(dev, phy, 0); }
 
 int main(void) {
     PciDevice dev = {.class_code = 0x020000, .vendor = 0x10ec, .device = 0x8139, .bus = 8, .revision = 0x15};
@@ -195,6 +222,23 @@ int main(void) {
     tx_stall = false;
     rx_stall = true;
     if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_RX || !sent || (pci[1] & 4)) return 22;
+    rx_stall = false;
+    BootRtl8168Load load = {0};
+    drop_first_short = true;
+    if (exchange_with(&dev, 0x12, &load) || load.transmitted != BOOT_RTL8168_LOAD_FRAMES ||
+        load.received != BOOT_RTL8168_LOAD_FRAMES || load.rx_descriptors != load.received ||
+        !load.elapsed_ns || !load.ready || short_frames != 2 || full_frames != load.transmitted ||
+        bursts != BOOT_RTL8168_LOAD_FRAMES / 4 || (pci[1] & 4)) return 29;
+    drop_first_short = false;
+    corrupt_bulk = true;
+    load = (BootRtl8168Load){0};
+    if (exchange_with(&dev, 0x12, &load) != BOOT_RTL8168_TEST_RX ||
+        load.transmitted != 5 || load.received != 4 || load.rx_descriptors != 5 ||
+        !load.elapsed_ns || bursts != 1 || kicks != 3 || (pci[1] & 4)) return 30;
+    rx_stall = true;
+    load = (BootRtl8168Load){0};
+    if (exchange_with(&dev, 0x12, &load) != BOOT_RTL8168_TEST_PEER ||
+        load.transmitted || load.received || load.ready || short_frames != 4 || full_frames || (pci[1] & 4)) return 31;
     rx_stall = false;
     reset_stall = true;
     if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_STOP || (pci[1] & 4)) return 23;

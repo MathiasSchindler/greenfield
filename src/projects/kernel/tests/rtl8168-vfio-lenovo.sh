@@ -5,12 +5,13 @@ set -euo pipefail
 fail() { printf 'RTL8168 VFIO: %s\n' "$*" >&2; exit 1; }
 
 check_only=false
-probe=false
+probe=
 case ${1-} in
     '') ;;
     --check) check_only=true ;;
-    --probe) probe=true ;;
-    *) fail "usage: bash $0 [--check | --probe]" ;;
+    --probe) probe=test ;;
+    --load) probe=load ;;
+    *) fail "usage: bash $0 [--check | --probe | --load]" ;;
 esac
 (( $# <= 1 )) || fail "expected at most one argument"
 (( EUID != 0 )) || fail "run as your normal user; this script calls sudo when needed"
@@ -88,13 +89,13 @@ fi
 [[ -r "$code" && -r "$vars_template" ]] || fail "matching OVMF code and variable images not found"
 
 runner=()
-if "$probe"; then
+if [[ -n "$probe" ]]; then
     command -v python3 >/dev/null || fail "required tool not found: python3"
-    runner=(python3 "$root/src/projects/kernel/tests/rtl8168-vfio-probe.py" "$peer")
+    runner=(python3 "$root/src/projects/kernel/tests/rtl8168-vfio-probe.py" "$peer" "$probe")
 fi
 
 printf 'The test will temporarily disconnect onboard Ethernet, Wi-Fi, SATA, and chipset USB.\n'
-if ! "$probe"; then
+if [[ -z "$probe" ]]; then
     printf 'Keep this terminal open for cleanup. Run rtl8168, rtl8168 test, and exit on separate lines.\n'
 fi
 sudo -v

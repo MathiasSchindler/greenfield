@@ -26,10 +26,45 @@ static void show_link(u8 link) {
     else COMMAND_TEXT(" duplex=half");
 }
 
-static _Noreturn void packet_test(void) {
-    i64 status = boot_call(BOOT_RTL8168_TEST, 0, 0);
+static void show_load(const BootRtl8168Load *result) {
+    COMMAND_TEXT("rtl8168: load TX completions ");
+    command_decimal(result->transmitted);
+    COMMAND_TEXT(" frames, matched ");
+    command_decimal(result->received);
+    COMMAND_TEXT(" replies of ");
+    command_decimal(BOOT_RTL8168_LOAD_FRAMES);
+    COMMAND_TEXT(" (");
+    command_decimal(BOOT_RTL8168_LOAD_FRAME_BYTES);
+    COMMAND_TEXT(" bytes/frame, ");
+    command_decimal(result->elapsed_ns / 1000000);
+    COMMAND_TEXT(" ms");
+    if (result->elapsed_ns) {
+        u64 tenths = (u64)result->received * BOOT_RTL8168_LOAD_FRAME_BYTES * 80000 / result->elapsed_ns;
+        COMMAND_TEXT(", ");
+        command_decimal(tenths / 10);
+        COMMAND_TEXT(".");
+        command_decimal(tenths % 10);
+        COMMAND_TEXT(" Mb/s per direction");
+    }
+    COMMAND_TEXT(")\n");
+    COMMAND_TEXT("rtl8168: small-frame peer ready=");
+    command_decimal(result->ready);
+    COMMAND_TEXT(" load RX descriptors=");
+    command_decimal(result->rx_descriptors);
+    field(" ISR=0x", result->irq_status, 4);
+    field(" PHYstatus=0x", result->phy_status, 2);
+    COMMAND_TEXT("\n");
+}
+
+static _Noreturn void packet_test(bool load) {
+    BootRtl8168Load result = {0};
+    i64 status = boot_call(BOOT_RTL8168_TEST, load ? (usize)&result : 0, load ? sizeof result : 0);
+    if (load && (status == 0 || result.elapsed_ns || result.phy_status)) show_load(&result);
     switch (status) {
-    case 0: BOOT_PRINT("rtl8168: transmitted probe and received matching reply\n"); boot_exit(0);
+    case 0:
+        if (load) BOOT_PRINT("rtl8168: load complete\n");
+        else BOOT_PRINT("rtl8168: transmitted probe and received matching reply\n");
+        boot_exit(0);
     case BOOT_UNSUPPORTED: BOOT_WARN("rtl8168: packet test needs the experimental QEMU UEFI build without a guest IOMMU\n"); break;
     case BOOT_NOT_FOUND: BOOT_WARN("rtl8168: no Realtek 10ec:8168 Ethernet controller found\n"); break;
     case BOOT_NO_SPACE: BOOT_WARN("rtl8168: multiple matching controllers; inspect lspci\n"); break;
@@ -38,8 +73,9 @@ static _Noreturn void packet_test(void) {
     case BOOT_RTL8168_TEST_RESET: BOOT_WARN("rtl8168: MAC reset did not complete\n"); break;
     case BOOT_RTL8168_TEST_PHY: BOOT_WARN("rtl8168: could not read or restart PHY control over OCP\n"); break;
     case BOOT_RTL8168_TEST_LINK: BOOT_WARN("rtl8168: PHY did not report link up within 5 seconds of restarting autonegotiation\n"); break;
+    case BOOT_RTL8168_TEST_PEER: BOOT_WARN("rtl8168: no small-frame readiness reply from peer\n"); break;
     case BOOT_RTL8168_TEST_TX: BOOT_WARN("rtl8168: transmit descriptor did not complete\n"); break;
-    case BOOT_RTL8168_TEST_RX: BOOT_WARN("rtl8168: transmit completed; no matching peer reply\n"); break;
+    case BOOT_RTL8168_TEST_RX: BOOT_WARN("rtl8168: did not receive all matching peer replies\n"); break;
     case BOOT_RTL8168_TEST_STOP: BOOT_WARN("rtl8168: cannot confirm DMA stopped; power off this VM before retrying\n"); break;
     default: BOOT_WARN("rtl8168: packet test rejected\n"); break;
     }
@@ -47,9 +83,10 @@ static _Noreturn void packet_test(void) {
 }
 
 BOOT_MAIN void _start(const BootArgs *args) {
-    if (args->count == 2 && command_is(args->word[1], "test")) packet_test();
+    if (args->count == 2 && command_is(args->word[1], "test")) packet_test(false);
+    if (args->count == 2 && command_is(args->word[1], "load")) packet_test(true);
     if (args->count != 1) {
-        BOOT_WARN("usage: rtl8168 [test]\n");
+        BOOT_WARN("usage: rtl8168 [test|load]\n");
         boot_exit(1);
     }
     BootRtl8168Info info;
