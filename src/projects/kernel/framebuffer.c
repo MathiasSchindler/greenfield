@@ -1,7 +1,8 @@
 #include "framebuffer.h"
 
-enum { CELL_W = 8, CELL_H = 12, GLYPH_TOP = 2, GLYPH_ROWS = 9 };
+enum { GLYPH_TOP = 2, GLYPH_ROWS = 9 };
 static volatile u32 *pixels;
+static u8 *cells;
 static u32 cols, rows, pitch, x, y;
 static const u32 ink = 0xeeeeee, paper = 0x181818;
 
@@ -68,11 +69,13 @@ static void clear(u32 first, u32 last) {
 
 void framebuffer_clear(void) {
     x = y = 0;
+    if (cells) for (usize i = 0; i < (usize)rows * cols; i++) cells[i] = ' ';
     if (pixels) clear(0, rows * CELL_H);
 }
 
 void framebuffer_init(volatile u32 *address, u32 width, u32 height, u32 stride) {
     pixels = address;
+    cells = 0;
     cols = width / CELL_W;
     rows = height / CELL_H;
     pitch = stride;
@@ -83,10 +86,45 @@ void framebuffer_rebind(volatile u32 *address) {
     pixels = address;
 }
 
+void framebuffer_shadow(u8 *storage) {
+    cells = storage;
+    framebuffer_clear();
+}
+
+static const u8 *glyph_at(u8 byte) {
+    return byte >= 'A' && byte <= 'Z' ? uppercase[byte - 'A'] :
+           byte >= 'a' && byte <= 'z' ? lowercase[byte - 'a'] :
+           byte >= '0' && byte <= '9' ? digits[byte - '0'] : marks[byte < 127 ? byte : '?'];
+}
+
+static void replace_cell(u32 row, u32 col, u8 before, u8 after) {
+    if (!pixels || before == after) return;
+    const u8 *old = glyph_at(before), *new = glyph_at(after);
+    volatile u32 *dst = pixels + (usize)(row * CELL_H + GLYPH_TOP) * pitch + col * CELL_W;
+    for (u32 line = 0; line < GLYPH_ROWS; line++, dst += pitch) {
+        u32 changed = old[line] ^ new[line];
+        while (changed) {
+            u32 bit = (u32)__builtin_ctz(changed);
+            dst[5 - bit] = (new[line] & (1u << bit)) ? ink : paper;
+            changed &= changed - 1;
+        }
+    }
+}
+
 static void next_row(void) {
     x = 0;
     if (++y < rows) return;
     y = rows - 1;
+    if (cells) {
+        for (u32 row = 0; row < rows; row++)
+            for (u32 col = 0; col < cols; col++) {
+                usize at = (usize)row * cols + col;
+                u8 next = row == y ? ' ' : cells[at + cols];
+                replace_cell(row, col, cells[at], next);
+                cells[at] = next;
+            }
+        return;
+    }
     for (u32 row = 0; row < y * CELL_H; row++)
         for (u32 col = 0; col < cols * CELL_W; col++)
             pixels[(usize)row * pitch + col] = pixels[(usize)(row + CELL_H) * pitch + col];
@@ -94,15 +132,19 @@ static void next_row(void) {
 }
 
 void framebuffer_byte(u8 byte) {
-    if (!pixels) return;
+    if (!pixels && !cells) return;
     if (byte == '\n') { next_row(); return; }
     if (byte == '\r') { x = 0; return; }
     if (byte == '\b') { if (x) x--; return; }
     if (byte < ' ') return;
     if (x == cols) next_row();
-    const u8 *glyph = byte >= 'A' && byte <= 'Z' ? uppercase[byte - 'A'] :
-                      byte >= 'a' && byte <= 'z' ? lowercase[byte - 'a'] :
-                      byte >= '0' && byte <= '9' ? digits[byte - '0'] : marks[byte < 127 ? byte : '?'];
+    if (cells) {
+        u8 *cell = &cells[(usize)y * cols + x];
+        replace_cell(y, x++, *cell, byte);
+        *cell = byte;
+        return;
+    }
+    const u8 *glyph = glyph_at(byte);
     for (u32 row = 0; row < CELL_H; row++)
         for (u32 col = 0; col < CELL_W; col++) {
             bool dot = row >= GLYPH_TOP && row < GLYPH_TOP + GLYPH_ROWS &&

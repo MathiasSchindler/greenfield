@@ -29,6 +29,10 @@ void serial_text(const char *text) {
     (void)text;
     driver_messages++;
 }
+void console_hex(u64 value, u32 width) {
+    (void)value;
+    (void)width;
+}
 #else
 enum { TX_SLOTS = 4, RX_SLOTS = 4 };
 static u32 kicks, bursts, short_frames, full_frames, tx_head, rx_head;
@@ -83,6 +87,7 @@ static u64 model_now(void) {
             model[0x38] = 0;
 #ifdef UEFI_RTL8168_NET
             model_registers[0] = model_registers[1] = 0;
+            model_registers[0x40 / 4] = 0x54100000;
 #endif
             armed = true;
         }
@@ -188,9 +193,10 @@ static int wired(const PciDevice *dev) {
     if (rtl8168_queue(head, sizeof head, 0, 0) != BOOT_NO_SPACE || rtl8168_tx_ready()) return 39;
     rtl8168_kick();
     if (model[0x38] != 0x40) return 40;
+    model[0x38] = 0;
     tx[0].status &= 0x7fffffffu;
     if (!rtl8168_tx_ready() || !rtl8168_service(ticks) || rtl8168_stat(BOOT_NET_TX_COMPLETED) != 1 ||
-        rtl8168_queue(head, sizeof head, 0, 0) != 14 || packet[0] || packet[14]) return 41;
+        model[0x38] != 0x40 || rtl8168_queue(head, sizeof head, 0, 0) != 14 || packet[0] || packet[14]) return 41;
 
     rx[0].status = 0x30000000u | (1u << 21) | 64u;
     rx[1].status = 0x30000000u | 64u;
@@ -210,16 +216,30 @@ static int wired(const PciDevice *dev) {
     }
     if (rtl8168_stat(BOOT_NET_RX_ACCEPTED) != 2 * RX_SLOTS - 1 ||
         rtl8168_stat(BOOT_NET_RX_REJECTED) != 1 || rtl8168_rx_ready()) return 47;
+    model[0x38] = 0;
+    u64 retry = rtl8168_deadline();
+    if (!rtl8168_service(retry - 1) || model[0x38] ||
+        !rtl8168_service(retry) || model[0x38] != 0x40 || rtl8168_deadline() <= retry) return 50;
+    model[0x38] = 0;
+    if (!rtl8168_service(rtl8168_deadline() - 1) || model[0x38]) return 51;
     if (rtl8168_service(rtl8168_deadline()) || rtl8168_active() || (pci[1] & 4) ||
-        rtl8168_stat(BOOT_NET_TX_RESETS) != 1 || !rtl8168_stop() || bad_dma || invalid_read) return 44;
-    model_registers[0x40 / 4] = 0x54100000;
-    model[0] = 2;
-    rtl8168_read_pci(dev, &info);
-    if (rtl8168_start(dev, model, &info, model_now)) return 48;
+        rtl8168_stat(BOOT_NET_TX_RESETS) != 1 || bad_dma || invalid_read) return 44;
+    rtl8168_retry_stopped_tx();
+    if (!rtl8168_open(mac) || mac[0] != 2 || mac[5] != 0x9a ||
+        rtl8168_deadline() || model_registers[0] != 0x56341202u) return 48;
+    if (rtl8168_queue(head, sizeof head, 0, 0) != 14) return 52;
+    model[0x38] = 0;
+    if (!rtl8168_service(rtl8168_deadline()) || model[0x38] != 0x40) return 53;
+    tx[0].status &= 0x7fffffffu;
+    if (!rtl8168_service(rtl8168_deadline()) || rtl8168_deadline() ||
+        rtl8168_stat(BOOT_NET_TX_COMPLETED) != 2) return 54;
+    u32 messages = driver_messages;
     rx[RX_SLOTS].status = 0x3201c020u;
     if (rtl8168_rx_peek(&frame) != BOOT_NOT_FOUND || rtl8168_rx_ready() || rtl8168_active() ||
-        (pci[1] & 4) || rtl8168_stat(BOOT_NET_RX_RING_FAULTS) != 1 || driver_messages != 1 ||
-        !rtl8168_stop() || bad_dma || invalid_read) return 49;
+        (pci[1] & 4) || rtl8168_stat(BOOT_NET_RX_RING_FAULTS) != 1 || driver_messages != messages + 1 ||
+        rtl8168_stat(BOOT_NET_TX_RESETS) != 1 || !rtl8168_stop() || bad_dma || invalid_read) return 49;
+    rtl8168_retry_stopped_tx();
+    if (rtl8168_active()) return 49;
     return 0;
 }
 #endif

@@ -122,6 +122,9 @@ hotplug, and other USB device classes are not supported. The kernel uses the
 ACPI MADT for secondary CPU bring-up, not for legacy interrupt routing. The QEMU
 UEFI profile provides 128 MiB of RAM. The allocator also uses eligible
 conventional memory above the low identity-mapped area.
+After paging is active, GOP scrolling uses a text cache in RAM and only
+writes pixels whose glyphs change. It does not read the framebuffer when
+scrolling.
 
 On UEFI, Greenfield measures the TSC against three roughly 10 ms PIT
 channel 2 intervals, checks their agreement, and reports the median
@@ -520,6 +523,11 @@ preflight pass. It will not disable active IOMMU translation. The NIC
 polls kernel-owned DMA rings and can receive unicast and broadcast frames.
 The receive ring is padded away from driver state, and a write into its
 guard descriptor stops the NIC and is reported on the console.
+The polled TX path re-kicks after a completion if descriptors remain, and
+retries a missed doorbell once before timing out. A persistent stall logs
+the descriptor and NIC status; with AMD-Vi enabled it also reports pending
+IOMMU events. After a confirmed DMA stop, `dhcp` can restart the controller.
+A ring fault or unconfirmed DMA stop cannot be retried this way.
 It starts without a static IPv4 address. The console reports driver and
 link state, then runs `dhcp` before the shell prompt. A failed or timed-out
 attempt does not prevent use of the shell. Check `netinfo` for TX completions,

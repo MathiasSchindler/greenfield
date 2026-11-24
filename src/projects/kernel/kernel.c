@@ -362,6 +362,26 @@ static void uefi_framebuffer(const UefiBoot *boot) {
     }
 }
 
+static void uefi_framebuffer_rebind(volatile u32 *pixels, usize count) {
+    u8 *cells = vm_reserve_low_pages((count + PAGE - 1) / PAGE);
+    if (!cells) {
+        framebuffer_rebind(pixels);
+        serial_text("kernel: no low memory for GOP scroll cache\n");
+        return;
+    }
+    /* Seed the text cache from the boot transcript without touching GOP memory. */
+    framebuffer_rebind(0);
+    framebuffer_shadow(cells);
+    usize first = (log_next + LOG_SLOTS - log_count) % LOG_SLOTS;
+    for (usize i = 0; i < log_count; i++) {
+        const char *line = log_lines[(first + i) % LOG_SLOTS].text;
+        while (*line) framebuffer_byte((u8)*line++);
+        framebuffer_byte('\n');
+    }
+    for (usize i = 0; i < log_len; i++) framebuffer_byte((u8)log_lines[log_next].text[i]);
+    framebuffer_rebind(pixels);
+}
+
 #endif
 
 static u64 pit_tsc_sample(u32 count) {
@@ -1559,7 +1579,8 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     if (serial_present) serial_init();
     boot_mark(BOOT_SERIAL_READY);
     uefi_framebuffer(boot);
-    usize offset = boot->framebuffer % PAGE;
+    volatile u32 *pixels = (volatile u32 *)(FB_VIRTUAL + boot->framebuffer % PAGE);
+    usize cells = (usize)(boot->width / CELL_W) * (boot->height / CELL_H);
     framebuffer_init((volatile u32 *)(usize)boot->framebuffer, boot->width, boot->height, boot->pitch);
     serial_text("kernel: UEFI GOP console\n");
     serial_text("kernel: GOP ");
@@ -1593,7 +1614,7 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     serial_text("kernel: switching to kernel page tables\n");
     paging_init();
     boot_mark(BOOT_VM_READY);
-    framebuffer_rebind((volatile u32 *)(FB_VIRTUAL + offset));
+    uefi_framebuffer_rebind(pixels, cells);
     serial_text("kernel: kernel page tables active\n");
     serial_text("kernel: ACPI MADT CPUs=0x");
     console_hex(info->cpus, 8);

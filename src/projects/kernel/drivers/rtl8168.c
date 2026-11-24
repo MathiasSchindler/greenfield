@@ -317,7 +317,7 @@ static void stop_dma(RtlOwner *owner, bool reset) {
 }
 
 static i64 start_dma(RtlOwner *owner, const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info,
-                     u64 (*now)(void), bool require_link) {
+                     u64 (*now)(void), bool require_link, const u8 *known_mac) {
     if (dma_unconfirmed) return BOOT_RTL8168_TEST_STOP;
     if (!supported(dev, info)) return BOOT_RTL8168_TEST_PCI;
     u16 restore = info->pci_command & (u16)~PCI_BUS_MASTER;
@@ -327,10 +327,11 @@ static i64 start_dma(RtlOwner *owner, const PciDevice *dev, volatile u8 *mmio, B
         return dma_unconfirmed ? BOOT_RTL8168_TEST_STOP : BOOT_RTL8168_TEST_PCI;
     }
     rtl8168_read_registers(mmio, info);
-    if (info->state != BOOT_RTL8168_REGISTERS || !unicast_mac(info->mac)) {
+    if (info->state != BOOT_RTL8168_REGISTERS || !unicast_mac(known_mac ? known_mac : info->mac)) {
         stop_dma(owner, false);
         return dma_unconfirmed ? BOOT_RTL8168_TEST_STOP : BOOT_RTL8168_TEST_IDENTITY;
     }
+    if (known_mac) for (usize i = 0; i < sizeof info->mac; i++) info->mac[i] = known_mac[i];
     i64 result = BOOT_RTL8168_TEST_RESET;
     if (!reset_nic(mmio, now)) goto fail;
     if (!(read_link(mmio[PHY_STATUS]) & BOOT_RTL8168_LINK_UP)) {
@@ -476,7 +477,7 @@ static i64 exchange_frames(volatile u8 *mmio, const u8 *mac, u64 (*now)(void), B
 i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info,
                         u64 (*now)(void), BootRtl8168Load *load) {
     RtlOwner owner;
-    i64 result = start_dma(&owner, dev, mmio, info, now, true);
+    i64 result = start_dma(&owner, dev, mmio, info, now, true, 0);
     if (result) return result;
     result = exchange_frames(mmio, info->mac, now, load);
     stop_dma(&owner, true);
@@ -487,35 +488,52 @@ i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info
 #ifdef UEFI_RTL8168_NET
 static RtlOwner nic;
 static u8 mac_address[6], phy_link;
-static bool active, tx_wait;
+static bool active, tx_wait, tx_retried, restart_after_tx;
 static u32 generation, rx_head, tx_head, tx_tail, tx_pending;
-static u64 tx_deadlines[TX_COUNT], tx_full, tx_resets;
+static u64 tx_deadlines[TX_COUNT], tx_retry_until, tx_full, tx_resets;
 static u64 tx_completed, rx_accepted, rx_rejected, rx_ring_faults;
+enum { TX_RETRY_NS = 5000000, TX_RETRY_GRACE_NS = 10000000 };
 
-i64 rtl8168_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void)) {
+static i64 rtl_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void),
+                     const u8 *known_mac) {
     if (active) return BOOT_RTL8168_TEST_PCI;
-    i64 result = start_dma(&nic, dev, mmio, info, now, false);
+    i64 result = start_dma(&nic, dev, mmio, info, now, false, known_mac);
     if (result) return result;
     for (usize i = 0; i < 6; i++) mac_address[i] = info->mac[i];
     enable_datapath(mmio, RX_OWN_MAC | RX_BROADCAST);
     *reg16(mmio, IRQ_STATUS) = 0xffff;
     phy_link = read_link(mmio[PHY_STATUS]);
     rx_head = tx_head = tx_tail = tx_pending = 0;
-    tx_wait = false;
+    tx_wait = tx_retried = restart_after_tx = false;
     generation++;
     active = true;
     return 0;
 }
 
+i64 rtl8168_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void)) {
+    return rtl_start(dev, mmio, info, now, 0);
+}
+
 bool rtl8168_active(void) { return active; }
 
 bool rtl8168_stop(void) {
+    restart_after_tx = false;
     if (active) {
         stop_dma(&nic, true);
         active = false;
         generation++;
     }
     return !dma_unconfirmed;
+}
+
+void rtl8168_retry_stopped_tx(void) {
+    if (!restart_after_tx) return;
+    restart_after_tx = false;
+    BootRtl8168Info info;
+    rtl8168_read_pci(nic.dev, &info);
+    i64 status = rtl_start(nic.dev, nic.mmio, &info, nic.now, mac_address);
+    serial_text(status ? "kernel: RTL8168H restart failed after TX stall\n" :
+                         "kernel: RTL8168H restarted after TX stall\n");
 }
 
 u32 rtl8168_generation(void) {
@@ -541,7 +559,10 @@ bool rtl8168_open(u8 *mac) {
     return true;
 }
 
-u64 rtl8168_deadline(void) { return tx_pending && active ? tx_deadlines[tx_tail] : 0; }
+u64 rtl8168_deadline(void) {
+    if (!tx_pending || !active) return 0;
+    return tx_retried ? tx_retry_until : tx_deadlines[tx_tail] - RTL_TX_NS + TX_RETRY_NS;
+}
 
 static void rx_fault(void) {
     rx_ring_faults++;
@@ -559,14 +580,37 @@ static bool rx_ring_ok(void) {
 
 bool rtl8168_service(u64 now) {
     if (!rx_ring_ok()) return false;
+    u32 before = tx_pending;
     while (tx_pending && !(tx_ring[tx_tail].status & DESC_OWN)) {
         tx_tail = (tx_tail + 1) % TX_COUNT;
         tx_pending--;
         tx_completed++;
     }
-    if (tx_pending && now >= tx_deadlines[tx_tail]) {
+    if (tx_pending != before) {
+        tx_retried = false;
+        /* RTL8168 can miss a doorbell while retiring an earlier TX descriptor. */
+        rtl8168_kick();
+    }
+    if (tx_pending && now >= rtl8168_deadline()) {
+        if (!tx_retried) {
+            rtl8168_kick();
+            tx_retried = true;
+            tx_retry_until = max_size(tx_deadlines[tx_tail], now + TX_RETRY_GRACE_NS);
+            return true;
+        }
+        u32 slot = tx_tail, desc = tx_ring[slot].status;
+        if (!(desc & DESC_OWN)) return true;
+        u16 isr = *reg16(nic.mmio, IRQ_STATUS);
+        u8 poll = nic.mmio[TX_POLL], phy = nic.mmio[PHY_STATUS];
         tx_resets++;
-        (void)rtl8168_stop();
+        restart_after_tx = rtl8168_stop();
+        serial_text("kernel: RTL8168H TX stalled; slot=0x");
+        console_hex(slot, 2);
+        serial_text(" desc=0x"); console_hex(desc, 8);
+        serial_text(" ISR=0x"); console_hex(isr, 4);
+        serial_text(" TxPoll=0x"); console_hex(poll, 2);
+        serial_text(" PHY=0x"); console_hex(phy, 2);
+        serial_text(restart_after_tx ? "; stopped networking (retry dhcp)\n" : "; DMA stop not confirmed\n");
         return false;
     }
     return true;

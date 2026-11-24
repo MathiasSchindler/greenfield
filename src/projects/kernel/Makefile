@@ -294,6 +294,8 @@ endif
 
 kernel-check: $(IMAGE)
 ifeq ($(KERNEL_BOOT),uefi)
+kernel-check: $(BUILD)/framebuffer-check
+	$(BUILD)/framebuffer-check
 	KERNEL_BOOT_TRACE=$(KERNEL_BOOT_TRACE) KERNEL_FAST_BOOT=$(KERNEL_FAST_BOOT) \
 		KERNEL_UEFI_RTL8168_NET=$(KERNEL_UEFI_RTL8168_NET) KERNEL_UEFI_AMDVI=$(KERNEL_UEFI_AMDVI) \
 		KERNEL_TEST_ELF="$(ELF)" \
@@ -353,6 +355,7 @@ $(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h kernel.h port.h
 $(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl8168.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
+$(BUILD)/net.o: drivers/amdvi.h
 $(BUILD)/vm.o: vm.c $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -373,6 +376,10 @@ $(BUILD)/amdvi.o: drivers/amdvi.c drivers/amdvi.h $(KERNEL_PRIVATE_HEADERS) Make
 
 $(BUILD)/framebuffer.o: framebuffer.c framebuffer.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/framebuffer-check: tests/framebuffer-check.c framebuffer.c framebuffer.h $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -I. -I$(SHARED) \
+		tests/framebuffer-check.c framebuffer.c -o $@
 
 $(BUILD)/pci.o: pci.c pci.h port.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@

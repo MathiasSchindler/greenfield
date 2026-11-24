@@ -132,7 +132,7 @@ static u64 *page_alloc(void) {
     return page;
 }
 
-#ifdef UEFI_AMDVI
+#ifdef GREENFIELD_UEFI
 void *vm_reserve_low_pages(usize pages) {
     usize run = 0;
     for (usize i = next_free; i < min_size(page_limit, LOW_PAGES); i++) {

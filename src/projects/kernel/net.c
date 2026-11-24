@@ -5,6 +5,9 @@
 #include "elf.h"
 #include "drivers/virtio_net.h"
 #include "drivers/rtl8168.h"
+#ifdef UEFI_AMDVI
+#include "drivers/amdvi.h"
+#endif
 #include "port.h"
 #include "kernel_boot.h"
 
@@ -77,13 +80,14 @@ BootNetInfo net_info(u32 state, u32 driver) {
 bool net_service(u64 now) {
 #ifdef UEFI_RTL8168_NET
     if (rtl_selected) {
+#ifdef UEFI_AMDVI
         u64 resets = rtl8168_stat(BOOT_NET_TX_RESETS);
-        if (rtl8168_service(now)) return true;
-        if (rtl8168_stat(BOOT_NET_TX_RESETS) != resets) {
-            serial_text("kernel: RTL8168H TX stalled; stopped networking\n");
-            if (!rtl8168_stop()) serial_text("kernel: RTL8168H DMA stop could not be confirmed\n");
-        }
-        return false;
+#endif
+        bool ready = rtl8168_service(now);
+#ifdef UEFI_AMDVI
+        if (rtl8168_stat(BOOT_NET_TX_RESETS) != resets) amdvi_report_events();
+#endif
+        return ready;
     }
 #endif
     u64 resets = virtio_net_stat(BOOT_NET_TX_RESETS);
@@ -344,6 +348,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     switch (op) {
     case BOOT_NET_OPEN:
         if (!current->may_net || len != 6 || !user_range(&current->vm, arg, len, true)) break;
+#ifdef UEFI_RTL8168_NET
+        if (rtl_selected && current->may_configure_net) rtl8168_retry_stopped_tx();
+#endif
         if (NIC(open, (u8 *)arg)) {
             bool up = net_link();
             u32 generation = NIC(generation);

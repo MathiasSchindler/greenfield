@@ -17,6 +17,7 @@ i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info
 i64 rtl8168_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void));
 bool rtl8168_active(void);
 bool rtl8168_stop(void);
+void rtl8168_retry_stopped_tx(void);
 bool rtl8168_open(u8 *mac);
 bool rtl8168_link(void);
 u32 rtl8168_generation(void);
