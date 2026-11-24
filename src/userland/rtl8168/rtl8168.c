@@ -36,7 +36,8 @@ static _Noreturn void packet_test(void) {
     case BOOT_RTL8168_TEST_PCI: BOOT_WARN("rtl8168: PCI preflight failed (BAR, power, interrupt or DMA state)\n"); break;
     case BOOT_RTL8168_TEST_IDENTITY: BOOT_WARN("rtl8168: XID 541 or a valid MAC address was not found\n"); break;
     case BOOT_RTL8168_TEST_RESET: BOOT_WARN("rtl8168: MAC reset did not complete\n"); break;
-    case BOOT_RTL8168_TEST_LINK: BOOT_WARN("rtl8168: PHY did not report link up after reset\n"); break;
+    case BOOT_RTL8168_TEST_PHY: BOOT_WARN("rtl8168: could not read or restart PHY control over OCP\n"); break;
+    case BOOT_RTL8168_TEST_LINK: BOOT_WARN("rtl8168: PHY did not report link up within 5 seconds of restarting autonegotiation\n"); break;
     case BOOT_RTL8168_TEST_TX: BOOT_WARN("rtl8168: transmit descriptor did not complete\n"); break;
     case BOOT_RTL8168_TEST_RX: BOOT_WARN("rtl8168: transmit completed; no matching peer reply\n"); break;
     case BOOT_RTL8168_TEST_STOP: BOOT_WARN("rtl8168: cannot confirm DMA stopped; power off this VM before retrying\n"); break;

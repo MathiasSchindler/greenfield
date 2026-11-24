@@ -445,7 +445,8 @@ static void uefi_pci_init(const PciEcam *range) {
     const u64 flags = PTE_WRITE | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
     vm_set_kernel_slot(3, (u64)ecam_pdpt | PTE_WRITE | PTE_PRESENT);
     ecam_pdpt[0] = (u64)ecam_pd | PTE_WRITE | PTE_PRESENT;
-    ecam_pd[RTL8168_PD_SLOT] = (u64)rtl8168_pt | PTE_PRESENT;
+    // The leaf PTE controls whether the BAR mapping is writable.
+    ecam_pd[RTL8168_PD_SLOT] = (u64)rtl8168_pt | PTE_WRITE | PTE_PRESENT;
     u32 edge = 0;
     for (usize off = first / LARGE_PAGE * LARGE_PAGE; off < end; off += LARGE_PAGE) {
         u64 physical = range->base + off;

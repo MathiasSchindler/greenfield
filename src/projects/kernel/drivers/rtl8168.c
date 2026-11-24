@@ -96,19 +96,27 @@ void rtl8168_read_registers(const volatile u8 *mmio, BootRtl8168Info *info) {
 enum {
     PCI_BUS_MASTER = 4, PCI_INTX_OFF = 0x400, PCI_TRANSACTIONS_PENDING = 1u << 21,
     TX_RING = 0x20, RX_RING = 0xe4, TX_POLL = 0x38, IRQ_MASK = 0x3c, IRQ_STATUS = 0x3e,
-    RX_CONFIG = 0x44, CFG_LOCK = 0x50, RX_LIMIT = 0xda, CPLUS = 0xe0, IRQ_COALESCE = 0xe2,
+    RX_CONFIG = 0x44, CFG_LOCK = 0x50, GPHY_OCP = 0xb8,
+    RX_LIMIT = 0xda, CPLUS = 0xe0, IRQ_COALESCE = 0xe2,
     TX_LIMIT = 0xec, MAC_MISC = 0xf0, RX_GATE = 1u << 19,
     RESET = 0x10, RX_ENABLE = 8, TX_ENABLE = 4, TX_KICK = 0x40,
     TX_SHORT_IFG = 3u << 24, TX_DMA_BURST = 7u << 8, TX_AUTO_FIFO = 1u << 7,
     RX_FETCH = (1u << 15) | (1u << 14), RX_EARLY_OFF = 1u << 11, RX_DMA_BURST = 7u << 8,
     RX_OWN_MAC = 2,
+    PHY_BMCR = 0xa400,
+    BMCR_RESET = 1u << 15, BMCR_LOOPBACK = 1u << 14, BMCR_AN_ENABLE = 1u << 12,
+    BMCR_POWER_DOWN = 1u << 11, BMCR_ISOLATE = 1u << 10, BMCR_AN_RESTART = 1u << 9,
     RING_COUNT = 4, RX_BYTES = 2048, FRAME_BYTES = 60, FCS_BYTES = 4,
     RX_ERROR = 0x780000, RX_LENGTH = 0x3fff,
     DESC_END = 1u << 30, DESC_SINGLE = (1u << 29) | (1u << 28),
 };
 #define DESC_OWN (1u << 31)
+#define OCP_FLAG (1u << 31)
 #define RTL_CONTROL_NS 20000000ull
-#define RTL_LINK_NS 1500000000ull
+#define RTL_OCP_POLL_NS 25000ull
+#define RTL_PHY_RESUME_NS 20000000ull
+#define RTL_LINK_POLL_NS 10000000ull
+#define RTL_LINK_NS 5000000000ull
 #define RTL_TX_NS 100000000ull
 #define RTL_RX_NS 1000000000ull
 
@@ -163,6 +171,43 @@ static bool reset_nic(volatile u8 *mmio, u64 (*now)(void)) {
         cpu_relax();
     } while (now() - start < RTL_CONTROL_NS);
     return false;
+}
+
+static void delay(u64 (*now)(void), u64 ns) {
+    u64 start = now();
+    while (now() - start < ns) cpu_relax();
+}
+
+static u32 phy_ocp(volatile u8 *mmio, u32 command, u64 (*now)(void)) {
+    volatile u32 *ocp = reg32(mmio, GPHY_OCP);
+    *ocp = command;
+    u64 start = now();
+    do {
+        delay(now, RTL_OCP_POLL_NS);
+        u32 status = *ocp;
+        if (status == (u32)-1) break;
+        if ((status ^ command) & OCP_FLAG) return status;
+    } while (now() - start < RTL_CONTROL_NS);
+    return (u32)-1;
+}
+
+static bool restart_phy(volatile u8 *mmio, u64 (*now)(void)) {
+    const u32 bmcr = (u32)PHY_BMCR << 15;
+    u16 control = (u16)phy_ocp(mmio, bmcr, now);
+    if (control & BMCR_RESET) return false;
+    if (control & BMCR_POWER_DOWN) {
+        control &= (u16)~(BMCR_POWER_DOWN | BMCR_AN_RESTART);
+        if (phy_ocp(mmio, OCP_FLAG | bmcr | control, now) == (u32)-1) return false;
+    }
+    // The internal PHY may not accept a restart immediately after resume.
+    delay(now, RTL_PHY_RESUME_NS);
+    control &= (u16)~(BMCR_ISOLATE | BMCR_LOOPBACK);
+    return phy_ocp(mmio, OCP_FLAG | bmcr | control | BMCR_AN_ENABLE | BMCR_AN_RESTART, now) != (u32)-1;
+}
+
+static bool link_up(volatile u8 *mmio) {
+    const u8 up = BOOT_RTL8168_LINK_VALID | BOOT_RTL8168_LINK_UP;
+    return (read_link(mmio[PHY_STATUS]) & up) == up;
 }
 
 static void ring_address(volatile u8 *mmio, usize offset, const volatile RtlDescriptor *ring) {
@@ -262,14 +307,17 @@ i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info
     }
     result = BOOT_RTL8168_TEST_RESET;
     if (!reset_nic(mmio, now)) goto stop_dma;
-    u64 start = now();
-    while ((read_link(mmio[PHY_STATUS]) & (BOOT_RTL8168_LINK_VALID | BOOT_RTL8168_LINK_UP)) !=
-           (BOOT_RTL8168_LINK_VALID | BOOT_RTL8168_LINK_UP)) {
-        if (now() - start >= RTL_LINK_NS) {
-            result = BOOT_RTL8168_TEST_LINK;
-            goto stop_dma;
+    if (!link_up(mmio)) {
+        result = BOOT_RTL8168_TEST_PHY;
+        if (!restart_phy(mmio, now)) goto stop_dma;
+        u64 start = now();
+        while (!link_up(mmio)) {
+            if (now() - start >= RTL_LINK_NS) {
+                result = BOOT_RTL8168_TEST_LINK;
+                goto stop_dma;
+            }
+            delay(now, RTL_LINK_POLL_NS);
         }
-        cpu_relax();
     }
     prepare_rings(mmio, info->mac, now());
     result = pci_command(dev, owned | PCI_BUS_MASTER) ? exchange_frame(mmio, now) : BOOT_RTL8168_TEST_PCI;

@@ -19,6 +19,9 @@ u32 pci_read32(const PciDevice *dev, usize offset) {
 static u32 model_registers[64];
 static u8 *const model = (u8 *)model_registers;
 static u64 ticks;
+static u64 phy_wake, phy_restart;
+static u8 negotiated_link;
+static bool ocp_timeout, ocp_unreadable;
 static bool tx_stall, rx_stall, reset_stall, armed, sent, bad_dma;
 
 typedef struct TestDescriptor {
@@ -36,7 +39,8 @@ void pci_write16(const PciDevice *dev, usize offset, u16 value) {
     if (value & 4) {
         TestDescriptor *tx = ring(0x20), *rx = ring(0xe4);
         if (!tx || !rx || (usize)tx % 256 || (usize)rx % 256 ||
-            (value & 0x402) != 0x402 || !armed || model[0x37] || model[0x3c] || model[0x3d] ||
+            (value & 0x402) != 0x402 || !armed || !(model[0x6c] & 2) ||
+            model[0x37] || model[0x3c] || model[0x3d] ||
             tx[0].status || tx[3].status != 0x40000000u || rx[0].status != 0x80000800u ||
             rx[3].status != 0xc0000800u) bad_dma = true;
     }
@@ -45,6 +49,19 @@ void pci_write16(const PciDevice *dev, usize offset, u16 value) {
 
 static u64 model_now(void) {
     ticks += 10000000;
+    u32 *ocp = &model_registers[0xb8 / 4];
+    if (*ocp == 0x52000000u && !ocp_timeout) {
+        if (ocp_unreadable) *ocp = (u32)-1;
+        else *ocp = 0xd2001c00u;
+    } else if (*ocp == 0xd2001400u) {
+        phy_wake = ticks;
+        *ocp = 0x52001400u;
+    } else if (*ocp == 0xd2001200u) {
+        if (!phy_wake || ticks - phy_wake < 20000000 || (pci[1] & 4)) bad_dma = true;
+        phy_restart = ticks;
+        *ocp = 0x52001200u;
+    }
+    if (phy_restart && ticks - phy_restart >= 2500000000ull) model[0x6c] = negotiated_link;
     if (model[0x37] == 0x10) {
         if (!reset_stall || !sent) {
             if (pci[1] & 4) bad_dma = true;
@@ -83,7 +100,8 @@ static i64 exchange(const PciDevice *dev, u8 phy) {
     for (usize i = 0; i < 64; i++) model_registers[i] = 0;
     model_registers[0x40 / 4] = 0x54100000;
     model[0] = 2;
-    model[0x6c] = phy;
+    phy_wake = phy_restart = 0;
+    negotiated_link = phy;
     armed = sent = false;
     rtl8168_read_pci(dev, &info);
     return rtl8168_packet_test(dev, model, &info, model_now);
@@ -163,9 +181,15 @@ int main(void) {
     pci[0x68 / 4] = 1u << 21;
     if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_PCI || armed || sent || (pci[1] & 4)) return 26;
     pci[0x68 / 4] = 0;
-    if (exchange(&dev, 0x12) || !sent || (pci[1] & 4) || model[0x37] ||
+    if (exchange(&dev, 0x12) || !phy_restart || !sent || (pci[1] & 4) || model[0x37] ||
         ((TestDescriptor *)ring(0xe4))[0].status != 0x80000800u) return 19;
-    if (exchange(&dev, 0) != BOOT_RTL8168_TEST_LINK || sent || (pci[1] & 4)) return 20;
+    if (exchange(&dev, 0) != BOOT_RTL8168_TEST_LINK || !phy_restart || sent || (pci[1] & 4)) return 20;
+    ocp_timeout = true;
+    if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_PHY || phy_restart || sent || (pci[1] & 4)) return 27;
+    ocp_timeout = false;
+    ocp_unreadable = true;
+    if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_PHY || phy_restart || sent || (pci[1] & 4)) return 28;
+    ocp_unreadable = false;
     tx_stall = true;
     if (exchange(&dev, 0x12) != BOOT_RTL8168_TEST_TX || (pci[1] & 4)) return 21;
     tx_stall = false;

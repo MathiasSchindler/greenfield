@@ -412,7 +412,7 @@ unambiguous speed. An all-ones PHY read reports unknown, not link up.
 A down link does not prove a fault because the diagnostic does not bring
 up the PHY. Compare cable-in and cable-out reports with Linux `ethtool`.
 
-The plain `rtl8168` command does not claim the device or write registers.
+The plain `rtl8168` command does not claim the device and maps its registers read-only.
 A PCI-only report or a skipped-register reason is useful bring-up data.
 The register offsets and XID encoding can be cross-checked against the
 [Linux r8169 driver](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/realtek/r8169_main.c).
@@ -431,6 +431,22 @@ or console input depends on the affected devices, that the NIC's bus
 reset is contained, and that the original drivers can be restored. Assign
 only the NIC to the guest. After the guest exits, restore the original
 drivers and check that the host devices and interfaces are back.
+
+For this Lenovo's cabling, `bash tests/rtl8168-vfio-lenovo.sh --check`
+from the kernel directory runs a read-only host preflight. Run the same
+command without `--check` in a local terminal for the temporary handoff
+and KVM launch. Invoking it with `sh` also works; it switches to Bash.
+The helper uses interactive sudo for the PCI changes and, if needed, to
+raise the locked-memory limit to 256 MiB for the launcher and its children
+only. QEMU runs as your user. The helper times out after two minutes and
+restores the original drivers on exit. It expects QEMU, `prlimit`,
+`setfacl`, and the ordinary Ubuntu OVMF 4 MiB firmware pair, or the
+firmware pair under `EFI_DIR`.
+Use `--probe` to run the guest diagnostics and packet test automatically.
+It starts the Linux USB peer as soon as the guest is ready, prints both
+transcripts, and returns success only if both sides confirm the exchange.
+For a manual run, start the Linux peer below in a second terminal after
+the guest reaches the shell.
 
 Once an administrator has made the group viable and granted the VM
 process access to KVM and VFIO, start the guest from the repository root.
@@ -459,9 +475,15 @@ sudo python3 src/projects/kernel/tests/rtl8168-peer.py enx3c18a09d527d
 In the Greenfield shell run `rtl8168 test`. The driver checks the PCI
 variant, XID and MAC, masks interrupts, and polls one TX and one matching
 RX frame. It stops DMA before returning. If teardown cannot be confirmed,
-power off the VM before retrying. The test relies on an already usable PHY;
-it does not load Realtek firmware or configure PHY autonegotiation. It is
-not yet connected to `netinfo`, `ping`, DHCP, or the TCP stack.
+power off the VM before retrying. If link is down, the test wakes the PHY,
+restarts autonegotiation, and waits up to five seconds for carrier. It
+does not load Realtek firmware or perform full cold PHY initialization.
+It is not yet connected to `netinfo`, `ping`, DHCP, or the TCP stack.
+
+On the Lenovo IdeaCentre 5 14ARE05, the onboard RTL8168H (XID `0x541`)
+recovered carrier after VFIO reset and completed a physical Ethernet
+round trip with a directly connected USB RTL8153 peer. Linux reclaimed
+the onboard NIC after the guest exited.
 
 `make kernel-rtl8168-check` exercises register diagnostics, DMA ownership,
 the request/reply exchange, timeouts, and fail-closed teardown with a
