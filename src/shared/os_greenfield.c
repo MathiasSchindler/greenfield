@@ -49,7 +49,30 @@ u64 time_ns(void) {
 }
 
 int platform_random_bytes(u8 *out, usize len) {
+#ifdef GREENFIELD_DOCS_TLS
+    u32 a = 1, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (!(c & (1u << 30))) return -1;
+    usize written = 0;
+    while (written < len) {
+        u64 word;
+        u8 ok = 0;
+        for (u32 attempt = 0; attempt < 10 && !ok; attempt++) {
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(word), "=qm"(ok) :: "cc");
+        }
+        if (!ok) {
+            for (usize i = 0; i < written; i++) ((volatile u8 *)out)[i] = 0;
+            return -1;
+        }
+        for (usize i = 0, n = min_size(len - written, sizeof word); i < n; i++) {
+            out[written++] = (u8)word;
+            word >>= 8;
+        }
+    }
+    return 0;
+#else
     (void)out;
     (void)len;
     return -1;
+#endif
 }

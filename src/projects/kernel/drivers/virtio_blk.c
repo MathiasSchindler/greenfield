@@ -114,6 +114,10 @@ i64 virtio_blk_read(usize offset, u8 *dst, usize size_bytes) {
         u8 *out = dst;
         usize copy = take;
         __asm__ volatile("rep movsb" : "+D"(out), "+S"(src), "+c"(copy) :: "memory");
+#ifdef GREENFIELD_DOCS_TLS
+        u8 *wipe = buffer;
+        __asm__ volatile("rep stosb" : "+D"(wipe), "+c"(physical) : "a"(0u) : "memory");
+#endif
         dst += take;
         offset += take;
         len -= take;

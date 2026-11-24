@@ -147,7 +147,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         " [--serial-input TEXT | --stdin] [--pit-wakes COUNT] [--ps2-input TEXT] [--vga-text]"
         " [--ram-mib COUNT] [--initrd FILE] [--cmdline TEXT] [--until-serial TEXT]"
         " [--trace-every STEPS] [--time-handoff HEX_ADDRESS] [--disk FILE] [--apic] [--rtc-host]"
-        " [--net-local PORT --net-peer PORT] [--cpus COUNT] [--threads-per-core COUNT] [--host-workers]");
+        " [--net-local PORT --net-peer PORT [--net-host-clock]] [--cpus COUNT] [--threads-per-core COUNT] [--host-workers]");
     u64 target, budget = 1000000;
     u64 trace = 0, handoff = 0, handoff_ns = 0;
     const u64 *until = 0;
@@ -157,9 +157,15 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     u8 cpu_count = 1;
     u8 threads_per_core = 0;
     bool have_cpu_count = false, host_workers = false;
+    bool net_host_clock = false;
     u64 pit_goal = 0;
     bool have_budget = false, stdin_mode = false, vga = false, timed = false, apic = false, rtc_host = false;
     for (int i = 2; i < argc; i++) {
+        if (text_equal(argv[i], "--net-host-clock")) {
+            if (net_host_clock) die("emu: duplicate --net-host-clock");
+            net_host_clock = true;
+            continue;
+        }
         if (text_equal(argv[i], "--host-workers")) {
             if (host_workers) die("emu: duplicate --host-workers");
             host_workers = true;
@@ -251,6 +257,8 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     Io *io = io_create(files, 1);
     Image image = read_image(files, io, argv[1], IMAGE_MAX), initrd = {0}, disk = {0};
     bool is_linux = linux_bzimage(image.data, image.size);
+    if (net_host_clock && (!net_local || is_linux || cpu_count != 1 || pit_goal))
+        die("emu: --net-host-clock needs a single-vCPU Multiboot network guest without --pit-wakes");
     if (is_linux && cpu_count > 1 && !apic) die("emu: Linux SMP requires --apic");
     if (!have_budget) {
         if (is_linux) budget = cpu_count > 1 ? 12000000000ull : 1500000000;
@@ -300,6 +308,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         pc.pit_scale = LINUX_PIT_SCALE;
         pc.keyboard_present = keyboard != 0;
     }
+    if (net_host_clock) pc.pit_scale = (1000000000u + PIT_HZ / 2) / PIT_HZ;
     if (input) {
         usize bytes = 0;
         while (input[bytes]) bytes++;
@@ -311,6 +320,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     X86Stop state;
     bool handed_off = false;
     u64 running_since = timed ? time_ns() : 0, trace_left = trace, steps = 0;
+    u64 wall_start = 0, tick_start = 0;
     if (timed) timing("image-load", running_since - load_started);
     for (;;) {
         u64 before = cpus->ticks, limit = trace ? min_size(budget, trace_left) : budget;
@@ -328,6 +338,15 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
             }
         }
         bool sliced = state == X86_LIMIT && budget;
+        if (net_host_clock && !wall_start && state == X86_HALTED) {
+            wall_start = time_ns();
+            tick_start = cpus->ticks;
+        }
+        if (wall_start && (sliced || state == X86_EVENT || state == X86_HALTED)) {
+            // Multiboot network guests use one nanosecond per TSC tick.
+            u64 wall_ticks = tick_start + (time_ns() - wall_start);
+            if (wall_ticks > cpus->ticks) pc_advance(&pc, wall_ticks);
+        }
         if (net_local && (sliced || state == X86_EVENT || state == X86_HALTED) && !pc_net_service(&pc))
             die("emu: invalid virtio-net queue or packet");
         if (sliced) continue;
@@ -354,7 +373,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 ((!is_linux && !net_local && cpu_count == 1) || platform_stdin_ready());
             bool advance_timer = pc.delivered[IRQ_PIT] < pit_goal || (is_linux && !serial_wait);
             u64 next = advance_timer && pc_irq_unmasked(&pc, IRQ_PIT) ? cpus->bus_deadline : USIZE_MAX;
-            if (!serial_wait) next = min_size(next, pc_apic_wake(&pc));
+            if (!serial_wait && !net_host_clock) next = min_size(next, pc_apic_wake(&pc));
             if ((!bsp_eligible || (!cpus->irq_pending && !cpus->apic.ready)) && next != USIZE_MAX) {
                 pc_advance(&pc, next);
                 if (cpu_count > 1) continue;

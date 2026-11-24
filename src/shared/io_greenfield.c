@@ -18,6 +18,39 @@ struct Io {
 static u8 *journal;
 static usize journal_len;
 
+#ifdef GREENFIELD_DOCS_TLS
+enum { TLS_CHAIN = 102, TLS_KEY = 103, TLS_HEADER = 16, TLS_CHAIN_LIMIT = 12288, TLS_KEY_LIMIT = 4096 };
+static u32 tls_chain_size, tls_key_size;
+
+static i64 block_read(u64 offset, void *dst, usize size) {
+    BootBlockRead req = {.offset = offset, .buffer = dst, .size = size};
+    return boot_call(BOOT_BLOCK_READ, (usize)&req, sizeof req);
+}
+
+static u32 disk_u32(const u8 *p) {
+    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+
+static i64 tls_open(const char *path) {
+    u64 handle = text_equal(path, "docs.chain.der") ? TLS_CHAIN :
+                 text_equal(path, "docs.key.der") ? TLS_KEY : 0;
+    if (!handle) return -2;
+    if (!tls_chain_size) {
+        i64 capacity = boot_call(BOOT_BLOCK_SIZE, 0, 0);
+        if (capacity < TLS_HEADER) return -19;
+        u8 header[TLS_HEADER];
+        if (block_read(0, header, sizeof header) != sizeof header) return -5;
+        if (memcmp(header, "GFDOCST1", 8)) return -22;
+        u32 chain = disk_u32(header + 8), key = disk_u32(header + 12);
+        if (!chain || chain > TLS_CHAIN_LIMIT || !key || key > TLS_KEY_LIMIT ||
+            (u64)capacity != (TLS_HEADER + chain + key + 511u) / 512u * 512u) return -22;
+        tls_chain_size = chain;
+        tls_key_size = key;
+    }
+    return (i64)handle;
+}
+#endif
+
 i64 io_open_log(const char *path) {
     if (journal || !text_equal(path, "docs.log")) return -22;
     journal = vm_reserve(JOURNAL_CAP);
@@ -31,8 +64,12 @@ i64 io_open_log(const char *path) {
 }
 
 i64 io_open_read(const char *path) {
+#ifdef GREENFIELD_DOCS_TLS
+    return tls_open(path);
+#else
     (void)path;
     return -95;
+#endif
 }
 
 i64 io_resize_file(u64 handle, u64 size) {
@@ -58,6 +95,20 @@ Io *io_create(Arena *arena, u32 depth) {
 }
 
 static void file_op(IoOp *op) {
+#ifdef GREENFIELD_DOCS_TLS
+    if (op->kind == IO_READ && tls_chain_size && (op->handle == TLS_CHAIN || op->handle == TLS_KEY)) {
+        u32 size = op->handle == TLS_CHAIN ? tls_chain_size : tls_key_size;
+        if (op->offset >= size || !op->len) return;
+        u64 base = TLS_HEADER + (op->handle == TLS_CHAIN ? 0u : tls_chain_size);
+        usize len = min_size(op->len, size - op->offset);
+        i64 n = block_read(base + op->offset, op->buf, len);
+        if (n != (i64)len) {
+            op->status = IO_ERR_ACCESS;
+            op->os[1] = 5;
+        } else op->result = len;
+        return;
+    }
+#endif
     if (op->handle != JOURNAL || !journal) {
         op->status = IO_ERR_ACCESS;
         op->os[1] = 9;
@@ -132,6 +183,9 @@ static bool advance(Pending *pending) {
         break;
     }
     case IO_CLOSE:
+#ifdef GREENFIELD_DOCS_TLS
+        if (op->handle == TLS_CHAIN || op->handle == TLS_KEY) return true;
+#endif
         if (op->handle == JOURNAL && journal) {
             vm_release(journal, JOURNAL_CAP);
             journal = 0;

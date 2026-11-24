@@ -1,6 +1,6 @@
 .PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-	emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-differential-check emu-smp-check emu-smp-bench
+	emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-churn-check emu-differential-check emu-smp-check emu-smp-bench
 
 ifeq ($(LTO),0)
 EMU_DIR := src/projects/emu
@@ -104,6 +104,10 @@ emu-net-check: emu
 	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
 	node "$(EMU_DIR)/tests/check-net.mjs" "$(EMU_BIN)" build/kernel/x86_64/kernel.bin
 
+emu-churn-check: emu
+	$(MAKE) kernel-churn-check KERNEL_CHURN_EMU="$(abspath $(EMU_BIN))" KERNEL_BOOT=multiboot \
+		BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0 KERNEL_TIMEOUT=$(or $(KERNEL_TIMEOUT),45)
+
 EMU_BENCH_RUNS ?= 15
 emu-bench: emu $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES) $(EMU_BENCH_REP)
 	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0
@@ -145,6 +149,6 @@ emu-alpine-bench: emu
 else
 emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-differential-check emu-smp-check emu-smp-bench:
+emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-churn-check emu-differential-check emu-smp-check emu-smp-bench:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif

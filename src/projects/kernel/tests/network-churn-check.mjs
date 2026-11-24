@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { ethernetFrame, ipv4Packet, tcpSegment } from "./network-wire.mjs";
 
-const [seconds, qemu, ...args] = process.argv.slice(2);
+const [seconds, engine, ...args] = process.argv.slice(2);
+const useEmu = engine === "--emu";
 const duration = Number(seconds);
-assert(qemu && Number.isInteger(duration) && duration > 0 && duration <= 600);
+assert(engine && (!useEmu || args.length === 2) && Number.isInteger(duration) && duration > 0 && duration <= 600);
 const deadline = AbortSignal.timeout(duration * 1000);
 const loopback = "127.0.0.1", ip = 0x0a070001, guestIp = 0x0a07002c, serverPort = 9002;
 const mac = Buffer.of(2, 0, 0, 0, 0, 1), empty = Buffer.alloc(0);
@@ -16,7 +18,8 @@ const SYN = 2, ACK = 16, FIN = 1, RST = 4, PSH = 8;
 const now = () => performance.now(), round = ms => Math.round(ms * 100) / 100;
 const flows = new Map(), missing = "/network-churn-fixture-missing";
 const assets = ["/", "/edit.wasm", "/visual.mjs"];
-let wire, guestMac, guest, failure, output = "", nextPort = 40000;
+const rates = useEmu ? [25, 100] : [25, 100, 250];
+let wire, udp, guestMac, guest, exited, failure, output = "", nextPort = 40000;
 const fixture = createServer(socket => {
     wire = socket;
     socket.setNoDelay(true);
@@ -32,17 +35,26 @@ const fixture = createServer(socket => {
                 input = input.subarray(len + 4);
             }
         } catch (error) {
-            failure = error;
-            guest.kill("SIGKILL");
+            wireFailure(error);
         }
     });
     socket.on("error", err => { failure ??= err; });
 });
 
+function wireFailure(error) {
+    failure ??= error;
+    guest?.kill("SIGKILL");
+}
+
+function transmit(frame) {
+    if (udp) udp.send(frame.subarray(4), error => { if (error) wireFailure(error); });
+    else wire.write(frame);
+}
+
 function send(f, flags, bytes = empty) {
     const data = tcpSegment(ip, guestIp, f.port, serverPort, f.seq, f.ack, flags, 32768, bytes, 1460);
     f.seq = (f.seq + bytes.length + Number(!!(flags & (SYN | FIN)))) >>> 0;
-    wire.write(ethernetFrame(guestMac, mac, 0x0800, ipv4Packet(ip, guestIp, 6, data)));
+    transmit(ethernetFrame(guestMac, mac, 0x0800, ipv4Packet(ip, guestIp, 6, data)));
 }
 
 function closePeer(f) {
@@ -64,7 +76,7 @@ function receive(frame) {
         arp.copy(reply, 18, 8, 18);
         mac.copy(reply, 8);
         reply.writeUInt32BE(ip, 14);
-        wire.write(ethernetFrame(from, mac, 0x0806, reply));
+        transmit(ethernetFrame(from, mac, 0x0806, reply));
         return;
     }
     if (type !== 0x0800 || frame.length < 54 || frame[23] !== 6) return;
@@ -432,23 +444,58 @@ async function sharedAddress(expected, reserve) {
         verifiedPartialRetransmits, retainedCloses: during.retained_closes - before.retained_closes, fullReserve };
 }
 
-fixture.listen(0, loopback);
-await once(fixture, "listening", { signal: deadline });
-guest = spawn(qemu, [...args, "-netdev",
-    `stream,id=gf,addr.type=inet,addr.host=${loopback},addr.port=${fixture.address().port}`,
-    "-device", "virtio-net-pci,netdev=gf,disable-modern=on",
-], { signal: deadline, stdio: ["pipe", "pipe", "inherit"] });
-guest.stdin.on("error", error => { failure ??= error; });
-guest.on("error", error => { failure ??= error; });
-guest.stdout.setEncoding("utf8").on("data", chunk => { output += chunk.replaceAll("\r", ""); });
-const exited = once(guest, "close");
-exited.catch(() => {});
+async function bindUdp(socket) {
+    const listening = once(socket, "listening", { signal: deadline });
+    socket.bind(0, loopback);
+    await listening;
+    return socket.address().port;
+}
+
+async function startGuest() {
+    const options = { signal: deadline, stdio: ["pipe", "pipe", "pipe"] };
+    if (useEmu) {
+        udp = createSocket("udp4");
+        const peerPort = await bindUdp(udp);
+        const reservation = createSocket("udp4");
+        let guestPort;
+        try { guestPort = await bindUdp(reservation); }
+        finally { await new Promise(resolve => reservation.close(resolve)); }
+        const connected = once(udp, "connect", { signal: deadline });
+        udp.connect(guestPort, loopback);
+        await connected;
+        udp.on("error", wireFailure);
+        udp.on("message", frame => {
+            try {
+                assert(frame.length >= 14 && frame.length <= 1514);
+                receive(frame);
+            } catch (error) { wireFailure(error); }
+        });
+        guest = spawn(args[0], [args[1], "--stdin", "--net-host-clock",
+            "--net-local", String(guestPort), "--net-peer", String(peerPort),
+            "--max-steps", "1500000000"], options);
+    } else {
+        fixture.listen(0, loopback);
+        await once(fixture, "listening", { signal: deadline });
+        guest = spawn(engine, [...args, "-netdev",
+            `stream,id=gf,addr.type=inet,addr.host=${loopback},addr.port=${fixture.address().port}`,
+            "-device", "virtio-net-pci,netdev=gf,disable-modern=on"], options);
+    }
+    guest.stdin.on("error", error => { failure ??= error; });
+    guest.on("error", error => { failure ??= error; });
+    guest.stdout.setEncoding("utf8").on("data", chunk => { output += chunk.replaceAll("\r", ""); });
+    exited = once(guest, "close");
+    exited.catch(() => {});
+}
+
+let diagnostics = "";
 try {
+    await startGuest();
+    guest.stderr.setEncoding("utf8").on("data", chunk => { diagnostics += chunk; });
     await until(() => output.includes("greenfield> "), "shell boot", 5000);
     guest.stdin.write("dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.1\n");
     await until(() => output.includes("address 10.7.0.44 mask 255.255.255.0 gateway 10.7.0.1 dns 10.7.0.1\ngreenfield> "),
         "static IPv4 configuration", 5000);
-    assert(guestMac && wire, "no guest ARP on fixture");
+    assert(guestMac && (wire || udp), "no guest ARP on fixture");
     guest.stdin.write(`docs ${serverPort} &\n`);
     await until(() => output.includes(`http://${loopback}:${serverPort}\n`), "Docs listener", 5000);
     const teardownResults = [], rampResults = [];
@@ -467,7 +514,7 @@ try {
     const handshake = await unconfirmedHandshake();
     console.log(JSON.stringify({ experiment: "handshake-retry", ...handshake }));
     for (const kind of ["finish-both", "delay-data-ack", "ack-fin-only"]) {
-        for (const rate of [25, 100, 250]) {
+        for (const rate of rates) {
             const result = await ramp(rate, kind);
             rampResults.push(result);
             console.log(JSON.stringify({ experiment: "ramp", ...result }));
@@ -491,23 +538,28 @@ try {
         expected.set(path, response.body);
         await finish(flow);
     }
-    const assetMix = await ramp(250, "asset-mix", expected);
+    const assetMix = await ramp(rates.at(-1), "asset-mix", expected);
     rampResults.push(assetMix);
     console.log(JSON.stringify({ experiment: "ramp", ...assetMix }));
     const mixed = await sharedAddress(expected, reserveBytes !== 0);
     console.log(JSON.stringify({ experiment: "shared-address", reserveBytes, ...mixed }));
-    guest.stdin.write("shutdown\n");
-    assert.equal((await exited)[0], 33);
+    guest.stdin.write(useEmu ? "exit\n" : "shutdown\n");
+    const [exit, signal] = await exited;
+    assert.equal(signal, null);
+    assert.equal(exit, useEmu ? 0 : 33);
     assert.match(output, /all allocated pages reclaimed/);
     const resultsPath = process.env.KERNEL_CHURN_RESULTS;
-    if (resultsPath) await writeFile(resultsPath, `${JSON.stringify({ teardownResults, rampResults, reserveBytes, mixed, idle, handshake }, null, 2)}\n`,
+    if (resultsPath) await writeFile(resultsPath, `${JSON.stringify({
+        engine: useEmu ? "emu" : "qemu", teardownResults, rampResults, reserveBytes, mixed, idle, handshake,
+    }, null, 2)}\n`,
         { flag: "wx" });
     console.log("PASS: teardown, admission pressure, shared-address clients and recovery over isolated Ethernet");
 } catch (error) {
-    throw new Error(`${error}\n${output}`, { cause: error });
+    throw new Error(`${error}\n${output}${diagnostics}`, { cause: error });
 } finally {
-    if (guest.exitCode === null && guest.signalCode === null) guest.kill("SIGKILL");
+    if (guest?.exitCode === null && guest.signalCode === null) guest.kill("SIGKILL");
     wire?.destroy();
-    fixture.close();
-    await exited.catch(() => {});
+    if (fixture.listening) fixture.close();
+    if (udp) await new Promise(resolve => udp.close(resolve));
+    await exited?.catch(() => {});
 }

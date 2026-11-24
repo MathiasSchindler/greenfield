@@ -53,8 +53,11 @@ Run `build/x86_64/release/docs_server` on a matching Linux host as an unprivileg
 Run `make kernel-run KERNEL_NETWORK=docs`, type `docs` at the guest prompt, then open
 [http://127.0.0.1:18443/](http://127.0.0.1:18443/) in two browser tabs.
 This runs the real server inside the QEMU guest over virtio-net.
-**The guest's journal is RAM-only, and TLS is unavailable.** Use disposable
-documents and keep the port on host loopback. See the [kernel instructions](../kernel/README.md#networking-and-docs)
+**The guest's journal is RAM-only, and the default profile uses HTTP.**
+An [opt-in QEMU profile](../kernel/README.md#experimental-guest-httpswss)
+uses the native Docs TLS implementation to terminate HTTPS and WSS inside
+Greenfield. Use disposable documents and keep the port on host loopback.
+See the [kernel instructions](../kernel/README.md#networking-and-docs)
 for the browser test, port overrides, and restrictions.
 
 ### Storage and launch options on macOS and Linux

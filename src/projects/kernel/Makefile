@@ -15,6 +15,7 @@ KERNEL_CPUS ?= 1
 KERNEL_THREADS ?= 1
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
+KERNEL_DOCS_TLS ?= 0
 KERNEL_AP_READY ?= 0
 KERNEL_TCP_CLOSE_RESERVE ?= 0
 KERNEL_GND_PORT ?= 18084
@@ -34,6 +35,14 @@ endif
 ifeq ($(KERNEL_GND),1)
 ifneq ($(KERNEL_BOOT),multiboot)
 $(error KERNEL_GND=1 requires Multiboot)
+endif
+endif
+ifneq ($(KERNEL_DOCS_TLS),0)
+ifneq ($(KERNEL_DOCS_TLS),1)
+$(error KERNEL_DOCS_TLS must be 0 or 1)
+endif
+ifneq ($(KERNEL_BOOT):$(KERNEL_GND),multiboot:0)
+$(error KERNEL_DOCS_TLS requires the Multiboot Docs profile)
 endif
 endif
 ifeq ($(KERNEL_BOOT),uefi)
@@ -80,6 +89,7 @@ ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS)),/docs-tls)
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
@@ -105,6 +115,10 @@ OBJECTS += $(BUILD)/virtio_blk.o
 KERNEL_FLAGS += -DGREENFIELD_GND
 QEMU_MEMORY := $(KERNEL_GND_RAM)
 endif
+ifeq ($(KERNEL_DOCS_TLS),1)
+OBJECTS += $(BUILD)/virtio_blk.o
+KERNEL_FLAGS += -DGREENFIELD_DOCS_TLS
+endif
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_AP_READY)),-DGREENFIELD_AP_READY)
 BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
 programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)
@@ -117,7 +131,7 @@ CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
 	-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-mno-red-zone -mgeneral-regs-only -Wall -Wextra -Werror -Wconversion \
 	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I. -I$(ROOT)/src/shared
-QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on) -m $(QEMU_MEMORY) \
+QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on)$(if $(filter 1,$(KERNEL_DOCS_TLS)),$(comma)+rdrand) -m $(QEMU_MEMORY) \
 	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CORES),threads=$(KERNEL_THREADS) -nodefaults \
 	-monitor none -nic none -no-reboot \
 	-device isa-debug-exit,iobase=0xf4,iosize=4 $(QEMU_BOOT_ARGS)
@@ -133,7 +147,7 @@ DOCS_COMMON := base memory os_greenfield io_greenfield tcp_greenfield net_greenf
 DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) start arch server websocket doc))
 NET_COMMON := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base os_greenfield arch net_greenfield dns_greenfield tcp_greenfield))
 DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
-	-DGREENFIELD_GUEST -ffunction-sections -fdata-sections -MMD -MP
+	-DGREENFIELD_GUEST $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS) -ffunction-sections -fdata-sections -MMD -MP
 $(BUILD)/guest/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
 GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory os_greenfield io_greenfield tcp_greenfield net_greenfield arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode))
 GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch os_greenfield gnd_ap_worker gnd_reader))
@@ -191,8 +205,26 @@ ifeq ($(KERNEL_BOOT),uefi)
 	@test "$(KERNEL_NETWORK)" = off || { printf '%s\n' 'UEFI bring-up supports only offline boot.' >&2; exit 2; }
 	@test "$(QEMU_DISPLAY)" != curses || { printf '%s\n' 'UEFI GOP needs QEMU_DISPLAY=cocoa for visible output on macOS.' >&2; exit 2; }
 endif
+ifeq ($(KERNEL_DOCS_TLS),1)
+	@test "$(KERNEL_NETWORK)" = docs && test -f "$(KERNEL_DOCS_CREDENTIALS)" || { \
+		printf '%s\n' 'TLS requires KERNEL_NETWORK=docs and KERNEL_DOCS_CREDENTIALS=/path/to/private.raw.' >&2; exit 2; }
+	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" docs-tls \
+		"$(KERNEL_DOCS_PORT)" $(QEMU_BOOT) $(QEMU_ARGS) \
+		-drive "if=none,id=docscreds,format=raw,readonly=on,file=$(KERNEL_DOCS_CREDENTIALS)" \
+		-device virtio-blk-pci,drive=docscreds,disable-modern=on
+else
 	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" "$(KERNEL_NETWORK)" \
 		"$(KERNEL_DOCS_PORT)" $(QEMU_BOOT) $(QEMU_ARGS)
+endif
+
+.PHONY: kernel-docs-tls-check
+ifeq ($(KERNEL_DOCS_TLS),1)
+kernel-docs-tls-check: $(IMAGE)
+	sh tests/docs-tls-check.sh "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+else
+kernel-docs-tls-check:
+	@printf '%s\n' 'This check requires KERNEL_DOCS_TLS=1.' >&2; exit 2
+endif
 
 kernel-check: $(IMAGE)
 ifeq ($(KERNEL_BOOT),uefi)
@@ -213,12 +245,13 @@ kernel-network-check: $(IMAGE)
 
 .PHONY: kernel-churn-check
 kernel-churn-check: $(IMAGE)
-	node tests/network-churn-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+	node tests/network-churn-check.mjs "$(KERNEL_TIMEOUT)" \
+		$(if $(KERNEL_CHURN_EMU),--emu "$(KERNEL_CHURN_EMU)" "$(IMAGE)","$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO))
 
 kernel-docs-check: $(IMAGE)
 	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/docs-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
-kernel-net-check kernel-network-check kernel-docs-check kernel-memory-check:
+kernel-net-check kernel-network-check kernel-docs-check kernel-memory-check kernel-churn-check:
 	@printf '%s\n' 'This check requires KERNEL_BOOT=multiboot.' >&2; exit 2
 endif
 
@@ -245,7 +278,7 @@ $(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drive
 $(BUILD)/kernel.o: drivers/virtio_blk.h
 
 $(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h kernel.h port.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@

@@ -619,7 +619,11 @@ static void tls_receive(Server *s, Client *c) {
     }
     if (q->received < 5 || q->size) return;
     u32 len = 5 + doc_u16(q->rx + 3);
-    if (len > sizeof q->rx) { c->stop = true; s->metrics.tls_rejected++; return; }
+    if (q->rx[1] != 3 || len > sizeof q->rx) {
+        c->stop = true;
+        s->metrics.tls_rejected++;
+        return;
+    }
     if (q->received < len) return;
     usize n = 0;
     int status = tls13_server_record(s->ctx, &q->tls, s->creds, q->rx, len, q->plain, q->tx, &n);
@@ -878,7 +882,11 @@ static void dispatch(Server *s, IoOp *op) {
 }
 
 int tool_main(Ctx *c, int argc, char **argv) {
+#ifdef GREENFIELD_DOCS_TLS
+    static const char usage[] = "usage: docs [PORT] [--batch|--adaptive] [--tls]";
+#else
     static const char usage[] = "usage: docs_server EXISTING_LOG [PORT] [--batch|--adaptive] [--tls CHAIN.der KEY.der]";
+#endif
     if (argc < 2) die(usage);
     Arena *a = arena_create(32 * MiB, 32 * MiB);
     if (!a) die("docs: cannot reserve arena");
@@ -894,12 +902,18 @@ int tool_main(Ctx *c, int argc, char **argv) {
             s->batch_wait = BATCH_NS;
             s->adaptive = text_equal(arg, "--adaptive");
         }
-        else if (text_equal(arg, "--tls") && !chain_path && i + 2 < argc) {
+        else if (text_equal(arg, "--tls") && !chain_path) {
+#ifdef GREENFIELD_DOCS_TLS
+            chain_path = "docs.chain.der";
+            key_path = "docs.key.der";
+#else
 #ifdef GREENFIELD_GUEST
-            die("TLS is not available in the loopback-only RAM-journal guest");
+            die("docs: rebuild with KERNEL_DOCS_TLS=1 to enable guest TLS");
 #endif
+            if (i + 2 >= argc) die(usage);
             chain_path = argv[++i];
             key_path = argv[++i];
+#endif
         }
 #ifdef RT_DEBUG
         else if (text_equal(arg, "--test-disk-full")) s->test_fault = 1;
@@ -915,6 +929,13 @@ int tool_main(Ctx *c, int argc, char **argv) {
     s->journal = new_array(a, u8, LOG_MAX);
     s->io = io_create(a, CLIENTS * 2 + 2);
     if (chain_path) {
+#ifdef GREENFIELD_DOCS_TLS
+        u8 random[32];
+        if (crypto_random_bytes(random, sizeof random)) die("docs: TLS requires a working RDRAND source");
+        crypto_secure_bzero(random, sizeof random);
+        c->scratch[0] = arena_create(MiB, 0);
+        if (!c->scratch[0]) die("docs: cannot reserve TLS scratch memory");
+#endif
         s->creds = new(a, Tls13ServerCredentials);
         s->secure = new_array(a, Secure, CLIENTS);
         u8 *chain = new_array(a, u8, TLS13_CERT_MAX + 1);

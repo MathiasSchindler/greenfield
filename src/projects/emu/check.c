@@ -597,6 +597,19 @@ static void timer_pic(Arena *a) {
     x.ticks++;
     pc_tick(&pc);
     CHECK(pc.pic[0].pending == 1 && x.event_at == USIZE_MAX);
+
+    pc_init(&pc, &x);
+    CHECK(x.out(x.bus, 0x4d1, 1, 0xff) == X86_IO_OK && x.in(x.bus, 0x4d1, 1, &pic) && pic == 0xde);
+    CHECK(x.out(x.bus, 0x21, 1, 0xfb) == X86_IO_OK);
+    CHECK(x.out(x.bus, 0xa1, 1, 0xf7) == X86_IO_OK);
+    pc_irq_line(&pc, IRQ_NET, true);
+    CHECK(x.irq_pending);
+    pc.pic[0].active = 1u << 2;
+    pc.pic[1].active = 1u << (IRQ_NET - 8);
+    CHECK(x.out(x.bus, 0xa0, 1, 0x20) == X86_IO_OK && !x.irq_pending);
+    CHECK(x.out(x.bus, 0x20, 1, 0x20) == X86_IO_OK && x.irq_pending);
+    pc_irq_line(&pc, IRQ_NET, false);
+    CHECK(!x.irq_pending && !pc.pic[1].pending);
 }
 
 static void apic_store(X86 *x, u64 address, u32 value) {

@@ -20,7 +20,7 @@ case "$network" in
         printf 'Run `dhcp` at the guest prompt. Guest outbound traffic is enabled; no ports are forwarded.\n'
         set -- "$@" -netdev user,id=gf -device virtio-net-pci,netdev=gf,disable-modern=on
         ;;
-    docs|gnd)
+    docs|docs-tls|gnd)
         case "$port" in
             ''|0*|*[!0-9]*|??????*)
                 printf 'The forwarded port must be a decimal port in 1..65535.\n' >&2; exit 2 ;;
@@ -28,8 +28,12 @@ case "$network" in
         if [ "$port" -gt 65535 ]; then
             printf 'The forwarded port must be a decimal port in 1..65535.\n' >&2; exit 2
         fi
-        printf 'Run `%s %s` at the guest prompt; open http://127.0.0.1:%s/ on the host.\n' "$network" "$port" "$port"
-        if [ "$network" = docs ]; then printf 'RAM journal only.\n'; fi
+        if [ "$network" = docs-tls ]; then
+            printf 'Run `docs %s --tls &` at the guest prompt; open https://127.0.0.1:%s/ with a client that trusts the certificate.\n' "$port" "$port"
+        else
+            printf 'Run `%s %s` at the guest prompt; open http://127.0.0.1:%s/ on the host.\n' "$network" "$port" "$port"
+        fi
+        if [ "$network" != gnd ]; then printf 'RAM journal only.\n'; fi
         set -- "$@" -netdev "user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:$port" \
             -device virtio-net-pci,netdev=gf,disable-modern=on
         ;;

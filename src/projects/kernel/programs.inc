@@ -9,7 +9,11 @@ PROGRAM(reboot,     tool,    IMAGE_NO_ARGS | IMAGE_SHUTDOWN, "reboot (request a 
 PROGRAM(gnd,        special, IMAGE_NET | IMAGE_BLOCK | IMAGE_BACKGROUND | IMAGE_QUERY_OWNER, "gnd [PORT [--ram] [--ap] [--no-cache]] [&]")
 PROGRAM(gndworker,  special, IMAGE_QUERY_WORKER, "")
 #else
+#ifdef GREENFIELD_DOCS_TLS
+PROGRAM(docs,       special, IMAGE_NET | IMAGE_BACKGROUND | IMAGE_BLOCK, "docs [PORT] [--tls] [&] (serve the built-in documentation)")
+#else
 PROGRAM(docs,       special, IMAGE_NET | IMAGE_BACKGROUND, "docs [&] (serve the built-in documentation)")
+#endif
 #endif
 PROGRAM(ls,         tool,    IMAGE_AP, "ls [-l] (-l shows byte counts)")
 PROGRAM(echo,       tool,    IMAGE_AP, "echo [TEXT ...]")

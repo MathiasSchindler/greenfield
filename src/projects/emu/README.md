@@ -26,6 +26,7 @@ make emu-alpine-apic-check   # Linux I/O APIC serial round trip and TSC-deadline
 make emu-alpine-login-check  # check stock /init, ISO reads, and the stock login prompt
 make emu-alpine-platform-check  # delayed serial login, RTC, huge pages and ACPI shutdown
 make emu-net-check           # real Greenfield PCI virtio-net ARP and HTTP exchange
+make emu-churn-check         # shared isolated TCP churn and recovery fixture over UDP
 make emu-alpine-bench        # Alpine banner latency and phases through ttyS0 setup
 ```
 
@@ -386,6 +387,18 @@ not TCP port forwarding, DHCP, NAT, or a connection to the LAN.
 guest `netprobe` to answer ARP and an HTTP request. Browsers need a
 separate Ethernet-to-host networking backend; the UDP peer is not a
 browser endpoint.
+
+`make emu-churn-check` runs the kernel's
+[isolated TCP fixture](../kernel/README.md#ramped-load-and-recovery)
+against the same guest image used by QEMU. The host peer exchanges raw
+Ethernet over UDP instead of QEMU's framed stream. The fixture enables
+`--net-host-clock`, which sets the PIT/TSC ratio for a roughly 1 GHz
+guest TSC and advances the clock against host monotonic time after the
+first halt. This mode is for single-vCPU Multiboot network guests;
+it lets guest retransmission and
+expiry timers run while waiting for packets. Outside this mode the clock
+remains deterministic. The cascaded PIC also supports the ELCR level
+settings used by the guest's legacy PCI interrupt path.
 
 ### Alpine Linux
 

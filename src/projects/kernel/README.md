@@ -649,6 +649,12 @@ response, and that a connection whose local FIN is unacknowledged can
 still close normally.
 It also runs the forwarded Docs test's three-asset mix at 250 new
 connections/s for a comparison with larger responses.
+`make emu-churn-check` runs the same correctness scenarios via the
+[emulator's UDP backend](../emu/README.md#loopback-pci-networking)
+at 25 and 100 connections/s, with the asset mix at 100. The emulator
+uses an opt-in host-paced clock to exercise guest timers during idle
+waits. Timings and saturation points are diagnostic, not comparable
+capacity figures between engines.
 Set `KERNEL_CHURN_RESULTS` to a new absolute JSON filename to retain the
 results.
 
@@ -669,11 +675,46 @@ current occupancy. The reserve is bounded; a full reserve, slow live
 connections, larger unacknowledged responses, or a full connection table can still
 prevent admission. The default build retains the original policy.
 
-**Use disposable documents only.** Guest Docs is HTTP/WS-only, has no
+**Use disposable documents only.** Guest Docs defaults to HTTP/WS, has no
 authentication, and sync only orders writes to a process-local RAM journal.
 Edits do not survive a server exit or guest restart. Do not expose this port
 to other hosts. Use a fresh browser profile or port after restarting if an
 old tab still has an offline outbox for the same origin.
+
+#### Experimental guest HTTPS/WSS
+
+The opt-in Multiboot Docs profile terminates TLS 1.3 inside the guest using
+the same in-tree TLS code as native Docs. QEMU forwards TCP on host
+loopback; no HTTPS proxy is involved. Run the test with disposable
+credentials and a locally trusted certificate:
+
+```sh
+make kernel-docs-tls-check KERNEL_TIMEOUT=45
+```
+
+For an interactive run, follow the
+[Docs certificate format and generation instructions](../docs/todo.md#try-https-locally)
+and store the resulting raw image in a private directory outside the
+repository. From the repository root, substituting your private paths:
+
+```sh
+node src/projects/kernel/tests/docs-tls-disk.mjs CHAIN.der KEY.der /private/path/docs-tls.raw
+make kernel-run KERNEL_DOCS_TLS=1 KERNEL_NETWORK=docs \
+  KERNEL_DOCS_CREDENTIALS=/private/path/docs-tls.raw
+```
+
+Run `docs --tls &` in the guest, or `docs PORT --tls &` if you changed the
+forwarded port. Use a client that trusts the certificate and verifies
+`127.0.0.1`. The credential image contains a plaintext private key, is
+created with owner-only permissions, and is attached as a read-only
+virtio-blk device. It is not embedded in the kernel. TLS startup fails
+without readable credentials or working RDRAND; there is no plaintext
+fallback for `docs --tls`. QEMU is part of the trust boundary.
+
+This profile does not add authentication, durable guest storage, or a
+physical NIC driver. It is a QEMU loopback development profile, not a
+public deployment configuration. Treat snapshots and dumps of the
+running guest as sensitive too.
 
 ## Read-only GND guest
 

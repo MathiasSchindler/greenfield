@@ -239,6 +239,10 @@ static u8 pic_ready(const Pic *pic) {
 
 static void refresh_irq(Pc *pc) {
     Pic *master = &pc->pic[0], *slave = &pc->pic[1];
+    for (u32 i = 0; i < 2; i++) {
+        u8 level = pc->elcr[i], lines = (u8)(pc->io_lines >> (8 * i));
+        pc->pic[i].pending = (pc->pic[i].pending & (u8)~level) | (lines & level);
+    }
     if (pic_ready(slave)) master->pending |= 1u << 2;
     else master->pending &= (u8)~(1u << 2);
     pc->cpu->irq_pending = pic_ready(master) != 0;
@@ -303,8 +307,9 @@ void pc_irq_line(Pc *pc, u32 irq, bool asserted) {
     if (asserted) pc->io_lines |= pin;
     else pc->io_lines &= ~pin;
     if (asserted) ioapic_raise(pc, irq, rising);
-    if (rising && irq < 16 && irq != 2) {
-        pc->pic[irq >> 3].pending |= (u8)(1u << (irq & 7));
+    if (irq < 16 && irq != 2) {
+        u8 line = (u8)(1u << (irq & 7));
+        if (rising && !(pc->elcr[irq >> 3] & line)) pc->pic[irq >> 3].pending |= line;
         refresh_irq(pc);
     }
 }
@@ -507,6 +512,11 @@ static X86Io pc_write(void *bus, u16 port, u32 width, u32 value) {
         refresh_irq(pc);
         return X86_IO_OK;
     }
+    if (port == 0x4d0 || port == 0x4d1) {
+        pc->elcr[port & 1] = (u8)value & (port & 1 ? 0xde : 0xf8);
+        refresh_irq(pc);
+        return X86_IO_OK;
+    }
     if (port == 0x43 && (value >> 6) == 2) return pit2_control(pc, (u8)value) ? X86_IO_OK : X86_IO_MISSING;
     if (port == 0x42) return pit2_write(pc, (u8)value) ? X86_IO_OK : X86_IO_MISSING;
     if (port == 0x40 || port == 0x43) return pit_write(pc, port, (u8)value) ? X86_IO_OK : X86_IO_MISSING;
@@ -551,6 +561,7 @@ static bool pc_read(void *bus, u16 port, u32 width, u32 *value) {
         *value = p->read_active ? p->active : p->pending;
     } else if (port == 0x21) *value = pc->pic[0].mask;
     else if (port == 0xa1) *value = pc->pic[1].mask;
+    else if (port == 0x4d0 || port == 0x4d1) *value = pc->elcr[port & 1];
     else if (port == 0x87) *value = 0xff; // No legacy ISA DMA controller.
     else if (port == 0x42) *value = pit2_read(pc);
     else if (port == 0x61) *value = pc->pit2.port61 |

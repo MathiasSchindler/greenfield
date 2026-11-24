@@ -6,7 +6,7 @@
 #include "drivers/rtl8168.h"
 #include "scheduler.h"
 #include "query.h"
-#ifdef GREENFIELD_GND
+#if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
 #include "drivers/virtio_blk.h"
 #endif
 #include "elf.h"
@@ -284,7 +284,7 @@ static u8 pci_driver(const BootPciInfo *dev) {
 #endif
     if (!dev->bus && !dev->function) {
         if (dev->slot == virtio_net_slot()) return BOOT_PCI_VIRTIO_NET;
-#ifdef GREENFIELD_GND
+#if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
         if (dev->slot == virtio_blk_slot()) return BOOT_PCI_VIRTIO_BLOCK;
 #endif
     }
@@ -980,7 +980,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_QUERY_CLOSE:
         frame->rax = (u64)query_call(current, frame->rax, arg, len);
         return frame;
-#ifdef GREENFIELD_GND
+#if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
     case BOOT_BLOCK_SIZE:
         if (!current->may_block || arg || len) break;
         frame->rax = (u64)virtio_blk_size();

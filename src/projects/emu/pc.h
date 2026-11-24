@@ -73,7 +73,7 @@ typedef struct Pc {
     VirtioNet net;
     u64 redirection[IOAPIC_PINS];
     u32 io_lines, io_remote, io_index, io_id;
-    u8 io_vector[IOAPIC_PINS], io_target[IOAPIC_PINS];
+    u8 io_vector[IOAPIC_PINS], io_target[IOAPIC_PINS], elcr[2];
     const char *serial_mark;
     usize mark_size, output_size;
     char output_tail[SERIAL_MARK_MAX];
