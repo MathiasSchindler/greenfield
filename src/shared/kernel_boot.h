@@ -49,6 +49,7 @@
 #define BOOT_REBOOT 44
 #define BOOT_NET_INFO 45
 #define BOOT_SCHED_SAMPLE 46
+#define BOOT_RTL8168_INFO 47
 
 #ifndef __ASSEMBLER__
 #include "base.h"

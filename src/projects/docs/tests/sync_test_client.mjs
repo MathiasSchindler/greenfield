@@ -64,7 +64,7 @@ export async function launch(binary, log, args = []) {
     }
 }
 
-async function connect(origin, cursor = 0, sockets) {
+export async function connect(origin, cursor = 0, sockets) {
     const ws = new WebSocket(`${origin.replace(/^http/, "ws")}/sync`, { headers: { Origin: origin } });
     ws.binaryType = "arraybuffer";
     sockets.add(ws);

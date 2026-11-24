@@ -3,7 +3,7 @@
 #include "process.h"
 #include "vm.h"
 #include "elf.h"
-#include "virtio_net.h"
+#include "drivers/virtio_net.h"
 #include "port.h"
 #include "kernel_boot.h"
 

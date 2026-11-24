@@ -19,6 +19,7 @@ PROGRAM(rm,         tool,    IMAGE_INPUT, "rm [-i] FILE ... (-i confirms each re
 PROGRAM(cp,         tool,    IMAGE_AP, "cp SRC DST (copy or replace a RAM file)")
 PROGRAM(edit,       tool,    IMAGE_INPUT, "edit FILE (enter text, then .save or .quit)\nExample: edit note")
 PROGRAM(lspci,      tool,    0, "lspci (show PCI functions and claimed drivers)")
+PROGRAM(rtl8168,    tool,    0, "rtl8168 (read-only diagnostics for Realtek 10ec:8168)")
 PROGRAM(lsusb,      tool,    0, "lsusb (show the configured USB boot keyboard)")
 PROGRAM(meminfo,    tool,    0, "meminfo (show memory tracked by Greenfield)")
 PROGRAM(cpuinfo,    tool,    0, "cpuinfo (show CPU identity and topology)")

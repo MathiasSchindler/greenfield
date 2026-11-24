@@ -80,7 +80,7 @@ configuration-space range (MCFG). The kernel maps one segment-zero PCIe
 ECAM range and uses [PCI configuration access](../../src/projects/kernel/pci.c)
 to find xHCI. Before enabling the tested controller's bus mastering, it
 checks the device's memory BAR and the alignment and extent of its static
-DMA buffers. This is not IOMMU isolation. The [USB driver](../../src/projects/kernel/xhci.c)
+DMA buffers. This is not IOMMU isolation. The [USB driver](../../src/projects/kernel/drivers/xhci.c)
 supports the QEMU xHCI controller and one directly attached HID boot
 keyboard. A completion interrupt wakes a shell waiting for input; COM1
 serial input is also available in QEMU. The UEFI profile reports ACPI
@@ -301,7 +301,7 @@ backend for the journal. There is no implied equivalence between a guest
 ### Network configuration and packet path
 
 The tested network device is a QEMU transitional virtio-net PCI NIC,
-with split virtqueues. The [kernel driver](../../src/projects/kernel/virtio_net.c)
+with split virtqueues. The [kernel driver](../../src/projects/kernel/drivers/virtio_net.c)
 owns descriptors, notification registers, and memory used directly by the
 device. Guest programs authorized by the boot catalog can send and
 receive Ethernet frames, not program PCI registers or supply device

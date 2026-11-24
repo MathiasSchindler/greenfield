@@ -45,7 +45,7 @@ const exitTranscript = [
     ...boot,
     prompt + "help",
     "commands: help, ls, echo, cat, touch, rm, cp, edit, probe, shutdown, reboot, exit",
-    "hardware: lspci, lsusb, meminfo, cpuinfo, dmesg, uptime",
+    "hardware: lspci, rtl8168, lsusb, meminfo, cpuinfo, dmesg, uptime",
     "network: netinfo, dhcp, dig, ping, traceroute, netcat",
     "scheduler: cpuburn [ms] &, docs &, jobs, wait [JOB_ID], time COMMAND",
     "editing: clear the screen with clear; Tab completes; Up/Down recall; Ctrl+R searches",
@@ -185,7 +185,7 @@ await check(["meminfo\n", "probe fault\n", "meminfo\n", "probe\n", "probe invali
 await check(jobTable.map(([line]) => line + "\n"), [
     ...boot, ...jobTable.flatMap(([line, ...output]) => [prompt + line, ...output]),
 ]);
-await check(["lspci\n", "lsusb\n", "meminfo\n", "cpuinfo\n", "lspci extra\n", "exit\n"], output => {
+await check(["lspci\n", "lsusb\n", "meminfo\n", "cpuinfo\n", "lspci extra\n", "rtl8168\n", "exit\n"], output => {
     assert.match(output, /^00:00\.0 8086:29c0 class=060000 rev=[0-9a-f]{2} driver=unclaimed$/m);
     assert.match(output, /^lsusb: no USB devices enumerated by Greenfield$/m);
     assert.match(output, /^MemTotal: [1-9]\d* KiB$/m);
@@ -198,6 +198,7 @@ await check(["lspci\n", "lsusb\n", "meminfo\n", "cpuinfo\n", "lspci extra\n", "e
     assert(output.includes(`\nOnline APIC IDs: ${Array.from({length: Number(cpus)}, (_, i) => i).join(" ")}\n`));
     assert(!output.includes("Firmware CPUs:"));
     assert.match(output, /^usage: lspci$/m);
+    assert.match(output, /^greenfield> rtl8168\nrtl8168: no Realtek 10ec:8168 Ethernet controller found\nexit status 1$/m);
     assert.match(output, /all allocated pages reclaimed/);
 });
 if (secondary > 4) {

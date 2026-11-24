@@ -398,7 +398,7 @@ static void show_help(const char *name) {
         return;
     }
     BOOT_PRINT("commands: help, ls, echo, cat, touch, rm, cp, edit, probe, shutdown, reboot, exit\n");
-    BOOT_PRINT("hardware: lspci, lsusb, meminfo, cpuinfo, dmesg, uptime\n");
+    BOOT_PRINT("hardware: lspci, rtl8168, lsusb, meminfo, cpuinfo, dmesg, uptime\n");
     BOOT_PRINT("network: netinfo, dhcp, dig, ping, traceroute, netcat\n");
 #ifdef GREENFIELD_GND
     BOOT_PRINT("scheduler: cpuburn [ms] &, gnd PORT &, jobs, wait [JOB_ID], time COMMAND\n");

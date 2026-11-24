@@ -783,6 +783,9 @@ void tcp_close(u64 handle) {
 }
 
 TcpMetrics tcp_metrics(void) {
+    u64 slots = 0;
+    for (usize i = 0; i < CONNECTIONS; i++) slots += connections[i].state != FREE;
     return (TcpMetrics){sizeof pool, buffers_peak, fast_retransmits, timeout_retransmits,
-                        reordered_bytes, bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks};
+                        reordered_bytes, bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks,
+                        slots, buffers_used};
 }

@@ -181,6 +181,7 @@ The shell also has four built-in userland programs for inspecting the machine:
 | Command | Reports |
 | --- | --- |
 | `lspci` | PCI address, vendor/device IDs, class, revision, and the Greenfield driver that claimed the function, if any. It uses ECAM on UEFI and scans legacy PCI configuration space on Multiboot. |
+| `rtl8168` | Read-only PCI and, on supported UEFI hardware, register diagnostics for the Realtek Ethernet controller. It does not claim or configure the device. |
 | `lsusb` | The PCI controller → root port → any hub ports → configured boot keyboard path, with descriptor IDs, speed, and interface codes. It does not list unconfigured devices or support hotplug. |
 | `meminfo` | Total, free, and used physical memory tracked by Greenfield's allocator, and the tracked portion above 4 GiB. This is not the installed DIMM capacity. |
 | `cpuinfo` | CPUID identity and address widths, CPUs brought online by Greenfield, and the firmware CPU count when available. |
@@ -289,8 +290,36 @@ The file utilities are separate ELF programs under
 - [scheduler.c](scheduler.c) contains the boot CPU's runnable queue and
   per-task wait state.
 - [net.c](net.c) owns network syscalls, receive routing, and endpoint
-  queues. [virtio_net.c](virtio_net.c) handles the device and DMA rings;
+  queues. [drivers/](drivers/) contains device-specific code, including
+  [virtio-net](drivers/virtio_net.c), [virtio-blk](drivers/virtio_blk.c),
+  [xHCI](drivers/xhci.c), and [RTL8168 diagnostics](drivers/rtl8168.c).
   TCP remains in guest userspace.
+
+### Realtek Ethernet bring-up
+
+Boot the UEFI image on the Lenovo (use the usual
+`KERNEL_UEFI_LENOVO_XHCI=1` build option for its USB keyboard), then run
+`lspci` and `rtl8168`. The Linux inventory for this machine identifies
+`10ec:8168` revision `15`, subsystem `17aa:3728`, and chip XID `541`.
+
+The command reports PCI command/status, the subsystem, power state, raw
+BAR dwords, and MSI/MSI-X/PCIe capability offsets (`00` means absent or
+not found). On UEFI it adds a live read of `TxConfig` from the assigned
+64-bit memory BAR2 if the layout matches, memory decode is already on,
+the function is confirmed in D0, and BAR2 is a page-aligned address below
+4 GiB that does not overlap tracked RAM or PCI ECAM. Only XID `541`
+allows the additional MAC, `ChipCmd`, and `PHYstatus` reads. The link
+indicator reflects the current PHY status; a down link does not prove a
+fault because the diagnostic does not bring up the PHY. You can compare
+the report with the cable unplugged and plugged in.
+
+Greenfield does not resize BARs, enable decoding or bus mastering, reset
+the NIC, write MAC/PHY registers, load firmware, set up interrupts, or
+start DMA. A PCI-only report or a skipped-register reason is useful
+bring-up data. `make kernel-rtl8168-check` exercises the register decode
+and skip paths with fixtures; QEMU's RTL8139 is a different chip.
+The register offsets and XID encoding can be cross-checked against the
+[Linux r8169 driver](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/realtek/r8169_main.c).
 
 ## Boot and program loading
 
@@ -538,6 +567,47 @@ without editors. It reports graceful closes and the request stage of
 each connection reset. For one trial per image, `KERNEL_NETWORK_TRACE`
 can name a file prefix for guest NIC packet captures. These captures
 cover the guest side of QEMU forwarding, not the host socket.
+
+#### Ramped load and recovery
+
+The host-side load check boots disposable, loopback-only QEMU guests. From
+the repository root:
+
+```sh
+make kernel
+node src/projects/kernel/tests/network-load-check.mjs docs build/kernel/x86_64/kernel.bin
+make kernel KERNEL_GND=1
+KERNEL_LOAD_GND_RAM=1 node src/projects/kernel/tests/network-load-check.mjs \
+  gnd build/kernel/x86_64/gnd/kernel.bin build/gnd/gnd-compact.gnd
+```
+
+The GND profile expects the full compact snapshot, stages it read-only,
+and disables the response cache. Omit `KERNEL_LOAD_GND_RAM=1` to load only
+the index into RAM. Each connection mode gets a fresh guest, but all ramp
+and recovery steps for that mode run without restarting it.
+
+- Set `KERNEL_LOAD_MODE=keepalive|close|both`, `KERNEL_LOAD_RATES` (default
+  `250,1000,3000,6000,10000` requests/s), and `KERNEL_LOAD_STAGE_MS`
+  (default `1000`). The host caps in-flight requests and reports offers
+  it did not send separately from socket errors. Latency starts at the
+  scheduled offer; `serviceP99Ms` starts at actual submission.
+- A separate healthy keep-alive client runs during each ramp step and
+  during the fixed fault mix: a paused reader, an incomplete header, a
+  complete request sent slowly, a truncated request, and invalid HTTP
+  version/header cases. Docs also verifies exact edit delivery and replay.
+  A paused host reader is not evidence that the guest saw a zero window.
+- Set `KERNEL_LOAD_P99_MS` (default `20`) to choose the latency budget.
+  Recovery requires all low-rate requests to succeed within that budget
+  and TCP slot and payload-buffer occupancy to return near their initial
+  counts. An overload plateau that misses the budget is an observation,
+  not itself a test failure. A baseline miss, incorrect successful
+  responses, fault-isolation failures, and failure to recover are test
+  failures. Set `KERNEL_LOAD_RESULTS` to a new absolute JSON filename to
+  retain the samples even when a check fails.
+
+These are short host/QEMU user-network runs, not TCP conformance or
+native NIC capacity tests. Use the isolated Ethernet fixture above to
+attribute failures to the guest TCP path rather than QEMU forwarding.
 
 **Use disposable documents only.** Guest Docs is HTTP/WS-only, has no
 authentication, and sync only orders writes to a process-local RAM journal.

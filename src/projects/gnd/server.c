@@ -283,6 +283,8 @@ static u32 response(const Server *s, Client *c, Writer *out, Arena *a, u32 *mime
         TcpMetrics tcp = tcp_metrics();
         append(out, STR(",\"tcpPayloadFull\":")); number(out, tcp.payload_full);
         append(out, STR(",\"tcpBacklogFull\":")); number(out, tcp.backlog_full);
+        append(out, STR(",\"tcpConnectionSlots\":")); number(out, tcp.connection_slots);
+        append(out, STR(",\"tcpBuffersUsed\":")); number(out, tcp.buffers_used);
         append(out, STR(",\"blockReads\":")); number(out, index_block_reads(idx));
         append(out, STR(",\"blockCacheHits\":")); number(out, index_cache_hits(idx));
         append(out, STR(",\"residentSnapshotBytes\":"));

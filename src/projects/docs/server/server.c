@@ -273,6 +273,8 @@ static void net_health(Client *c) {
     out_u64(&out, tcp.pool_bytes);
 #define METRIC(name, value) do { out_text(&out, ",\"" #name "\":"); out_u64(&out, (value)); } while (0)
     METRIC(pool_peak, tcp.pool_peak);
+    METRIC(connection_slots, tcp.connection_slots);
+    METRIC(buffers_used, tcp.buffers_used);
     METRIC(fast_retransmits, tcp.fast_retransmits);
     METRIC(timeout_retransmits, tcp.timeout_retransmits);
     METRIC(reordered_bytes, tcp.reordered_bytes);

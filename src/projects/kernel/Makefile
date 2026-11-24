@@ -75,7 +75,7 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
-OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o process.o scheduler.o query.o elf.o ramfs.o pci.o virtio_net.o images.o)
+OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o process.o scheduler.o query.o elf.o ramfs.o pci.o virtio_net.o rtl8168.o images.o)
 ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
@@ -108,7 +108,7 @@ TARGET := --target=x86_64-unknown-none-elf -march=x86-64
 CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
 	-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-mno-red-zone -mgeneral-regs-only -Wall -Wextra -Werror -Wconversion \
-	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I$(ROOT)/src/shared
+	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I. -I$(ROOT)/src/shared
 QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on) -m $(QEMU_MEMORY) \
 	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CORES),threads=$(KERNEL_THREADS) -nodefaults \
 	-monitor none -nic none -no-reboot \
@@ -136,7 +136,7 @@ ifeq ($(KERNEL_BOOT),multiboot)
 conformance-source: $(DOCS_ASSETS) $(BUILD)/gnd_unicode.h $(BUILD)/gnd_style.h
 endif
 conformance-source:
-	$(call conformance_scan,$(abspath $(wildcard *.c *.S tests/*.c tests/*.S)),$(CFLAGS) $(KERNEL_FLAGS))
+	$(call conformance_scan,$(abspath $(wildcard *.c *.S drivers/*.c tests/*.c tests/*.S)),$(CFLAGS) $(KERNEL_FLAGS))
 ifeq ($(KERNEL_BOOT),multiboot)
 	$(call conformance_scan,$(abspath $(wildcard $(ROOT)/src/userland/*/*.c $(ROOT)/src/system/init/*.c $(SHARED)/*_greenfield.c $(DOCS)/server/*.c $(GND)/*.c)),$(DOCS_FLAGS) -I$(DOCS)/core -I$(dir $(DOCS_ASSETS)) -I$(BUILD))
 	$(call conformance_scan,$(abspath $(SHARED)/arch_x86_64.S),$(TARGET) -DGREENFIELD_GUEST)
@@ -226,15 +226,15 @@ $(BUILD)/entry.o: cpu_offsets.h
 
 KERNEL_PRIVATE_HEADERS := kernel.h net.h vm.h process.h scheduler.h query.h cpu.h cpu_offsets.h elf.h $(SHARED)/base.h $(BOOT_HEADER) $(if $(KERNEL_FLAGS),$(SHARED)/uefi_boot.h)
 
-$(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h virtio_net.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h xhci.h $(SHARED)/uefi_boot.h) | $(BUILD)
+$(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/rtl8168_info.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h drivers/xhci.h $(SHARED)/uefi_boot.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/kernel.o: virtio_blk.h
+$(BUILD)/kernel.o: drivers/virtio_blk.h
 
-$(BUILD)/virtio_blk.o: virtio_blk.c virtio_blk.h kernel.h port.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h kernel.h port.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) virtio_net.h port.h Makefile | $(BUILD)
+$(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/vm.o: vm.c $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makefile | $(BUILD)
@@ -243,7 +243,7 @@ $(BUILD)/vm.o: vm.c $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makef
 $(BUILD)/process.o: process.c $(KERNEL_PRIVATE_HEADERS) boot_image.h ramfs.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/scheduler.o: scheduler.c $(KERNEL_PRIVATE_HEADERS) virtio_net.h port.h Makefile | $(BUILD)
+$(BUILD)/scheduler.o: scheduler.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/query.o: query.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
@@ -258,11 +258,23 @@ $(BUILD)/framebuffer.o: framebuffer.c framebuffer.h $(SHARED)/base.h Makefile | 
 $(BUILD)/pci.o: pci.c pci.h port.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/xhci.o: xhci.c xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/virtio_net.o: virtio_net.c virtio_net.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+$(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_NET_TX_FAULT)),-DNET_TX_FAULT_TEST) -c $< -o $@
+
+$(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h pci.h $(SHARED)/rtl8168_info.h $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+.PHONY: kernel-rtl8168-check
+kernel-rtl8168-check: $(BUILD)/rtl8168-check
+	$(BUILD)/rtl8168-check
+	@echo 'PASS: RTL8168H PCI preflight and read-only register snapshot'
+
+$(BUILD)/rtl8168-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h pci.h $(SHARED)/rtl8168_info.h $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -I. -I$(SHARED) \
+		tests/rtl8168-check.c drivers/rtl8168.c -o $@
 
 $(BUILD)/ramfs.o: ramfs.c ramfs.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -292,6 +304,8 @@ $(BUILD)/probe.user.o: $(ROOT)/src/userland/commands.h
 
 $(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/rtl8168.user.o: $(SHARED)/rtl8168_info.h
 
 $(BUILD)/%.user.elf: $(BUILD)/%.user.o user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined -z max-page-size=4096 -T user.ld $< -o $@

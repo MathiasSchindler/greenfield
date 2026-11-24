@@ -227,6 +227,7 @@ async function checkShell(command) {
     };
     assert.equal(await shell("lspci"), inventory.map(match => match[0].slice("kernel: PCI ".length) +
         ` driver=${match[4] === "1b36" && match[5] === "000d" ? "xhci" : "unclaimed"}`).join("\n"));
+    assert.equal(await shell("rtl8168"), "rtl8168: no Realtek 10ec:8168 Ethernet controller found\nexit status 1");
     const usb = await shell("lsusb");
     const controller = inventory.find(match => match[4] === "1b36" && match[5] === "000d");
     const route = hub === "1" ? "6 -> hub port 2 -> hub port 3" : hub === "empty" ? "7" : "6";

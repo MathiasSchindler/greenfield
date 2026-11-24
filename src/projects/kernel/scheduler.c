@@ -4,7 +4,7 @@
 #include "port.h"
 #include "process.h"
 #include "query.h"
-#include "virtio_net.h"
+#include "drivers/virtio_net.h"
 
 enum { QUANTUM_TICKS = 5000000, TASKS = BOOT_BACKGROUND_MAX + 1 };
 typedef enum TaskState {

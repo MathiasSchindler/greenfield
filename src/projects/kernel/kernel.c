@@ -2,11 +2,12 @@
 #include "process.h"
 #include "vm.h"
 #include "net.h"
-#include "virtio_net.h"
+#include "drivers/virtio_net.h"
+#include "drivers/rtl8168.h"
 #include "scheduler.h"
 #include "query.h"
 #ifdef GREENFIELD_GND
-#include "virtio_blk.h"
+#include "drivers/virtio_blk.h"
 #endif
 #include "elf.h"
 #include "ramfs.h"
@@ -16,7 +17,7 @@
 #ifdef GREENFIELD_UEFI
 #include "acpi.h"
 #include "framebuffer.h"
-#include "xhci.h"
+#include "drivers/xhci.h"
 extern void xhci_entry(void);
 #endif
 
@@ -40,9 +41,12 @@ enum { FB_PAGES = UEFI_GOP_APERTURE / PAGE };
 #define FB_VIRTUAL (1ull << 39)
 #define XHCI_VIRTUAL (2ull << 39)
 #define ECAM_VIRTUAL (3ull << 39)
+enum { RTL8168_PD_SLOT = 256 * MiB / LARGE_PAGE };
+#define RTL8168_VIRTUAL (ECAM_VIRTUAL + RTL8168_PD_SLOT * LARGE_PAGE)
 static _Alignas(PAGE) u64 fb_pdpt[512], fb_pd[512], fb_pt[FB_PAGES];
 static _Alignas(PAGE) u64 usb_pdpt[512], usb_pd[512], usb_pt[512];
 static _Alignas(PAGE) u64 ecam_pdpt[512], ecam_pd[512], ecam_edge[2][512];
+static _Alignas(PAGE) u64 rtl8168_pt[512];
 static AcpiInfo uefi_devices;
 static PciDevice uefi_xhci;
 static bool efi_booted, serial_present, efi_qemu;
@@ -57,6 +61,8 @@ static _Alignas(CACHE_LINE) Cpu ap_cpus[BOOT_MAX_CPUS - 1];
 static u32 secondary_count, next_secondary;
 static usize ap_trampoline;
 static BootPciInfo pci_inventory[256];
+static PciDevice rtl8168_pci;
+static bool rtl8168_ambiguous;
 static usize pci_count;
 static bool pci_scanned, pci_truncated;
 static u64 boot_tsc_start, uptime_scale;
@@ -248,6 +254,10 @@ _Noreturn void panic(const char *message) {
 }
 
 static void save_pci(const PciDevice *dev) {
+    if (rtl8168_matches(dev)) {
+        if (rtl8168_pci.vendor) rtl8168_ambiguous = true;
+        else rtl8168_pci = *dev;
+    }
     if (pci_count == sizeof pci_inventory / sizeof pci_inventory[0]) {
         pci_truncated = true;
         return;
@@ -393,6 +403,7 @@ static void uefi_pci_init(const PciEcam *range) {
     const u64 flags = PTE_WRITE | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
     vm_set_kernel_slot(3, (u64)ecam_pdpt | PTE_WRITE | PTE_PRESENT);
     ecam_pdpt[0] = (u64)ecam_pd | PTE_WRITE | PTE_PRESENT;
+    ecam_pd[RTL8168_PD_SLOT] = (u64)rtl8168_pt | PTE_PRESENT;
     u32 edge = 0;
     for (usize off = first / LARGE_PAGE * LARGE_PAGE; off < end; off += LARGE_PAGE) {
         u64 physical = range->base + off;
@@ -416,6 +427,24 @@ static void uefi_pci_init(const PciEcam *range) {
     console_byte('\n');
     pci_enumerate((volatile u8 *)ECAM_VIRTUAL, range, report_pci);
     pci_scanned = true;
+}
+
+static void uefi_rtl8168_read(BootRtl8168Info *info) {
+    if (info->state != BOOT_RTL8168_PCI_ONLY) return;
+    const PciEcam *range = &uefi_devices.ecam;
+    u64 first = range->base + ((u64)range->first_bus << 20);
+    u64 end = range->base + (((u64)range->last_bus + 1) << 20);
+    u64 bar = info->bar2;
+    if (bar >= (1ull << 32) || !vm_mmio_range(bar, PAGE) || (bar >= first && bar < end)) {
+        info->state = BOOT_RTL8168_BAD_BAR;
+        return;
+    }
+    // This aperture is only used on the boot CPU, with interrupts disabled.
+    rtl8168_pt[0] = bar | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
+    __asm__ volatile("invlpg (%0)" :: "r"(RTL8168_VIRTUAL) : "memory");
+    rtl8168_read_registers((const volatile u8 *)RTL8168_VIRTUAL, info);
+    rtl8168_pt[0] = 0;
+    __asm__ volatile("invlpg (%0)" :: "r"(RTL8168_VIRTUAL) : "memory");
 }
 
 static void uefi_map_usb(u64 address, usize size, bool write) {
@@ -1093,6 +1122,22 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         }
 #endif
         return frame;
+    case BOOT_RTL8168_INFO: {
+        if (cpu != &boot_cpu || len != sizeof(BootRtl8168Info) || arg % _Alignof(BootRtl8168Info) ||
+            !user_range(&current->vm, arg, len, true)) break;
+        scan_pci();
+        if (!rtl8168_pci.vendor) frame->rax = (u64)BOOT_NOT_FOUND;
+        else if (rtl8168_ambiguous) frame->rax = (u64)BOOT_NO_SPACE;
+        else {
+            BootRtl8168Info *info = (BootRtl8168Info *)arg;
+            rtl8168_read_pci(&rtl8168_pci, info);
+#ifdef GREENFIELD_UEFI
+            uefi_rtl8168_read(info);
+#endif
+            frame->rax = 0;
+        }
+        return frame;
+    }
     case BOOT_MEM_INFO:
         if (cpu != &boot_cpu || len != sizeof(BootMemInfo) || arg % _Alignof(BootMemInfo) ||
             !user_range(&current->vm, arg, len, true)) break;
