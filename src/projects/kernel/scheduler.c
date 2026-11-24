@@ -7,9 +7,11 @@
 #include "drivers/virtio_net.h"
 
 enum { QUANTUM_TICKS = 5000000, TASKS = BOOT_BACKGROUND_MAX + 1 };
+_Static_assert(BOOT_PROC_MAX >= BOOT_BACKGROUND_MAX + BOOT_DEPTH + BOOT_MAX_CPUS,
+               "process snapshot capacity");
 typedef enum TaskState {
     TASK_FREE, TASK_RUNNING, TASK_READY, TASK_CONSOLE, TASK_NET,
-    TASK_WAIT_JOB, TASK_WAIT_AP, TASK_QUERY, TASK_REMOTE, TASK_DONE
+    TASK_WAIT_JOB, TASK_WAIT_AP, TASK_QUERY, TASK_SLEEP, TASK_REMOTE, TASK_DONE
 } TaskState;
 
 typedef struct Task {
@@ -20,6 +22,7 @@ typedef struct Task {
     u32 id, status, preemptions, wait_id;
     u64 deadline;
     BootSchedResult bench;
+    BootProcess finished;
 #ifdef GREENFIELD_AP_READY
     bool ap_pending;
 #endif
@@ -30,15 +33,29 @@ static Task tasks[TASKS] = {[0] = {.state = TASK_RUNNING}};
 static Space background[BOOT_BACKGROUND_MAX];
 static u8 runnable[TASKS];
 static u32 head, count, running, next_id;
+static u32 jobs_used, jobs_peak;
+static u64 job_full;
 static BootSchedResult samples[BOOT_BACKGROUND_MAX];
 
 static void quantum(bool enable) {
     *lapic_reg(0x380) = enable ? QUANTUM_TICKS : 0;
 }
 
-static void enqueue(u32 slot) {
-    if (count == TASKS || tasks[slot].state == TASK_READY) panic("invalid runnable queue insertion");
-    tasks[slot].state = TASK_READY;
+static void save_exit(Task *task, u32 status, u32 cpu) {
+    process_report(&task->finished, task->space, 0, cpu, BOOT_PROC_DONE);
+    task->finished.private_kib = task->finished.reserved_kib = task->finished.shared_kib = 0;
+    task->finished.job = task->id;
+    task->finished.status = status;
+    task->finished.preemptions = task->preemptions;
+}
+
+static void enqueue(u32 slot, u64 now) {
+    Task *task = &tasks[slot];
+    if (count == TASKS || task->state == TASK_READY) panic("invalid runnable queue insertion");
+    if (task->state != TASK_FREE && task->state != TASK_RUNNING)
+        process_wait_end(task->space, false, now);
+    task->space->wait_started = now;
+    task->state = TASK_READY;
     runnable[(head + count++) % TASKS] = (u8)slot;
 }
 
@@ -47,7 +64,7 @@ static bool needs_quantum(void) {
     for (u32 slot = 0; slot < TASKS; slot++) {
         TaskState state = tasks[slot].state;
         if (state == TASK_CONSOLE || state == TASK_NET || state == TASK_WAIT_AP ||
-            state == TASK_WAIT_JOB || state == TASK_QUERY) return true;
+            state == TASK_WAIT_JOB || state == TASK_QUERY || state == TASK_SLEEP) return true;
     }
     return false;
 }
@@ -77,6 +94,7 @@ static void clear_task(Task *task) {
 static u32 reap(Task *job) {
     u32 status = job->status;
     clear_task(job);
+    jobs_used--;
     return status;
 }
 
@@ -87,6 +105,7 @@ static void net_finish_wait(void) {
 }
 
 static void run_remote(Task *job, Cpu *cpu) {
+    if (job->state == TASK_READY) process_wait_end(job->space, true, clock_ns());
     if (job->bench.id) job->bench.assigned = boot_tsc();
     job->worker = cpu;
     job->state = TASK_REMOTE;
@@ -128,9 +147,10 @@ static void collect_workers(void) {
             space_destroy(task->ap_child);
             task->ap_child = 0;
             task->saved.rax = status;
-            enqueue(slot);
+            enqueue(slot, clock_ns());
         } else {
             save_sample(task, status, cpu);
+            save_exit(task, status, cpu);
             space_destroy(task->space);
             task->status = status;
             task->state = TASK_DONE;
@@ -186,8 +206,10 @@ static IdleWait service_waiters(bool idle) {
             task->saved.rax = reap(job);
         } else if (task->state == TASK_QUERY) {
             if (!query_ready(task->space, task->wait_id)) continue;
+        } else if (task->state == TASK_SLEEP) {
+            if (now < task->deadline) { earlier(&wait, task->deadline); continue; }
         } else continue;
-        enqueue(slot);
+        enqueue(slot, clock_ns());
     }
     return wait;
 }
@@ -225,12 +247,14 @@ static SysFrame *dispatch(Cpu *cpu) {
     head = (head + 1) % TASKS;
     count--;
     Task *task = &tasks[running];
+    process_wait_end(task->space, true, clock_ns());
     task->state = TASK_RUNNING;
 #ifdef GREENFIELD_AP_READY
     task->ap_pending = false;
 #endif
     if (task->bench.id && !task->bench.assigned) task->bench.assigned = boot_tsc();
     if (cpu->current != task->space) enter_space(cpu, task->space);
+    else process_resume(task->space);
     quantum(needs_quantum());
     return &task->saved;
 }
@@ -258,6 +282,7 @@ static SysFrame *block(Cpu *cpu, SysFrame *frame, TaskState state, u64 deadline)
     task->saved.rax = 0;
     task->state = state;
     task->deadline = deadline;
+    task->space->wait_started = process_pause(task->space);
     return schedule(cpu);
 }
 
@@ -284,7 +309,7 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
         task->space = cpu->current;
         task->saved = *frame;
         if (task->preemptions != (u32)-1) task->preemptions++;
-        enqueue(running);
+        enqueue(running, process_pause(task->space));
         return dispatch(cpu);
     }
     if (vector >= 41 && vector <= 44) net_interrupt_ack();
@@ -310,6 +335,7 @@ void scheduler_discard_job(void) {
         clear_task(job);
     }
     head = count = 0;
+    jobs_used = 0;
     quantum(false);
 }
 
@@ -317,6 +343,7 @@ SysFrame *scheduler_finish_job(Cpu *cpu, u32 status) {
     Task *job = &tasks[running];
     leave_space(cpu);
     save_sample(job, status, 0);
+    save_exit(job, status, 0);
     space_destroy(job->space);
     job->status = status;
     job->state = TASK_DONE;
@@ -360,10 +387,76 @@ SysFrame *scheduler_sample(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     return frame;
 }
 
+static u32 snapshot_state(TaskState state) {
+    switch (state) {
+    case TASK_RUNNING: return BOOT_PROC_RUNNING;
+    case TASK_READY: return BOOT_PROC_READY;
+    case TASK_CONSOLE: return BOOT_PROC_CONSOLE;
+    case TASK_NET: return BOOT_PROC_NET;
+    case TASK_WAIT_AP: return BOOT_PROC_CHILD;
+    case TASK_WAIT_JOB: return BOOT_PROC_JOB;
+    case TASK_QUERY: return BOOT_PROC_QUERY;
+    case TASK_SLEEP: return BOOT_PROC_SLEEP;
+    default: panic("invalid process snapshot state");
+    }
+}
+
+static void snapshot(Cpu *cpu, BootProcessList *list) {
+    list->now_ns = clock_ns();
+    list->count = 0;
+    list->jobs_used = jobs_used;
+    list->jobs_peak = jobs_peak;
+    list->job_full = job_full;
+    for (u32 i = 0; i <= cpu->chain->depth; i++)
+        process_report(&list->rows[list->count++], &cpu->chain->spaces[i], list->now_ns, 0,
+                       i < cpu->chain->depth ? BOOT_PROC_CHILD : snapshot_state(tasks[0].state));
+    if (tasks[0].state == TASK_WAIT_AP) {
+        const Cpu *worker = tasks[0].worker;
+        u32 state = load_acquire(&worker->dispatch.state);
+        BootProcess *row = &list->rows[list->count++];
+        process_report(row, tasks[0].ap_child, list->now_ns, worker->id,
+                       state == DISPATCH_DONE ? BOOT_PROC_DONE :
+                       state == DISPATCH_QUEUED ? BOOT_PROC_READY : BOOT_PROC_RUNNING);
+        if (state == DISPATCH_DONE) {
+            row->private_kib = row->reserved_kib = row->shared_kib = 0;
+            row->status = worker->dispatch.status;
+            row->ap_ticks += worker->dispatch.run_ticks;
+        }
+    }
+    for (const Task *job = job_after(0); job; job = job_after(job->id)) {
+        BootProcess *row = &list->rows[list->count++];
+        if (job->state == TASK_DONE) *row = job->finished;
+        else {
+            const Cpu *worker = job->state == TASK_REMOTE ? job->worker : 0;
+            u32 state = worker ? load_acquire(&worker->dispatch.state) : DISPATCH_IDLE;
+            process_report(row, job->space, list->now_ns, worker ? worker->id : 0, !worker ? snapshot_state(job->state) :
+                           state == DISPATCH_DONE ? BOOT_PROC_DONE :
+                           state == DISPATCH_QUEUED ? BOOT_PROC_READY : BOOT_PROC_RUNNING);
+            row->job = job->id;
+            row->preemptions = job->preemptions;
+            if (state == DISPATCH_DONE) {
+                row->private_kib = row->reserved_kib = row->shared_kib = 0;
+                row->status = worker->dispatch.status;
+                row->ap_ticks += worker->dispatch.run_ticks;
+            }
+        }
+    }
+    query_report(list);
+}
+
 SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     Space *current = cpu->current;
     BootChain *chain = cpu->chain;
     switch (frame->rax) {
+    case BOOT_PROCESSES:
+        if (!chain || cpu->id || len != sizeof(BootProcessList) || arg % _Alignof(BootProcessList) ||
+            !user_range(&current->vm, arg, len, true)) break;
+        snapshot(cpu, (BootProcessList *)arg);
+        frame->rax = 0;
+        return frame;
+    case BOOT_SLEEP:
+        if (!chain || cpu->id || len || !arg || arg > 5000) break;
+        return block(cpu, frame, TASK_SLEEP, clock_ns() + arg * 1000000ull);
     case BOOT_QUERY_WAIT:
         if (!current->may_query || !arg || arg > 3 || len) break;
         if (query_ready(current, arg)) { frame->rax = 0; return frame; }
@@ -384,13 +477,14 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         u32 slot = 1;
         while (slot < TASKS && tasks[slot].state != TASK_FREE) slot++;
         if (slot == TASKS || next_id == (u32)-1) {
+            if (slot == TASKS) job_full++;
             frame->rax = (u64)BOOT_NO_SPACE;
             return frame;
         }
         const BootArgs *args = (const BootArgs *)arg;
         if (args->output[0]) break;
         Space *space = &background[slot - 1];
-        i64 status = prepare_child(chain->depth, space, args);
+        i64 status = prepare_child(chain->depth, current->pid, space, args);
         if (status < 0) {
             frame->rax = (u64)status;
             return frame;
@@ -402,6 +496,8 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         Task *job = &tasks[slot];
         job->space = space;
         job->id = ++next_id;
+        jobs_used++;
+        jobs_peak = (u32)max_size(jobs_peak, jobs_used);
         if (space->may_sched_bench) {
             job->bench.id = job->id;
             job->bench.queued = boot_tsc();
@@ -415,7 +511,7 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
 #endif
             job->saved = (SysFrame){.rdi = USER_ARGS, .ip = space->entry, .cs = 0x23,
                                     .flags = 0x202, .sp = USER_STACK_TOP - sizeof(u64), .ss = 0x1b};
-            enqueue(slot);
+            enqueue(slot, clock_ns());
             quantum(true);
         }
         frame->rax = job->id;

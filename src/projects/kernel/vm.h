@@ -20,6 +20,7 @@ typedef struct Region {
 
 typedef struct VmSpace {
     u64 *root, *pdpt, *pd, *pt, *args;
+    usize user_pages, shared_size;
     Region region[VM_REGIONS];
     Region sealed;
 } VmSpace;

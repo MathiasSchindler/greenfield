@@ -45,23 +45,28 @@ if "$timeout" 35 "$emu" "$image" --cpus 15 --threads-per-core 2 >"$work/serial" 
     exit 1
 fi
 
-"$timeout" 35 "$emu" "$image" --cpus 2 --serial-input 'cpuburn 30 &
+"$timeout" 35 "$emu" "$image" --cpus 2 --serial-input 'cpuinfo
+cpuburn 30 &
 echo responsive
 wait
+cpuinfo
 exit
 ' >"$work/serial" 2>"$work/stop" || {
     cat "$work/serial" "$work/stop"
     exit 1
 }
 if ! tr -d '\r' <"$work/serial" | awk '
-    /^background job 1 started$/ && step == 0 { step = 1 }
-    /^responsive$/ && step == 1 { step = 2 }
-    /^exit status 11$/ && step == 2 { step = 3 }
-    /^kernel: init exited 0; all allocated pages reclaimed$/ && step == 3 { step = 4 }
-    END { exit step != 4 }
+    /^AP 1 completed busy ticks: 0 clock errors: 0$/ && step == 0 { step = 1 }
+    /^background job 1 started$/ && step == 1 { step = 2 }
+    /^responsive$/ && step == 2 { step = 3 }
+    /^exit status 11$/ && step == 3 { step = 4 }
+    /^AP 1 completed busy ticks: [0-9]+ clock errors: 0$/ && step == 4 &&
+        $6 >= 30000000 && $6 < 31000000 { step = 5 }
+    /^kernel: init exited 0; all allocated pages reclaimed$/ && step == 5 { step = 6 }
+    END { exit step != 6 }
 '; then
     cat "$work/serial" "$work/stop"
-    echo 'SMP check: expected shell progress before joining the background CPU job' >&2
+    echo 'SMP check: expected shell progress and about 30 million AP busy ticks' >&2
     exit 1
 fi
-echo 'PASS: the two-CPU shell stayed responsive while a background job ran'
+echo 'PASS: the two-CPU shell stayed responsive and reported completed AP busy ticks'

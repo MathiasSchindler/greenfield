@@ -51,7 +51,10 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         out_text(out, "{\"pool_bytes\":");
         out_u64(out, tcp.pool_bytes);
         METRIC(pool_peak, tcp.pool_peak);
+        METRIC(buffer_capacity, tcp.buffer_capacity);
         METRIC(connection_slots, tcp.connection_slots);
+        METRIC(connection_capacity, tcp.connection_capacity);
+        METRIC(connection_peak, tcp.connection_peak);
         METRIC(buffers_used, tcp.buffers_used);
         METRIC(fast_retransmits, tcp.fast_retransmits);
         METRIC(timeout_retransmits, tcp.timeout_retransmits);
@@ -70,6 +73,7 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         out_text(out, "{\"bad_checksums\":");
         out_u64(out, tcp.bad_checksums);
         METRIC(backlog_full, tcp.backlog_full);
+        METRIC(connection_full, tcp.connection_full);
         METRIC(payload_full, tcp.payload_full);
         METRIC(tx_deferrals, tcp.tx_deferrals);
         METRIC(older_acks, tcp.older_acks);

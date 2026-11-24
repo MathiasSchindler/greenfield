@@ -40,7 +40,7 @@ _Static_assert(sizeof(Tss) == 104 && sizeof(Gate) == 16, "x86-64 descriptor layo
 enum { DISPATCH_IDLE, DISPATCH_QUEUED, DISPATCH_RUNNING, DISPATCH_DONE };
 typedef struct Dispatch {
     struct Space *space;
-    u64 result;
+    u64 result, run_ticks;
     u32 state, status, result_size;
     u8 result_bytes[BOOT_QUERY_OUTPUT_MAX];
 } Dispatch;
@@ -54,6 +54,7 @@ typedef struct Cpu {
     usize trap_stack;
     u32 online, request, completed, apic_id;
     u64 input, result;
+    u64 ap_run_started, ap_busy_ticks, ap_clock_errors;
     Dispatch dispatch;
     u64 gdt[7];
     Tss tss;

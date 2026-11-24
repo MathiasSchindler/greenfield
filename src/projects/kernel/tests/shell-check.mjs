@@ -47,7 +47,7 @@ const exitTranscript = [
     "commands: help, ls, echo, cat, touch, rm, cp, edit, probe, shutdown, reboot, exit",
     "hardware: lspci, rtl8168, lsusb, meminfo, cpuinfo, dmesg, uptime",
     "network: netinfo, dhcp, dig, ping, traceroute, netcat",
-    "scheduler: cpuburn [ms] &, docs &, jobs, wait [JOB_ID], time COMMAND",
+    "scheduler: ps, top, cpuburn [ms] &, docs &, jobs, wait [JOB_ID], time COMMAND",
     "editing: clear the screen with clear; Tab completes; Up/Down recall; Ctrl+R searches",
     prompt + "missing",
     "cannot run command",
@@ -107,6 +107,9 @@ const jobTable = [
     ["exit", "init: shell exited", "kernel: init exited 0; all allocated pages reclaimed"],
 ];
 
+const psHeader = "PID PPID JOB CPU STATE RUN_MS PRIVATE_KIB RESERVED_KIB SHARED_KIB PREEMPT EXIT READY_MS MAX_READY_MS BLOCK_MS AP_TICKS COMMAND";
+const processRow = (text, name) => text.split("\n").find(line => line.split(" ")[15] === name)?.split(" ");
+
 function check(commands, transcript, guestArgs = qemu, exit = 33) {
     return new Promise((resolve, reject) => {
         const child = spawn(timeout, [seconds, ...guestArgs], { stdio: ["pipe", "pipe", "inherit"] });
@@ -143,6 +146,46 @@ await check(files.map(([line]) => line + "\n"), [
     ...boot, ...files.flatMap(([line, ...output]) => [prompt + line, ...output]),
 ]);
 await check(exitCommands, exitTranscript);
+await check(["cpuburn 1500 &\n", "ps\n", "ps 1\n", "top 2 150\n", "cpuburn invalid &\n",
+    "top 2 100\n", "ps\n", "wait 2\n", "ps\n", "wait 1\n", "cpuinfo\n", "ps 999999\n", "top 0\n", "exit\n"], output => {
+    const first = output.split(`${prompt}ps\n${psHeader}\n`)[1]?.split(prompt)[0];
+    assert.match(first ?? "", /^1 0 - 0 child \d+ \d+ 0 0 0 - 0 0 \d+ - init$/m);
+    assert.match(first, /^\d+ 1 - 0 child \d+ \d+ 0 0 0 - \d+ \d+ \d+ - shell$/m);
+    const job = /^\d+ \d+ 1 (\d+) (ready|running) (\d+|- )/.exec(first.split("\n").find(line => line.endsWith(" cpuburn")) ?? "");
+    assert(job, first);
+    assert.equal(Number(job[1]), secondary ? 1 : 0);
+    const filtered = output.split(`${prompt}ps 1\n${psHeader}\n`)[1]?.split(prompt)[0];
+    assert.equal(filtered?.trim().split("\n").length, 1, filtered);
+    assert.match(filtered, /^1 0 - 0 child .* init\n$/);
+    const samples = output.split(`${prompt}top 2 150\n`)[1]?.split(prompt)[0];
+    assert.match(samples ?? "", /top sample 1[\s\S]*top sample 2/);
+    const second = samples.split("top sample 2\n")[1];
+    const monitor = processRow(second, "top");
+    assert(Number(monitor?.[13]) >= 145, second);
+    assert(Number(monitor[11]) < Number(monitor[13]), second);
+    const burn = processRow(second, "cpuburn");
+    assert(burn, second);
+    if (secondary) {
+        assert.deepEqual(burn.slice(2, 6), ["1", "1", "running", "-"]);
+        assert.deepEqual(burn.slice(11, 15), ["0", "0", "0", "-"]);
+        assert.equal(burn[16], "-");
+        assert.match(output, /^AP 1 completed busy ticks: [1-9]\d* clock errors: 0$/m);
+    }
+    else {
+        assert(Number(burn[16]) > 0 && Number(burn[16]) <= 100, second);
+        assert(Number(burn[11]) >= Number(burn[12]) && Number(burn[12]) > 0, second);
+        assert.equal(burn[13], "0");
+        assert(second.split("\n")[1].includes(" cpuburn "), second);
+    }
+    const displays = output.split(`${prompt}ps\n${psHeader}\n`);
+    const finished = displays[2].split("\n").find(line => line.endsWith(" cpuburn") && line.split(" ")[2] === "2");
+    assert.match(finished ?? "", /^\d+ \d+ 2 \d+ done (?:-|\d+) 0 0 0 \d+ 2 \d+ \d+ 0 (?:-|\d+) cpuburn$/);
+    if (Number(finished.split(" ")[3]) > 0) assert(Number(finished.split(" ")[14]) > 0, finished);
+    assert.doesNotMatch(displays[3].split(prompt)[0], /^\d+ \d+ 2 \d+ /m);
+    assert.match(output, /ps: process not found\nexit status 1/);
+    assert.match(output, /usage: top .*\nexit status 2/);
+});
+console.log("PASS: ps and top separate ready and blocked time and retain completed AP ticks");
 await check([
     "ec\tfirst\n",
     "echo draft\x1b[A\x1b[B\n",
@@ -182,9 +225,16 @@ await check(["meminfo\n", "probe fault\n", "meminfo\n", "probe\n", "probe invali
     assert.match(output, /^greenfield> probe invalid\nusage: probe \[-v\] \[--quick\] \| probe fault\nexit status 1$/m);
     assert.match(output, /all allocated pages reclaimed/);
 });
-await check(jobTable.map(([line]) => line + "\n"), [
-    ...boot, ...jobTable.flatMap(([line, ...output]) => [prompt + line, ...output]),
-]);
+const capacityAt = jobTable.findIndex(([line]) => line === "wait 10");
+await check([...jobTable.slice(0, capacityAt), ["ps"], ...jobTable.slice(capacityAt)]
+    .map(([line]) => line + "\n"), output => {
+    const start = output.indexOf(`${prompt}ps\n${psHeader}\n`);
+    const end = output.indexOf(prompt, start + prompt.length);
+    assert(start >= 0 && end > start);
+    assert.match(output.slice(start, end), /^Jobs: 8\/8 peak 8 full 1$/m);
+    assert.equal(output.slice(0, start) + output.slice(end),
+        [...boot, ...jobTable.flatMap(([line, ...lines]) => [prompt + line, ...lines])].join("\n") + "\n");
+});
 await check(["lspci\n", "lsusb\n", "meminfo\n", "cpuinfo\n", "lspci extra\n", "rtl8168\n", "exit\n"], output => {
     assert.match(output, /^00:00\.0 8086:29c0 class=060000 rev=[0-9a-f]{2} driver=unclaimed$/m);
     assert.match(output, /^lsusb: no USB devices enumerated by Greenfield$/m);
@@ -216,7 +266,15 @@ if (secondary > 4) {
 const lowMemoryQemu = [...qemu];
 lowMemoryQemu[lowMemoryQemu.indexOf("-m") + 1] = "2560K";
 lowMemoryQemu[lowMemoryQemu.indexOf("-smp") + 1] = "1";
-await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "probe\n", "exit\n"], [
+await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "probe\n", "meminfo\n", "exit\n"], output => {
+    const start = output.indexOf(`${prompt}meminfo\n`);
+    const end = output.indexOf(prompt, start + prompt.length);
+    const metrics = output.slice(start, end);
+    assert.match(metrics, /^MemAllocFailures: 3$/m);
+    const used = Number(/^MemUsed: (\d+) KiB$/m.exec(metrics)?.[1]);
+    const peak = Number(/^MemPeakUsed: (\d+) KiB$/m.exec(metrics)?.[1]);
+    assert(peak > used, metrics);
+    assert.equal(output.slice(0, start) + output.slice(end), [
     ...boot.slice(-2),
     prompt + "echo keep > saved",
     prompt + "docs > saved",
@@ -231,7 +289,8 @@ await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "
     prompt + "exit",
     "init: shell exited",
     "kernel: init exited 0; all allocated pages reclaimed",
-], lowMemoryQemu);
+    ].join("\n") + "\n");
+}, lowMemoryQemu);
 await check([
     "help cat\n", "edit note\r\none\r\ntwo\r\n.save\r\n", "cp note new\n", "echo three >> ne\t\n",
     "edit new\n.clear\nchanged\n.quit\n", "edit new > new\n", "ls -l\n", "cat -n new\n",

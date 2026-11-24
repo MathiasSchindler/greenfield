@@ -18,6 +18,12 @@ BOOT_MAIN void _start(const BootArgs *args) {
     command_decimal(mem.total_kib - mem.free_kib);
     COMMAND_TEXT(" KiB\nMemAbove4GiB: ");
     command_decimal(mem.high_kib);
+    COMMAND_TEXT(" KiB\nMemPeakUsed: ");
+    command_decimal(mem.peak_used_kib);
+    COMMAND_TEXT(" KiB\nMemAllocFailures: ");
+    command_decimal(mem.alloc_failures);
+    COMMAND_TEXT("\nMemQuarantined: ");
+    command_decimal(mem.quarantined_kib);
     COMMAND_TEXT(" KiB\n");
     boot_exit(0);
 }

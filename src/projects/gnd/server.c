@@ -292,7 +292,12 @@ static u32 response(const Server *s, Client *c, Writer *out, Arena *a, u32 *mime
         append(out, STR(",\"tcpHandshakeTimeouts\":")); number(out, tcp.handshake_timeouts);
         append(out, STR(",\"tcpIdleTimeouts\":")); number(out, tcp.idle_timeouts);
         append(out, STR(",\"tcpConnectionSlots\":")); number(out, tcp.connection_slots);
+        append(out, STR(",\"tcpConnectionCapacity\":")); number(out, tcp.connection_capacity);
+        append(out, STR(",\"tcpConnectionPeak\":")); number(out, tcp.connection_peak);
+        append(out, STR(",\"tcpConnectionFull\":")); number(out, tcp.connection_full);
         append(out, STR(",\"tcpBuffersUsed\":")); number(out, tcp.buffers_used);
+        append(out, STR(",\"tcpBufferCapacity\":")); number(out, tcp.buffer_capacity);
+        append(out, STR(",\"tcpBufferPeak\":")); number(out, tcp.pool_peak);
         append(out, STR(",\"blockReads\":")); number(out, index_block_reads(idx));
         append(out, STR(",\"blockCacheHits\":")); number(out, index_cache_hits(idx));
         append(out, STR(",\"residentSnapshotBytes\":"));

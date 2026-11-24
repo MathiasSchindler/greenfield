@@ -185,6 +185,8 @@ The shell also has four built-in userland programs for inspecting the machine:
 | `lsusb` | The PCI controller → root port → any hub ports → configured boot keyboard path, with descriptor IDs, speed, and interface codes. It does not list unconfigured devices or support hotplug. |
 | `meminfo` | Total, free, and used physical memory tracked by Greenfield's allocator, and the tracked portion above 4 GiB. This is not the installed DIMM capacity. |
 | `cpuinfo` | CPUID identity and address widths, CPUs brought online by Greenfield, and the firmware CPU count when available. |
+| `ps [PID]` | A process snapshot, or details for one PID. Includes parent, job, CPU, state, memory, and exit status where applicable. |
+| `top [SAMPLES [INTERVAL_MS]]` | Repeated process snapshots with recent boot-CPU scheduler usage. Defaults to three samples, 250 ms apart. |
 
 These are read-only commands, not driver enablement or Linux-compatible
 reimplementations. Their sources are in [`src/userland`](../../userland).
@@ -230,6 +232,59 @@ On the USB keyboard or a serial terminal:
 `kernel-check` also requires Node.js and `timeout`; `KERNEL_TIMEOUT` sets its
 per-boot deadline (default 15 seconds). The interactive target has no
 deadline by default; set `KERNEL_RUN_TIMEOUT` to bound them.
+
+### Process diagnostics
+
+```text
+cpuburn 1500 &
+ps
+top 3 250
+wait
+```
+
+`ps` lists the foreground chain, background jobs, and loaded query
+workers. PIDs identify process instances and are separate from shell job
+IDs. A completed background job stays visible, with its exit status,
+until `wait` collects it. CPU identifies the assigned logical CPU, not
+necessarily a CPU executing that process at the instant of the snapshot.
+Idle query workers have no current CPU assignment.
+
+`PRIVATE_KIB` counts backed user pages (including code, stack, and
+arguments), not page tables or kernel buffers. `RESERVED_KIB` counts
+virtual arena reservations, including their committed portions.
+`SHARED_KIB` is mapped snapshot memory, not additional physical memory
+owned by the worker. `RUN_MS` is approximate scheduled time on the
+boot CPU, including syscall time. `BSP%` is the change in that time
+between samples; the first sample, new processes, and secondary-CPU
+processes show `-`. Measured rows are sorted by recent boot-CPU usage.
+This is not a hardware-cycle or system-load meter.
+
+`READY_MS` and `MAX_READY_MS` are cumulative and longest waits in the
+boot CPU's runnable queue, respectively. `BLOCK_MS` is time waiting for
+an event such as console input, network I/O, a child, a job, a query, or a
+timer. All three include any applicable wait still in progress. Direct
+AP dispatch does not use this queue; if a job is promoted, only its time
+in the boot CPU queue is counted.
+
+`AP_TICKS` records completed secondary-CPU work for a process, including
+completed calls by a persistent query worker. `cpuinfo` reports cumulative
+completed busy ticks and backwards-clock samples per AP. The start and end
+of each slice are read on the same logical CPU. These are raw guest TSC
+ticks, not calibrated milliseconds, hardware busy cycles, or live
+utilization. An in-progress slice is not included.
+
+The `Jobs:` line reports occupied slots, capacity, the high-water mark,
+and launches rejected because the table was full. Completed jobs consume
+a slot until collected. `meminfo` additionally reports peak allocator
+usage (including permanent allocator-backed pages), failed physical-page
+allocations, and pages quarantined rather than reused after an unconfirmed
+NIC reset. Reading these totals does not scan physical pages. Failed
+virtual-address reservations are not physical allocation failures.
+
+`top` takes 1 to 20 samples at intervals of 50 to 5,000 ms and sleeps
+between samples. It prints each sample rather than clearing the serial
+screen. For the emulator's default deterministic clock, use `ps` or
+`top 1`; use QEMU for timer-driven refreshes.
 
 ## Boot timing
 
@@ -574,9 +629,13 @@ asset and edit bytes and reports connection resets separately for that
 profile. It is not a bandwidth-cap or flood test. Results include
 mixed-load throughput, edit-to-peer p99, replay time, and guest DMA/interrupt
 counters when available. The guest-only `/net-health` endpoint also reports
-TCP pool usage, loss recovery, timer arms, queue publications, and device
-kicks. `/net-load` reports TCP checksum drops, admission limits,
-TX deferrals, and older ACKs. Set `KERNEL_NET_EVENT_IDX=0` when running the benchmark or
+TCP connection and payload pool occupancy, capacity and high-water marks,
+loss recovery, timer arms, queue publications, and device kicks.
+`/net-load` separates connection-record exhaustion (`connection_full`) and
+payload exhaustion (`payload_full`); `backlog_full` counts rejected inbound
+SYNs at either the handshake limit or the record limit. Successful reclaims
+are not refusals. GND exposes equivalent `tcp*` fields on `/health`.
+Set `KERNEL_NET_EVENT_IDX=0` when running the benchmark or
 `make kernel-docs-check` to exercise the flags-only fallback. The
 benchmark measures CPU time with two quiet subscribers, uses a short
 probe interval to account for the health checks' own TCP timer activity,

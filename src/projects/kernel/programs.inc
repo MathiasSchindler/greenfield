@@ -27,6 +27,8 @@ PROGRAM(rtl8168,    tool,    0, "rtl8168 (read-only diagnostics for Realtek 10ec
 PROGRAM(lsusb,      tool,    0, "lsusb (show the configured USB boot keyboard)")
 PROGRAM(meminfo,    tool,    0, "meminfo (show memory tracked by Greenfield)")
 PROGRAM(cpuinfo,    tool,    0, "cpuinfo (show CPU identity and topology)")
+PROGRAM(ps,         tool,    0, "ps [PID] (show process state and memory)")
+PROGRAM(top,        tool,    0, "top [SAMPLES [INTERVAL_MS]] (sample scheduler activity)")
 PROGRAM(cpuburn,    tool,    IMAGE_BACKGROUND, "cpuburn [MS] [&]")
 PROGRAM(schedbench, tool,    IMAGE_BACKGROUND | IMAGE_SCHED_BENCH, "schedbench part ITER SEED & | schedbench fg ITER SEED | schedbench result JOB")
 PROGRAM(dhcp,       net,     IMAGE_NET | IMAGE_NET_CONFIG, "dhcp [show|renew|static ADDRESS MASK GATEWAY DNS]")

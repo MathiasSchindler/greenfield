@@ -50,6 +50,8 @@
 #define BOOT_NET_INFO 45
 #define BOOT_SCHED_SAMPLE 46
 #define BOOT_RTL8168_INFO 47
+#define BOOT_PROCESSES 48
+#define BOOT_SLEEP 49
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -97,12 +99,13 @@ typedef struct BootUsbInfo {
 } BootUsbInfo;
 
 typedef struct BootMemInfo {
-    u64 total_kib, free_kib, high_kib;
+    u64 total_kib, free_kib, high_kib, peak_used_kib, alloc_failures, quarantined_kib;
 } BootMemInfo;
 
 typedef struct BootCpuInfo {
     u32 online, firmware, cores, threads_per_core;
     u32 apic_ids[BOOT_MAX_CPUS];
+    u64 ap_busy_ticks[BOOT_MAX_CPUS], ap_clock_errors[BOOT_MAX_CPUS];
 } BootCpuInfo;
 #define BOOT_QUERY_SNAPSHOT (16ull << 30)
 enum { BOOT_QUERY_INPUT_MAX = 1536, BOOT_QUERY_OUTPUT_MAX = 256 };
@@ -121,6 +124,26 @@ typedef struct BootQueryResult {
 } BootQueryResult;
 _Static_assert(sizeof(BootQuery) <= 4096, "query command fits on the argument page");
 enum { BOOT_JOB_STATUS, BOOT_JOB_WAIT, BOOT_JOB_PREEMPTIONS, BOOT_JOB_NEXT };
+
+enum { BOOT_PROC_MAX = BOOT_MAX_CPUS + BOOT_BACKGROUND_MAX + 3, BOOT_PROC_NAME = 24 };
+enum {
+    BOOT_PROC_RUNNING, BOOT_PROC_READY, BOOT_PROC_CONSOLE, BOOT_PROC_NET, BOOT_PROC_CHILD,
+    BOOT_PROC_JOB, BOOT_PROC_QUERY, BOOT_PROC_SLEEP, BOOT_PROC_WORKER_IDLE, BOOT_PROC_DONE
+};
+#define BOOT_PROC_NO_CPU ((u32)-1)
+typedef struct BootProcess {
+    u64 pid, parent, run_ns, private_kib, reserved_kib, shared_kib;
+    u64 ready_ns, max_ready_ns, blocked_ns, ap_ticks;
+    u32 cpu, state, job, status, preemptions;
+    char name[BOOT_PROC_NAME];
+} BootProcess;
+
+typedef struct BootProcessList {
+    u64 now_ns;
+    u64 job_full;
+    u32 count, jobs_used, jobs_peak;
+    BootProcess rows[BOOT_PROC_MAX];
+} BootProcessList;
 
 typedef struct BootSchedSample {
     u64 start, end;

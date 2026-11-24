@@ -72,5 +72,14 @@ BOOT_MAIN void _start(const BootArgs *args) {
         command_decimal(topology.firmware);
         COMMAND_TEXT("\n");
     }
+    for (u32 i = 1; i < topology.online; i++) {
+        COMMAND_TEXT("AP ");
+        command_decimal(i);
+        COMMAND_TEXT(" completed busy ticks: ");
+        command_decimal(topology.ap_busy_ticks[i]);
+        COMMAND_TEXT(" clock errors: ");
+        command_decimal(topology.ap_clock_errors[i]);
+        COMMAND_TEXT("\n");
+    }
     boot_exit(0);
 }

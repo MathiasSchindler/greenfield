@@ -8,6 +8,7 @@ typedef struct TcpMetrics {
     u64 pool_bytes, pool_peak, fast_retransmits, timeout_retransmits, reordered_bytes;
     u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
     u64 connection_slots, buffers_used, reclaimed_closes;
+    u64 connection_capacity, connection_peak, connection_full, buffer_capacity;
     u64 close_reserve_bytes, retained_closes, retained_in_use;
     u64 awaiting_data, reclaimed_idle, handshake_timeouts, idle_timeouts;
 } TcpMetrics;

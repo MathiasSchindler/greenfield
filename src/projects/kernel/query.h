@@ -9,5 +9,6 @@ bool query_ready(const struct Space *owner, usize ticket);
 void query_watchdog(bool enable);
 _Noreturn void query_worker_done(Cpu *cpu, usize value, usize size);
 Cpu *query_cpu(u32 slot);
+void query_report(BootProcessList *list);
 
 #endif

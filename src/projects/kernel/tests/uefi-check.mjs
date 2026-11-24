@@ -269,11 +269,11 @@ async function checkShell(command) {
         assert.deepEqual([...seen].sort((a, b) => a - b), Array.from({length: Number(cpus) - 1}, (_, i) => i + 1));
         console.log(`PASS: ${cpus} firmware CPUs online and ring-3 work on all secondary CPUs`);
     }
-    const mem = /^MemTotal: (\d+) KiB\nMemFree: (\d+) KiB\nMemUsed: (\d+) KiB\nMemAbove4GiB: (\d+) KiB$/
+    const mem = /^MemTotal: (\d+) KiB\nMemFree: (\d+) KiB\nMemUsed: (\d+) KiB\nMemAbove4GiB: (\d+) KiB\nMemPeakUsed: (\d+) KiB\nMemAllocFailures: 0\nMemQuarantined: 0 KiB$/
         .exec(await shell("meminfo"));
     assert(mem);
-    const [total, free, used, high] = mem.slice(1).map(Number);
-    assert(free > 0 && used > 0 && total === free + used && high <= total);
+    const [total, free, used, high, peak] = mem.slice(1).map(Number);
+    assert(free > 0 && used > 0 && total === free + used && high <= total && peak >= used);
     if (qemu[qemu.indexOf("-m") + 1] === "7G") assert(high > 3 * 1024 * 1024);
     for (const code of ["c", "l", "e", "a", "r", "ret"]) await key(code);
     await waitFor("greenfield> clear\n\x1b[2J\x1b[Hgreenfield> ");

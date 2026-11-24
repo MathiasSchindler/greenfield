@@ -363,6 +363,7 @@ async function ramp(rate, kind, expected) {
     assert.equal(result.served + result.reset + result.shed + result.timeout, offers);
     result.payloadRefusals = admissionAfter.payload_full - admissionBefore.payload_full;
     result.backlogRefusals = admissionAfter.backlog_full - admissionBefore.backlog_full;
+    result.connectionRefusals = admissionAfter.connection_full - admissionBefore.connection_full;
     result.reclaimedCloses = admissionAfter.reclaimed_closes - admissionBefore.reclaimed_closes;
     result.retainedCloses = admissionAfter.retained_closes - admissionBefore.retained_closes;
     result.probe = { count: latencies.length, p50Ms: summary(latencies, 0.5), p99Ms: summary(latencies, 0.99) };
@@ -500,7 +501,10 @@ try {
     await until(() => output.includes(`http://${loopback}:${serverPort}\n`), "Docs listener", 5000);
     const teardownResults = [], rampResults = [];
     const probe = await open();
-    assert(atBaseline((await readJson(probe)).metrics));
+    const first = (await readJson(probe)).metrics;
+    assert(atBaseline(first));
+    assert.equal(first.connection_capacity, 24);
+    assert.equal(first.buffer_capacity, 8);
     const { close_reserve_bytes: reserveBytes } = (await readJson(probe, "/net-load")).metrics;
     assert(Number.isInteger(reserveBytes) && reserveBytes >= 0);
     for (const kind of ["finish-both", "ack-fin-only", "delay-data-ack"]) {
@@ -529,6 +533,7 @@ try {
     for (const r of retained) {
         assert.equal(r.served, r.offers, "half-closed records blocked new connections");
         assert.equal(r.backlogRefusals, 0);
+        assert.equal(r.connectionRefusals, 0);
         assert(Number.isFinite(r.freshClientMs), "a new well-behaved client was not tested under record pressure");
     }
     const expected = new Map();
@@ -543,6 +548,11 @@ try {
     console.log(JSON.stringify({ experiment: "ramp", ...assetMix }));
     const mixed = await sharedAddress(expected, reserveBytes !== 0);
     console.log(JSON.stringify({ experiment: "shared-address", reserveBytes, ...mixed }));
+    const recoveryProbe = await open();
+    const recovered = (await waitGauges(recoveryProbe, atBaseline, 1500)).metrics;
+    assert.equal(recovered.connection_peak, recovered.connection_capacity);
+    assert.equal(recovered.pool_peak, recovered.buffer_capacity);
+    await finish(recoveryProbe);
     guest.stdin.write(useEmu ? "exit\n" : "shutdown\n");
     const [exit, signal] = await exited;
     assert.equal(signal, null);

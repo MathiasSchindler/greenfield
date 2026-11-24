@@ -7,6 +7,9 @@
 
 typedef struct Space {
     VmSpace vm;
+    const char *name;
+    u64 pid, parent, run_ns, run_started;
+    u64 ready_ns, max_ready_ns, blocked_ns, wait_started, ap_ticks;
     usize entry;
     u32 output, link_generation;
     bool may_shutdown, may_net, may_configure_net, on_ap, may_background, net_opened;
@@ -27,9 +30,13 @@ typedef struct BootChain {
 
 void enter_space(Cpu *cpu, Space *space);
 void leave_space(Cpu *cpu);
+u64 process_pause(Space *space);
+void process_resume(Space *space);
+void process_wait_end(Space *space, bool ready, u64 now);
+void process_report(BootProcess *row, const Space *space, u64 now, u32 cpu, u32 state);
 _Noreturn void start_program(Cpu *cpu, Space *space);
 void space_destroy(Space *space);
-i64 prepare_child(u32 depth, Space *child, const BootArgs *args);
+i64 prepare_child(u32 depth, u64 parent, Space *child, const BootArgs *args);
 i64 prepare_init(Space *space);
 i64 prepare_query_worker(Space *space, const Space *owner);
 SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len);

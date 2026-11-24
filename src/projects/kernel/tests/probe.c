@@ -13,6 +13,19 @@ _Noreturn void probe_fail(const char *stage, usize size) {
 
 #define FAIL(stage) probe_fail(stage, sizeof(stage) - 1)
 
+static void probe_memory(u64 *private_kib, u64 *reserved_kib) {
+    BootProcessList list;
+    if (boot_call(BOOT_PROCESSES, (usize)&list, sizeof list) || list.count > BOOT_PROC_MAX) FAIL("ps/snapshot");
+    for (u32 i = 0; i < list.count; i++) {
+        const BootProcess *p = &list.rows[i];
+        if (p->cpu || p->state != BOOT_PROC_RUNNING || !command_is(p->name, "probe")) continue;
+        *private_kib = p->private_kib;
+        *reserved_kib = p->reserved_kib;
+        return;
+    }
+    FAIL("ps/current");
+}
+
 static _Noreturn void probe_fault(void) {
     i64 base = boot_call(BOOT_VM_RESERVE, 0, 2 * VM_GRANULE);
     if (base <= 0) FAIL("fault/reserve");
@@ -30,10 +43,18 @@ static _Noreturn void probe_fault(void) {
 
 static void probe_vm(void) {
     enum { COMMITTED = 32 * MiB, RESERVED = COMMITTED + VM_GRANULE };
+    bool inspect = boot_call(BOOT_CPU_ID, 0, 0) == 0;
+    u64 initial_pages = 0, initial_reservations = 0, pages, reservations;
+    if (inspect) probe_memory(&initial_pages, &initial_reservations);
     i64 base = boot_call(BOOT_VM_RESERVE, 0, RESERVED);
     if (base <= 0) FAIL("vm/reserve");
     usize start = (usize)base;
     if (boot_call(BOOT_VM_COMMIT, start, COMMITTED)) FAIL("vm/commit");
+    if (inspect) {
+        probe_memory(&pages, &reservations);
+        if (pages != initial_pages + COMMITTED / KiB || reservations != initial_reservations + RESERVED / KiB)
+            FAIL("ps/committed pages");
+    }
     volatile u8 *last = (volatile u8 *)(start + COMMITTED - 1);
     *last = 42;
     usize tail = start + COMMITTED - VM_GRANULE;
@@ -41,6 +62,10 @@ static void probe_vm(void) {
     if (boot_call(BOOT_VM_COMMIT, tail, VM_GRANULE)) FAIL("vm/recommit");
     if (*last) FAIL("vm/recommit-zero");
     if (boot_call(BOOT_VM_RELEASE, start, RESERVED)) FAIL("vm/release");
+    if (inspect) {
+        probe_memory(&pages, &reservations);
+        if (pages != initial_pages || reservations != initial_reservations) FAIL("ps/released pages");
+    }
 }
 
 static void report_cpu(u32 cpu) {

@@ -7,8 +7,59 @@
 #include "query.h"
 
 extern _Noreturn void enter_user(usize ip, usize sp, usize args);
+static u64 next_pid;
+
+static void identify(Space *space, const BootImage *image, u64 parent) {
+    if (next_pid == ~(u64)0) panic("process ID space exhausted");
+    space->pid = ++next_pid;
+    space->parent = parent;
+    space->name = image->name;
+}
+
+void process_resume(Space *space) { space->run_started = clock_ns(); }
+
+u64 process_pause(Space *space) {
+    if (!space || !space->run_started) return 0;
+    u64 now = clock_ns();
+    if (now >= space->run_started) space->run_ns += now - space->run_started;
+    space->run_started = 0;
+    return now;
+}
+
+static u64 wait_elapsed(const Space *space, u64 now) {
+    return space->wait_started && now >= space->wait_started ? now - space->wait_started : 0;
+}
+
+void process_wait_end(Space *space, bool ready, u64 now) {
+    u64 elapsed = wait_elapsed(space, now);
+    if (ready) {
+        space->ready_ns += elapsed;
+        space->max_ready_ns = max_size(space->max_ready_ns, elapsed);
+    } else space->blocked_ns += elapsed;
+    space->wait_started = 0;
+}
+
+void process_report(BootProcess *row, const Space *space, u64 now, u32 cpu, u32 state) {
+    *row = (BootProcess){.pid = space->pid, .parent = space->parent, .cpu = cpu, .state = state,
+        .private_kib = space->vm.user_pages * (PAGE / KiB), .shared_kib = space->vm.shared_size / KiB,
+        .ready_ns = space->ready_ns, .max_ready_ns = space->max_ready_ns, .blocked_ns = space->blocked_ns,
+        .ap_ticks = space->ap_ticks};
+    if (!cpu) {
+        row->run_ns = space->run_ns;
+        if (space->run_started && now >= space->run_started)
+            row->run_ns += now - space->run_started;
+        u64 waiting = wait_elapsed(space, now);
+        if (state == BOOT_PROC_READY) {
+            row->ready_ns += waiting;
+            row->max_ready_ns = max_size(row->max_ready_ns, waiting);
+        } else if (state != BOOT_PROC_RUNNING && state != BOOT_PROC_DONE) row->blocked_ns += waiting;
+    }
+    for (usize i = 0; i < VM_REGIONS; i++) row->reserved_kib += space->vm.region[i].size / KiB;
+    for (usize i = 0; i + 1 < sizeof row->name && space->name[i]; i++) row->name[i] = space->name[i];
+}
 
 void enter_space(Cpu *cpu, Space *space) {
+    if (!cpu->id) process_pause(cpu->current);
 #ifdef GREENFIELD_DOCS_AES
     _Alignas(16) static const u8 initial_fp[512] = {0x7f, 3, [24] = 0x80, [25] = 0x1f};
     if (cpu->current) {
@@ -20,9 +71,12 @@ void enter_space(Cpu *cpu, Space *space) {
 #endif
     cpu->current = space;
     vm_activate(&space->vm);
+    if (!cpu->id) process_resume(space);
+    else cpu->ap_run_started = boot_tsc();
 }
 
 void leave_space(Cpu *cpu) {
+    if (!cpu->id) process_pause(cpu->current);
     vm_activate_kernel();
     cpu->current = 0;
 }
@@ -52,7 +106,7 @@ static bool name_is(const char *a, const char *b) {
     return *a == *b;
 }
 
-i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
+i64 prepare_child(u32 depth, u64 parent, Space *child, const BootArgs *args) {
     if (!args->count || args->count > BOOT_ARG_MAX || !args->word[0][0] ||
         word_len(args->output) == BOOT_WORD || (args->append && !args->output[0])) return BOOT_INVALID;
     for (u32 i = 0; i < args->count; i++)
@@ -104,6 +158,7 @@ i64 prepare_child(u32 depth, Space *child, const BootArgs *args) {
     if (child->on_ap && (child->may_net || child->may_shutdown || child->may_configure_net ||
         child->may_block || child->may_input))
         panic("secondary CPU program requires a boot CPU device");
+    identify(child, image, parent);
     return 0;
 }
 
@@ -117,6 +172,7 @@ i64 prepare_query_worker(Space *space, const Space *owner) {
             return BOOT_NO_MEMORY;
         }
         space->query_worker = true;
+        identify(space, image, owner->pid);
         return 0;
     }
     return BOOT_NOT_FOUND;
@@ -130,7 +186,9 @@ i64 prepare_init(Space *space) {
         init = image;
     }
     if (!init) panic("missing initial boot program");
-    return vm_load(&space->vm, init->start, init->end, &space->entry);
+    i64 status = vm_load(&space->vm, init->start, init->end, &space->entry);
+    if (!status) identify(space, init, 0);
+    return status;
 }
 
 SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
@@ -143,7 +201,7 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
             arg % _Alignof(BootArgs) || !user_range(&current->vm, arg, len, false))
             break;
         Space *child = &chain->spaces[depth + 1];
-        i64 status = prepare_child(depth, child, (const BootArgs *)arg);
+        i64 status = prepare_child(depth, current->pid, child, (const BootArgs *)arg);
         if (status < 0) {
             frame->rax = (u64)status;
             return frame;
@@ -156,6 +214,7 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         chain->resume[depth++] = *frame;
         chain->depth = depth;
         if (depth == 1) boot_mark(BOOT_SHELL_LOADED);
+        current->wait_started = process_pause(current);
         start_program(cpu, child);
     }
     case BOOT_EXIT:
@@ -193,6 +252,7 @@ SysFrame *process_exit_status(Cpu *cpu, u32 status) {
     space_destroy(space);
     if (chain->depth) {
         u32 depth = --chain->depth;
+        process_wait_end(&chain->spaces[depth], false, clock_ns());
         enter_space(cpu, &chain->spaces[depth]);
         chain->resume[depth].rax = status;
         return &chain->resume[depth];

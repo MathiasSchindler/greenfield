@@ -401,9 +401,9 @@ static void show_help(const char *name) {
     BOOT_PRINT("hardware: lspci, rtl8168, lsusb, meminfo, cpuinfo, dmesg, uptime\n");
     BOOT_PRINT("network: netinfo, dhcp, dig, ping, traceroute, netcat\n");
 #ifdef GREENFIELD_GND
-    BOOT_PRINT("scheduler: cpuburn [ms] &, gnd PORT &, jobs, wait [JOB_ID], time COMMAND\n");
+    BOOT_PRINT("scheduler: ps, top, cpuburn [ms] &, gnd PORT &, jobs, wait [JOB_ID], time COMMAND\n");
 #else
-    BOOT_PRINT("scheduler: cpuburn [ms] &, docs &, jobs, wait [JOB_ID], time COMMAND\n");
+    BOOT_PRINT("scheduler: ps, top, cpuburn [ms] &, docs &, jobs, wait [JOB_ID], time COMMAND\n");
 #endif
     BOOT_PRINT("editing: clear the screen with clear; Tab completes; Up/Down recall; Ctrl+R searches\n");
 }

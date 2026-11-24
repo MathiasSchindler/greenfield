@@ -660,12 +660,21 @@ static u32 smt_width(u32 *shift) {
 }
 
 static void cpu_info(BootCpuInfo *out) {
-    BootCpuInfo info = {.online = 1 + secondary_count, .cores = secondary_count ? 0 : 1};
+    BootCpuInfo info;
+    void *bytes = &info;
+    usize size = sizeof info;
+    __asm__ volatile("rep stosb" : "+D"(bytes), "+c"(size) : "a"(0u) : "memory");
+    info.online = 1 + secondary_count;
+    info.cores = secondary_count ? 0 : 1;
 #ifdef GREENFIELD_UEFI
     info.firmware = uefi_devices.cpus;
 #endif
     info.apic_ids[0] = boot_cpu.apic_id;
-    for (u32 i = 0; i < secondary_count; i++) info.apic_ids[i + 1] = ap_cpus[i].apic_id;
+    for (u32 i = 0; i < secondary_count; i++) {
+        info.apic_ids[i + 1] = ap_cpus[i].apic_id;
+        info.ap_busy_ticks[i + 1] = load_relaxed(&ap_cpus[i].ap_busy_ticks);
+        info.ap_clock_errors[i + 1] = load_relaxed(&ap_cpus[i].ap_clock_errors);
+    }
     u32 shift = 0;
     info.threads_per_core = smt_width(&shift);
     if (info.threads_per_core) {
@@ -905,6 +914,7 @@ u32 join_secondary(Cpu *target) {
     // The halted parent never uses the allocator or devices concurrently with the child.
     while (load_acquire(&work->state) != DISPATCH_DONE) interrupt_wait();
     u32 status = work->status;
+    work->space->ap_ticks += work->run_ticks;
     work->space = 0;
     store_release(&work->state, DISPATCH_IDLE);
     return status;
@@ -913,6 +923,12 @@ u32 join_secondary(Cpu *target) {
 _Noreturn void exit_secondary(Cpu *cpu, u32 status) {
     if (load_relaxed(&cpu->dispatch.state) != DISPATCH_RUNNING ||
         cpu->dispatch.space != cpu->current) panic("secondary CPU exited without a job");
+    u64 end = boot_tsc();
+    u64 ticks = 0;
+    if (end >= cpu->ap_run_started) ticks = end - cpu->ap_run_started;
+    else __atomic_store_n(&cpu->ap_clock_errors, load_relaxed(&cpu->ap_clock_errors) + 1, __ATOMIC_RELAXED);
+    cpu->dispatch.run_ticks = ticks;
+    __atomic_store_n(&cpu->ap_busy_ticks, load_relaxed(&cpu->ap_busy_ticks) + ticks, __ATOMIC_RELAXED);
     if (cpu->current->query_worker) query_watchdog(false);
     // Detach and flush locally before the parent is allowed to free these pages.
     leave_space(cpu);
@@ -985,6 +1001,8 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_JOB:
     case BOOT_NET_IDLE:
     case BOOT_QUERY_WAIT:
+    case BOOT_PROCESSES:
+    case BOOT_SLEEP:
         return scheduler_call(cpu, frame, arg, len);
     case BOOT_QUERY_OPEN:
     case BOOT_QUERY_SUBMIT:

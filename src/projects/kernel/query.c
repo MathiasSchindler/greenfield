@@ -1,4 +1,5 @@
 #include "query.h"
+#include "kernel.h"
 #include "process.h"
 
 enum { WORKERS = 3, WATCHDOG_TICKS = 250000000 };
@@ -48,6 +49,22 @@ bool query_ready(const Space *owner, usize ticket) {
     if (owner != pool_owner || !ticket || ticket > WORKERS) return true;
     struct QuerySlot *slot = &slots[ticket - 1];
     return !slot->running || load_acquire(&slot->running->dispatch.state) == DISPATCH_DONE;
+}
+
+void query_report(BootProcessList *list) {
+    for (usize i = 0; i < WORKERS; i++) {
+        const struct QuerySlot *slot = &slots[i];
+        if (!slot->space.vm.root) continue;
+        const Cpu *cpu = slot->running;
+        u32 dispatch = cpu ? load_acquire(&cpu->dispatch.state) : DISPATCH_IDLE;
+        u32 state = dispatch == DISPATCH_RUNNING ? BOOT_PROC_RUNNING :
+                    dispatch == DISPATCH_QUEUED ? BOOT_PROC_READY : BOOT_PROC_WORKER_IDLE;
+        if (list->count == BOOT_PROC_MAX) panic("process snapshot exceeds capacity");
+        BootProcess *row = &list->rows[list->count++];
+        process_report(row, &slot->space, list->now_ns,
+                       state == BOOT_PROC_WORKER_IDLE ? BOOT_PROC_NO_CPU : cpu->id, state);
+        if (dispatch == DISPATCH_DONE) row->ap_ticks += cpu->dispatch.run_ticks;
+    }
 }
 
 void query_close(Space *owner) {

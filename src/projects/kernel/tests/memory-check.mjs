@@ -17,6 +17,7 @@ withMemory[machine + 1] += ",max-ram-below-4g=256M";
 
 const prompt = "greenfield> ";
 const commands = [
+    ["meminfo", []],
     ["memprobe fault", ["exit status 134"]],
     ["memprobe", ["memprobe: touched 1 GiB and reused pages across a 7 GiB reservation"]],
     ["queryprobe large", ["queryprobe: search ran on distinct secondary CPUs",
@@ -24,6 +25,7 @@ const commands = [
     ["queryprobe fault", ["exit status 142"]],
     ["queryprobe", ["queryprobe: search ran on distinct secondary CPUs",
         "queryprobe: immutable snapshot, isolated page fault, timeout, and worker replacement verified"]],
+    ["meminfo", []],
     ["shutdown", ["shutdown: powering off guest", "kernel: shutdown complete; all allocated pages reclaimed"]],
 ];
 const guest = spawn(qemu, withMemory, { stdio: ["pipe", "pipe", "inherit"], signal });
@@ -45,10 +47,19 @@ try {
     if (fault) throw fault;
     assert.equal(exit, 33);
     assert.equal(index, commands.length);
-    assert.equal(output, [
+    const memory = [];
+    const transcript = output.replace(
+        /^MemTotal: (\d+) KiB\nMemFree: (\d+) KiB\nMemUsed: (\d+) KiB\nMemAbove4GiB: (\d+) KiB\nMemPeakUsed: (\d+) KiB\nMemAllocFailures: 0\nMemQuarantined: 0 KiB\n/gm,
+        (_, ...fields) => { memory.push(fields.slice(0, 5).map(Number)); return ""; });
+    assert.equal(transcript, [
         "kernel: SMP verified 4 CPUs", "kernel: x86-64 booted", "init: starting shell",
         ...commands.flatMap(([command, lines]) => [prompt + command, ...lines]), "",
     ].join("\n"));
+    assert.equal(memory.length, 2);
+    const [[total, free, used, high, initialPeak], after] = memory;
+    assert(high > 4 * 1024 * 1024 && high <= total && total === free + used);
+    assert.deepEqual(after.slice(0, 4), memory[0].slice(0, 4));
+    assert(after[4] >= used + 1024 * 1024 && after[4] > initialPeak && after[4] <= total);
     console.log("PASS: GiB-scale memory above 4 GiB, user fault isolation, AP query recovery, and owner teardown");
 } finally {
     if (guest.exitCode === null && guest.signalCode === null) guest.kill("SIGKILL");

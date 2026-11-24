@@ -52,6 +52,8 @@ static bool active;
 static Conn connections[CONNECTIONS];
 static Payload pool[BUFFERS];
 static u32 buffers_used, buffers_peak;
+static u32 connections_used, connections_peak;
+static u64 connection_full;
 static u64 fast_retransmits, timeout_retransmits, reordered_bytes;
 static u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
 static u64 reclaimed_closes;
@@ -96,7 +98,10 @@ static usize queued;
 
 static bool claim_payload(Conn *c) {
 #ifdef GREENFIELD_TCP_CLOSE_RESERVE
-    if (buffers_used == BUFFERS && (c->state != WAIT_DATA || !retain_close())) return false;
+    if (buffers_used == BUFFERS && (c->state != WAIT_DATA || !retain_close())) {
+        payload_full++;
+        return false;
+    }
 #endif
     for (usize i = 0; i < BUFFERS; i++) {
         Payload *p = &pool[i];
@@ -107,6 +112,7 @@ static bool claim_payload(Conn *c) {
         buffers_peak = (u32)max_size(buffers_peak, ++buffers_used);
         return true;
     }
+    payload_full++;
     return false;
 }
 
@@ -128,10 +134,18 @@ static void release_buffers(Conn *c) {
 #endif
 }
 
+static void claim_conn(Conn *c, u32 state) {
+    c->state = state;
+    connections_used++;
+    connections_peak = (u32)max_size(connections_peak, connections_used);
+}
+
 static void free_conn(Conn *c) {
+    if (c->state == FREE) return;
     release_buffers(c);
     if (c->outbound && c->local) net_unbind(BOOT_NET_TCP, c->local);
     c->state = FREE;
+    connections_used--;
 }
 
 static Conn *reclaim_closed_slot(void) {
@@ -484,7 +498,7 @@ static void incoming(u8 *packet, usize len) {
         if (!limit) return;
         if (!free_slot) free_slot = reclaim_closed_slot();
         if (!free_slot) free_slot = reclaim_idle_slot();
-        if (!free_slot) { backlog_full++; return; }
+        if (!free_slot) { backlog_full++; connection_full++; return; }
         c = free_slot;
         memset(c, 0, sizeof *c);
         memcpy(c->mac, packet + 6, 6);
@@ -496,7 +510,7 @@ static void incoming(u8 *packet, usize len) {
         c->window = c->max_window = get16(tcp + 14);
         init_sender(c, limit);
         c->accept_deadline = time_ns() + HANDSHAKE_NS;
-        c->state = HANDSHAKE;
+        claim_conn(c, HANDSHAKE);
         c->flight = SYN;
         return;
     }
@@ -608,7 +622,6 @@ static void incoming(u8 *packet, usize len) {
             return;
         }
         if (!claim_payload(c)) {
-            payload_full++;
             (void)segment(c, c->snd, RST | ACK, 0, 0);
             free_conn(c);
             return;
@@ -718,7 +731,7 @@ i64 tcp_connect_until(Net *net, u32 address, unsigned short port, u64 end) {
     if (!port || listener || !net_route(net, address) || time_ns() >= end) return TCP_CLOSED;
     usize slot = 0;
     while (slot < CONNECTIONS && connections[slot].state != FREE) slot++;
-    if (slot == CONNECTIONS) return TCP_CLOSED;
+    if (slot == CONNECTIONS) { connection_full++; return TCP_CLOSED; }
     active = true;
     memcpy(mac, net->mac, 6);
     put32(guest_ip, net->config.address);
@@ -737,7 +750,7 @@ i64 tcp_connect_until(Net *net, u32 address, unsigned short port, u64 end) {
     }
     c->remote = port;
     c->snd = (u32)now;
-    c->state = CONNECTING;
+    claim_conn(c, CONNECTING);
     c->flight = SYN;
     c->outbound = c->accepted = true;
     while (c->state == CONNECTING && time_ns() < end) {
@@ -907,16 +920,17 @@ void tcp_close(u64 handle) {
 }
 
 TcpMetrics tcp_metrics(void) {
-    u64 slots = 0, waiting = 0;
+    u64 waiting = 0;
     for (usize i = 0; i < CONNECTIONS; i++) {
-        slots += connections[i].state != FREE;
         waiting += connections[i].state == WAIT_DATA && !connections[i].closing;
     }
     TcpMetrics metrics = {.pool_bytes = sizeof pool, .pool_peak = buffers_peak,
         .fast_retransmits = fast_retransmits, .timeout_retransmits = timeout_retransmits,
         .reordered_bytes = reordered_bytes, .bad_checksums = bad_checksums, .backlog_full = backlog_full,
         .payload_full = payload_full, .tx_deferrals = tx_deferrals, .older_acks = older_acks,
-        .connection_slots = slots, .buffers_used = buffers_used, .reclaimed_closes = reclaimed_closes,
+        .connection_slots = connections_used, .buffers_used = buffers_used, .reclaimed_closes = reclaimed_closes,
+        .connection_capacity = CONNECTIONS, .connection_peak = connections_peak,
+        .connection_full = connection_full, .buffer_capacity = BUFFERS,
         .awaiting_data = waiting, .reclaimed_idle = reclaimed_idle,
         .handshake_timeouts = handshake_timeouts, .idle_timeouts = idle_timeouts};
 #ifdef GREENFIELD_TCP_CLOSE_RESERVE

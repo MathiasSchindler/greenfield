@@ -375,6 +375,7 @@ $(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/rtl8168.user.o: $(SHARED)/rtl8168_info.h
+$(BUILD)/ps.user.o $(BUILD)/top.user.o: $(ROOT)/src/userland/process_commands.h
 
 $(BUILD)/%.user.elf: $(BUILD)/%.user.o user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined -z max-page-size=4096 -T user.ld $< -o $@

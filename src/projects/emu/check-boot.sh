@@ -89,6 +89,7 @@ echo 'PASS: file utilities, shell search, diagnostic commands, and virtual syste
 status=0
 result=$("$timeout" 10 "$emu" "$build/kernel.bin" --ram-mib 16 --max-steps 12000000 \
     --serial-input 'probe
+meminfo
 probe --quick -v
 exit
 ' 2>&1) || status=$?
@@ -96,6 +97,12 @@ transcript=$(printf '%s\n' "$result" | tr -d '\r')
 printf '%s\n' "$transcript"
 if [ "$status" -ne 0 ] ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'probe: FAIL vm/commit' ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'MemAllocFailures: 1' ||
+    ! printf '%s\n' "$transcript" | awk '
+        /^MemUsed:/ { used = $2 }
+        /^MemPeakUsed:/ { peak = $2 }
+        END { exit !(used > 0 && peak > used) }
+    ' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'exit status 1' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'probe: SKIP VM (--quick)' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'exit status 7' ||
@@ -104,3 +111,24 @@ if [ "$status" -ne 0 ] ||
     exit 1
 fi
 echo 'PASS: probe named its commit failure under memory pressure'
+
+result=$("$timeout" 15 "$emu" "$build/kernel.bin" --max-steps 45000000 --serial-input 'cpuburn 12 &
+cpuburn 12 &
+wait 2
+ps
+wait 1
+top 1
+exit
+' 2>&1) || { printf '%s\n' "$result"; exit 1; }
+transcript=$(printf '%s\n' "$result" | tr -d '\r')
+printf '%s\n' "$transcript"
+printf '%s\n' "$transcript" | awk '
+    $3 == 1 && $4 == 0 && $5 == "done" && $16 == "cpuburn" {
+        ready = $12; longest = $13; blocked = $14
+    }
+    $5 == "child" && $16 == "shell" && $14 > 0 { shellWaited = 1 }
+    /^top sample 1$/ { sampled = 1 }
+    /^Jobs: 0\/8 peak 2 full 0$/ { reaped = 1 }
+    END { exit !(ready >= longest && longest > 0 && blocked == 0 && shellWaited && sampled && reaped) }
+'
+echo 'PASS: deterministic BSP queue wait, job pressure, and top snapshot'

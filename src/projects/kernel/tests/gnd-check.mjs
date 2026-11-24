@@ -125,6 +125,11 @@ try {
     else assert.equal(beforeQuery.apWorkers, 0);
     assert.equal(beforeQuery.blockReads, 0);
     assert.equal(beforeQuery.records, snapshot ? 10461152 : 2);
+    assert(beforeQuery.tcpConnectionSlots > 0 && beforeQuery.tcpConnectionSlots <= beforeQuery.tcpConnectionPeak);
+    assert(beforeQuery.tcpConnectionPeak <= beforeQuery.tcpConnectionCapacity);
+    assert.equal(beforeQuery.tcpConnectionFull, 0);
+    assert(beforeQuery.tcpBuffersUsed > 0 && beforeQuery.tcpBuffersUsed <= beforeQuery.tcpBufferPeak);
+    assert(beforeQuery.tcpBufferPeak <= beforeQuery.tcpBufferCapacity);
     if (ram) {
         assert.equal(beforeQuery.snapshotVersion, 2);
         assert.equal(beforeQuery.residentSnapshotBytes, beforeQuery.snapshotBytes);
