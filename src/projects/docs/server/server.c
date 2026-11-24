@@ -303,6 +303,14 @@ static void net_load(Client *c) {
     METRIC(payload_full);
     METRIC(tx_deferrals);
     METRIC(older_acks);
+    METRIC(reclaimed_closes);
+    METRIC(close_reserve_bytes);
+    METRIC(retained_closes);
+    METRIC(retained_in_use);
+    METRIC(awaiting_data);
+    METRIC(reclaimed_idle);
+    METRIC(handshake_timeouts);
+    METRIC(idle_timeouts);
 #undef METRIC
     out_text(&out, "}\n");
     response(c, "application/json", (const u8 *)out.data, (u32)out.used, false);

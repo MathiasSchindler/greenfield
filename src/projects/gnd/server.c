@@ -283,6 +283,14 @@ static u32 response(const Server *s, Client *c, Writer *out, Arena *a, u32 *mime
         TcpMetrics tcp = tcp_metrics();
         append(out, STR(",\"tcpPayloadFull\":")); number(out, tcp.payload_full);
         append(out, STR(",\"tcpBacklogFull\":")); number(out, tcp.backlog_full);
+        append(out, STR(",\"tcpReclaimedCloses\":")); number(out, tcp.reclaimed_closes);
+        append(out, STR(",\"tcpCloseReserveBytes\":")); number(out, tcp.close_reserve_bytes);
+        append(out, STR(",\"tcpRetainedCloses\":")); number(out, tcp.retained_closes);
+        append(out, STR(",\"tcpRetainedInUse\":")); number(out, tcp.retained_in_use);
+        append(out, STR(",\"tcpAwaitingData\":")); number(out, tcp.awaiting_data);
+        append(out, STR(",\"tcpReclaimedIdle\":")); number(out, tcp.reclaimed_idle);
+        append(out, STR(",\"tcpHandshakeTimeouts\":")); number(out, tcp.handshake_timeouts);
+        append(out, STR(",\"tcpIdleTimeouts\":")); number(out, tcp.idle_timeouts);
         append(out, STR(",\"tcpConnectionSlots\":")); number(out, tcp.connection_slots);
         append(out, STR(",\"tcpBuffersUsed\":")); number(out, tcp.buffers_used);
         append(out, STR(",\"blockReads\":")); number(out, index_block_reads(idx));

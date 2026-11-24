@@ -6,9 +6,10 @@ enum {
     ETHER = 14, IP = 20, TCP = 20,
     FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16, MAX_RETRIES = 12
 };
-enum { FREE, HANDSHAKE, CONNECTING, ESTABLISHED, DEAD };
+enum { FREE, HANDSHAKE, CONNECTING, WAIT_DATA, ESTABLISHED, DEAD };
 #define RETRY_NS 200000000ull
 #define MAX_RETRY_NS (2 * NET_SECOND)
+#define HANDSHAKE_NS (2 * NET_SECOND)
 #define ACCEPT_NS (5 * NET_SECOND)
 #define LINGER_NS 3000000000ull
 
@@ -17,8 +18,19 @@ typedef struct Payload {
     u8 rx[RX_SIZE], tx[TX_SIZE], ahead[RX_SIZE / 8];
 } Payload;
 
+#ifdef GREENFIELD_TCP_CLOSE_RESERVE
+enum { CLOSE_BUFFERS = 8 };
+typedef struct CloseBuffer {
+    bool used;
+    u8 tx[MSS];
+} CloseBuffer;
+#endif
+
 typedef struct Conn {
     Payload *payload;
+#ifdef GREENFIELD_TCP_CLOSE_RESERVE
+    CloseBuffer *retained;
+#endif
     u8 mac[6], ip[4];
     u32 local, remote, window, snd, rcv, state, peer_mss, window_seq, window_ack;
     u32 max_window, path_mss, mtu_end;
@@ -42,12 +54,50 @@ static Payload pool[BUFFERS];
 static u32 buffers_used, buffers_peak;
 static u64 fast_retransmits, timeout_retransmits, reordered_bytes;
 static u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
+static u64 reclaimed_closes;
+static u64 reclaimed_idle, handshake_timeouts, idle_timeouts;
+#ifdef GREENFIELD_TCP_CLOSE_RESERVE
+static CloseBuffer close_pool[CLOSE_BUFFERS];
+static u64 retained_closes, retained_in_use;
+static void release_payload(Conn *c);
+
+static bool retain_close(void) {
+    if (retained_in_use == CLOSE_BUFFERS) return false;
+    Conn *oldest = 0;
+    for (usize i = 0; i < CONNECTIONS; i++) {
+        Conn *c = &connections[i];
+        if (c->state == ESTABLISHED && c->closing && !c->outbound && c->payload &&
+            !c->loan && c->tx_len && c->tx_len <= MSS &&
+            (!oldest || c->linger < oldest->linger)) oldest = c;
+    }
+    if (!oldest) return false;
+    for (usize i = 0; i < CLOSE_BUFFERS; i++) {
+        CloseBuffer *p = &close_pool[i];
+        if (p->used) continue;
+        usize first = min_size(oldest->tx_len, TX_SIZE - oldest->tx_head);
+        memcpy(p->tx, oldest->payload->tx + oldest->tx_head, first);
+        if (first < oldest->tx_len)
+            memcpy(p->tx + first, oldest->payload->tx, oldest->tx_len - first);
+        oldest->tx_head = 0;
+        oldest->retained = p;
+        p->used = true;
+        retained_closes++;
+        retained_in_use++;
+        release_payload(oldest);
+        return true;
+    }
+    die("TCP closing-buffer accounting mismatch");
+}
+#endif
 static u32 sequence;
 static u32 ephemeral;
 static BootNetFrame outgoing[BOOT_NET_BATCH_MAX];
 static usize queued;
 
 static bool claim_payload(Conn *c) {
+#ifdef GREENFIELD_TCP_CLOSE_RESERVE
+    if (buffers_used == BUFFERS && (c->state != WAIT_DATA || !retain_close())) return false;
+#endif
     for (usize i = 0; i < BUFFERS; i++) {
         Payload *p = &pool[i];
         if (p->used) continue;
@@ -67,10 +117,37 @@ static void release_payload(Conn *c) {
     buffers_used--;
 }
 
-static void free_conn(Conn *c) {
+static void release_buffers(Conn *c) {
     release_payload(c);
+#ifdef GREENFIELD_TCP_CLOSE_RESERVE
+    if (c->retained) {
+        c->retained->used = false;
+        c->retained = 0;
+        retained_in_use--;
+    }
+#endif
+}
+
+static void free_conn(Conn *c) {
+    release_buffers(c);
     if (c->outbound && c->local) net_unbind(BOOT_NET_TCP, c->local);
     c->state = FREE;
+}
+
+static Conn *reclaim_closed_slot(void) {
+    Conn *oldest = 0;
+    // The application, response data, and local FIN are all done; only the peer FIN is missing.
+    for (usize i = 0; i < CONNECTIONS; i++) {
+        Conn *c = &connections[i];
+        if (c->state == ESTABLISHED && c->closing && !c->outbound && !c->payload &&
+            !c->tx_len && c->fin_sent && !c->flight && !c->ack && !c->eof &&
+            (!oldest || c->linger < oldest->linger)) oldest = c;
+    }
+    if (oldest) {
+        free_conn(oldest);
+        reclaimed_closes++;
+    }
+    return oldest;
 }
 
 static u32 get16(const u8 *p) { return (u32)p[0] << 8 | p[1]; }
@@ -87,6 +164,18 @@ static u32 sum16(u32 sum, const u8 *p, usize n) {
 static u32 checksum(u32 sum) {
     while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
     return sum ^ 0xffffu;
+}
+
+static void copy_owned_tx(u8 *dst, const Conn *c, usize offset, usize n) {
+#ifdef GREENFIELD_TCP_CLOSE_RESERVE
+    if (c->retained) {
+        memcpy(dst, c->retained->tx + c->tx_head + offset, n);
+        return;
+    }
+#endif
+    usize start = (c->tx_head + offset) % TX_SIZE, first = min_size(n, TX_SIZE - start);
+    memcpy(dst, c->payload->tx + start, first);
+    if (first < n) memcpy(dst + first, c->payload->tx, n - first);
 }
 
 static bool flush_packets(void) {
@@ -133,11 +222,7 @@ static bool segment(const Conn *c, u32 seq, u8 flags, usize offset, usize n) {
     }
     if (n) {
         usize owned = c->loan ? (offset < c->loan_at ? min_size(n, c->loan_at - offset) : 0) : n;
-        if (owned) {
-            usize start = (c->tx_head + offset) % TX_SIZE, first = min_size(owned, TX_SIZE - start);
-            memcpy(tcp + header, c->payload->tx + start, first);
-            if (first < owned) memcpy(tcp + header + first, c->payload->tx, owned - first);
-        }
+        if (owned) copy_owned_tx(tcp + header, c, offset, owned);
         if (owned < n) {
             packet->tail = c->loan + (offset + owned - c->loan_at);
             packet->tail_len = (u32)(n - owned);
@@ -154,6 +239,30 @@ static bool segment(const Conn *c, u32 seq, u8 flags, usize offset, usize n) {
     put16(tcp + 16, checksum(sum));
     packet->len = (u32)(ETHER + IP + header + n);
     queued++;
+    return true;
+}
+
+static Conn *reclaim_idle_slot(void) {
+    Conn *oldest = 0;
+    for (usize i = 0; i < CONNECTIONS; i++) {
+        Conn *c = &connections[i];
+        if (c->state == WAIT_DATA && !c->closing &&
+            (!oldest || c->accept_deadline < oldest->accept_deadline)) oldest = c;
+    }
+    if (!oldest || !segment(oldest, oldest->snd, RST | ACK, 0, 0)) return 0;
+    free_conn(oldest);
+    reclaimed_idle++;
+    return oldest;
+}
+
+static bool expire_unaccepted(Conn *c, u64 now) {
+    if (c->accepted || now < c->accept_deadline) return false;
+    if (c->state == HANDSHAKE) handshake_timeouts++;
+    if (c->state == WAIT_DATA && !c->closing) {
+        idle_timeouts++;
+        (void)segment(c, c->snd, RST | ACK, 0, 0);
+    }
+    free_conn(c);
     return true;
 }
 
@@ -368,14 +477,14 @@ static void incoming(u8 *packet, usize len) {
     }
 
     if ((flags & (SYN | ACK | FIN | RST)) == SYN) {
-        if (c) {
-            if (c->state == HANDSHAKE && c->rcv == seq + 1) c->retry = 0;
-            return;
-        }
+        if (c) return; /* Retransmit SYN-ACK only on its existing timer. */
         if (!listener || local != listener) return;
-        if (!free_slot || handshakes >= HANDSHAKES) { backlog_full++; return; }
+        if (handshakes >= HANDSHAKES) { backlog_full++; return; }
         u32 limit = peer_mss(tcp + TCP, header - TCP);
         if (!limit) return;
+        if (!free_slot) free_slot = reclaim_closed_slot();
+        if (!free_slot) free_slot = reclaim_idle_slot();
+        if (!free_slot) { backlog_full++; return; }
         c = free_slot;
         memset(c, 0, sizeof *c);
         memcpy(c->mac, packet + 6, 6);
@@ -386,12 +495,13 @@ static void incoming(u8 *packet, usize len) {
         c->rcv = seq + 1;
         c->window = c->max_window = get16(tcp + 14);
         init_sender(c, limit);
-        c->accept_deadline = time_ns() + ACCEPT_NS;
+        c->accept_deadline = time_ns() + HANDSHAKE_NS;
         c->state = HANDSHAKE;
         c->flight = SYN;
         return;
     }
     if (!c) return;
+    if (!c->accepted && expire_unaccepted(c, time_ns())) return;
     if (c->state == CONNECTING) {
         if (!c->retries || ack != c->snd + 1) return;
         if ((flags & (RST | ACK)) == (RST | ACK)) { closed(c); return; }
@@ -462,15 +572,13 @@ static void incoming(u8 *packet, usize len) {
         c->sent -= progress;
         c->snd = ack;
         if (c->state == HANDSHAKE) {
-            if (!claim_payload(c)) {
-                payload_full++;
-                (void)segment(c, ack, RST, 0, 0);
-                free_conn(c);
-                return;
-            }
-            c->state = ESTABLISHED;
+            c->state = WAIT_DATA;
+            c->accept_deadline = now + ACCEPT_NS;
         }
-        if (!c->tx_len) c->flight = 0;
+        if (!c->tx_len) {
+            c->flight = 0;
+            if (c->closing) release_buffers(c);
+        }
         c->retry = c->sent ? now + c->rto : 0;
         c->retries = 0;
     } else if (!older_ack && !c->mtu_recovery && c->flight == PSH && c->sent && !c->retries && c->window &&
@@ -485,6 +593,27 @@ static void incoming(u8 *packet, usize len) {
         }
     } else if (!older_ack && !c->fast_recovery) {
         c->dup_acks = 0;
+    }
+    if (c->state == WAIT_DATA) {
+        if (c->closing) {
+            if (occupied) c->ack = true;
+            return;
+        }
+        if (!n) {
+            if ((flags & FIN) && seq == c->rcv) {
+                c->rcv++;
+                c->closing = c->eof = c->ack = true;
+                c->linger = time_ns() + LINGER_NS;
+            }
+            return;
+        }
+        if (!claim_payload(c)) {
+            payload_full++;
+            (void)segment(c, c->snd, RST | ACK, 0, 0);
+            free_conn(c);
+            return;
+        }
+        c->state = ESTABLISHED;
     }
     if (c->state != ESTABLISHED) return;
     if (!older_ack && (seq_before(c->window_seq, seq) ||
@@ -568,7 +697,7 @@ static void send_queued(Conn *c, u64 now) {
     }
 }
 
-bool tcp_listen(unsigned short port) {
+bool tcp_listen_requests(unsigned short port) {
     Net net;
     if (!port || listener || active || !net_open(&net, false) || !net.config.address ||
         time_ns() >= net.config.expires) return false;
@@ -642,10 +771,7 @@ void tcp_pump(void) {
     for (usize i = 0; i < CONNECTIONS; i++) {
         Conn *c = &connections[i];
         if (c->state == FREE || c->state == DEAD) continue;
-        if (!c->accepted && now >= c->accept_deadline) {
-            free_conn(c);
-            continue;
-        }
+        if (expire_unaccepted(c, now)) continue;
         if (!c->flight && (c->closing || c->finish) && !c->fin_sent) {
             c->flight = FIN;
             c->retries = 0;
@@ -666,10 +792,7 @@ void tcp_pump(void) {
             u32 seq = c->snd + (u32)c->sent;
             if (segment(c, seq, ACK, 0, 0)) c->ack = false;
         }
-        if (c->closing) {
-            if (!c->tx_len) release_payload(c);
-            if ((!c->flight && c->eof && !c->ack) || now >= c->linger) free_conn(c);
-        }
+        if (c->closing && ((!c->flight && c->eof && !c->ack) || now >= c->linger)) free_conn(c);
     }
     if (!flush_packets()) {
         // A full device queue may defer frames to the next pump, after a cancel.
@@ -779,13 +902,27 @@ void tcp_close(u64 handle) {
         c->closing = true;
         c->rx_len = 0;
         c->linger = time_ns() + LINGER_NS;
+        if (!c->tx_len) release_payload(c);
     }
 }
 
 TcpMetrics tcp_metrics(void) {
-    u64 slots = 0;
-    for (usize i = 0; i < CONNECTIONS; i++) slots += connections[i].state != FREE;
-    return (TcpMetrics){sizeof pool, buffers_peak, fast_retransmits, timeout_retransmits,
-                        reordered_bytes, bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks,
-                        slots, buffers_used};
+    u64 slots = 0, waiting = 0;
+    for (usize i = 0; i < CONNECTIONS; i++) {
+        slots += connections[i].state != FREE;
+        waiting += connections[i].state == WAIT_DATA && !connections[i].closing;
+    }
+    TcpMetrics metrics = {.pool_bytes = sizeof pool, .pool_peak = buffers_peak,
+        .fast_retransmits = fast_retransmits, .timeout_retransmits = timeout_retransmits,
+        .reordered_bytes = reordered_bytes, .bad_checksums = bad_checksums, .backlog_full = backlog_full,
+        .payload_full = payload_full, .tx_deferrals = tx_deferrals, .older_acks = older_acks,
+        .connection_slots = slots, .buffers_used = buffers_used, .reclaimed_closes = reclaimed_closes,
+        .awaiting_data = waiting, .reclaimed_idle = reclaimed_idle,
+        .handshake_timeouts = handshake_timeouts, .idle_timeouts = idle_timeouts};
+#ifdef GREENFIELD_TCP_CLOSE_RESERVE
+    metrics.close_reserve_bytes = sizeof close_pool;
+    metrics.retained_closes = retained_closes;
+    metrics.retained_in_use = retained_in_use;
+#endif
+    return metrics;
 }

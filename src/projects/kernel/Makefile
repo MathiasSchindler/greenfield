@@ -16,6 +16,7 @@ KERNEL_THREADS ?= 1
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
 KERNEL_AP_READY ?= 0
+KERNEL_TCP_CLOSE_RESERVE ?= 0
 KERNEL_GND_PORT ?= 18084
 KERNEL_GND_RAM ?= 2G
 KERNEL_UEFI_LENOVO_XHCI ?= 0
@@ -69,9 +70,16 @@ endif
 endif
 comma := ,
 
+ifneq ($(KERNEL_TCP_CLOSE_RESERVE),0)
+ifneq ($(KERNEL_TCP_CLOSE_RESERVE),1)
+$(error KERNEL_TCP_CLOSE_RESERVE must be 0 or 1)
+endif
+endif
+
 ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
@@ -126,6 +134,7 @@ DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) start 
 NET_COMMON := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base os_greenfield arch net_greenfield dns_greenfield tcp_greenfield))
 DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
 	-DGREENFIELD_GUEST -ffunction-sections -fdata-sections -MMD -MP
+$(BUILD)/guest/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
 GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory os_greenfield io_greenfield tcp_greenfield net_greenfield arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode))
 GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch os_greenfield gnd_ap_worker gnd_reader))
 
@@ -201,6 +210,10 @@ kernel-net-check: $(IMAGE)
 
 kernel-network-check: $(IMAGE)
 	node tests/network-tools-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+
+.PHONY: kernel-churn-check
+kernel-churn-check: $(IMAGE)
+	node tests/network-churn-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
 kernel-docs-check: $(IMAGE)
 	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/docs-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)

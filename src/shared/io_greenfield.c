@@ -46,7 +46,7 @@ i64 io_resize_file(u64 handle, u64 size) {
 i64 io_listen_loopback(unsigned short *port) {
     /* This backend is reachable only through the guest NIC's loopback-only host forward. */
     if (!*port) *port = 18443;
-    return tcp_listen(*port) ? LISTENER : -19;
+    return tcp_listen_requests(*port) ? LISTENER : -19;
 }
 
 Io *io_create(Arena *arena, u32 depth) {

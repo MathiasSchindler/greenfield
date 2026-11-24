@@ -531,8 +531,28 @@ damaged segment is discarded and that a valid reordered segment carrying
 an older ACK still delivers its data without changing the send window.
 The test checks the exact bytes received by both peers. TCP respects the peer's MSS,
 backs off retransmissions, probes a closed receive window when data is
-pending, and expires inbound connections that the listener hasn't accepted
-after five seconds. This is not a LAN-readiness or full TCP conformance test.
+pending, and lets an unconfirmed passive handshake expire after two seconds.
+Duplicate SYNs do not accelerate the SYN-ACK retry timer. Docs and GND are
+client-first: a confirmed connection consumes no payload buffer or application
+slot until request data arrives. Inbound connections not accepted by the
+application expire five seconds after handshake completion. If all records
+are occupied, admission may replace the oldest confirmed connection that
+has not sent data, after trying the closed-record policy below. The server
+sends a reset when replacing an idle peer and attempts to notify idle peers
+when their deadline expires. `awaiting_data`, `reclaimed_idle`,
+`handshake_timeouts`, and `idle_timeouts` are exposed in Docs `/net-load`
+and as corresponding `tcp*` fields in GND `/health`.
+This is not a LAN-readiness or full TCP conformance test.
+Once the application closes, TCP releases the payload buffer as soon as the
+response has been acknowledged. It normally retains the connection record
+for up to three seconds for peer teardown. If all records are occupied, a
+valid new connection can replace the oldest inbound close that has no
+pending data or ACK and whose local FIN was already acknowledged. It may
+therefore no longer answer that old peer's late FIN. Established clients
+and closes with unacknowledged data or a pending local FIN are not reclaimed
+by this policy. `/net-load` (Docs) and `/health` (GND) count these reclaims
+separately from admission refusals. The handshake and payload pools remain
+finite; this is not protection against saturation of the NIC or those pools.
 The same fixture verifies a non-default Docs address, DHCP renewal and
 lease expiry, static-address conflict detection, DNS TCP fallback, ICMP
 Echo, and MTU recovery with and without ICMP feedback.
@@ -558,9 +578,10 @@ TCP pool usage, loss recovery, timer arms, queue publications, and device
 kicks. `/net-load` reports TCP checksum drops, admission limits,
 TX deferrals, and older ACKs. Set `KERNEL_NET_EVENT_IDX=0` when running the benchmark or
 `make kernel-docs-check` to exercise the flags-only fallback. The
-benchmark measures CPU time with two quiet subscribers, then verifies
-that they still exchange edits. Run with guest-appropriate timeouts on
-an otherwise quiet host.
+benchmark measures CPU time with two quiet subscribers, uses a short
+probe interval to account for the health checks' own TCP timer activity,
+then verifies that the subscribers still exchange edits. Run with
+guest-appropriate timeouts on an otherwise quiet host.
 
 Set `KERNEL_NETWORK_TURNOVER=1` to exercise HTTP keep-alive turnover
 without editors. It reports graceful closes and the request stage of
@@ -608,6 +629,45 @@ and recovery steps for that mode run without restarting it.
 These are short host/QEMU user-network runs, not TCP conformance or
 native NIC capacity tests. Use the isolated Ethernet fixture above to
 attribute failures to the guest TCP path rather than QEMU forwarding.
+
+`make kernel-churn-check KERNEL_TIMEOUT=45` runs a smaller Docs experiment
+directly on the private Ethernet fixture, without QEMU's TCP proxy.
+It samples live guest TCP occupancy from an established connection,
+measures when payload buffers and connection records become available
+after close, then compares rates of 25, 100, and 250 connections/s with
+normal closes, response ACKs held for 150 ms, and server FINs acknowledged
+without sending a peer FIN. It counts refusals, validates responses, and
+checks that the same established probe keeps replying and the guest
+returns to baseline occupancy after each run. Teardown times are upper
+bounds at the next successful gauge sample, not kernel trace timestamps.
+It fills the record table with confirmed peers that send no request and
+verifies that they leave payload storage available, that a new request and
+an existing idle connection can both get served, and that idle records
+expire. It also checks the retry and expiration of an unconfirmed handshake.
+Under record pressure it checks that a new well-behaved client gets a
+response, and that a connection whose local FIN is unacknowledged can
+still close normally.
+It also runs the forwarded Docs test's three-asset mix at 250 new
+connections/s for a comparison with larger responses.
+Set `KERNEL_CHURN_RESULTS` to a new absolute JSON filename to retain the
+results.
+
+For an A/B admission test, run the same check with
+`KERNEL_TCP_CLOSE_RESERVE=1`. This opt-in build adds eight TX-only
+buffers of 1,460 bytes each (about 12 KiB). Only when the full payload
+pool would reject an incoming connection does it move a small,
+copied response tail from a connection the application has already closed.
+It preserves retransmission, ACK and deadline state and does not move
+live connections, tails larger than one MSS, or DMA loans. It makes no
+assumptions about client IPs. The check holds seven closing responses
+open while trying twelve fast asset requests from the same IP, verifies
+the exact retransmitted tail after a partial ACK, and checks reclamation.
+It also fills the reserve and verifies that a fresh client gets through
+again after one retained close finishes.
+`/net-load` (Docs) and `/health` (GND) report the size, total moves and
+current occupancy. The reserve is bounded; a full reserve, slow live
+connections, larger unacknowledged responses, or a full connection table can still
+prevent admission. The default build retains the original policy.
 
 **Use disposable documents only.** Guest Docs is HTTP/WS-only, has no
 authentication, and sync only orders writes to a process-local RAM journal.

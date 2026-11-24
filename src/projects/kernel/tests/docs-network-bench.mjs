@@ -147,6 +147,8 @@ async function trial(image, label) {
         const writer = await peer(), reader = await peer();
         assert.deepEqual(await writer.next(), Buffer.of(4));
         assert.deepEqual(await reader.next(), Buffer.of(4));
+        const probeCosts = await diagnostics();
+        await delay(150, undefined, { signal: deadline });
         const beforeIdle = await diagnostics();
         await delay(150, undefined, { signal: deadline });
         const startIdleCpu = cpuMs(guest.pid);
@@ -154,9 +156,11 @@ async function trial(image, label) {
         const idleCpuMs = cpuMs(guest.pid) - startIdleCpu;
         const afterIdle = await diagnostics();
         const idleTimerArms = afterIdle ? afterIdle.timer_arms - beforeIdle.timer_arms : -1;
+        const probeTimerArms = beforeIdle ? beforeIdle.timer_arms - probeCosts.timer_arms : -1;
         if (afterIdle) {
-            // The health probes have their own TCP deadlines; a 50 ms periodic wait would arm ~25 timers.
-            assert(idleTimerArms <= 8, `quiet subscribed sockets armed ${idleTimerArms} timers including probes`);
+            // Both intervals end with a new connection. Only the longer one includes the quiet window.
+            assert(idleTimerArms - probeTimerArms <= 8,
+                `quiet subscribed sockets armed ${idleTimerArms} timers vs ${probeTimerArms} in the probe control`);
             assert(afterIdle.irq_waits > beforeIdle.irq_waits, "guest did not enter IRQ-only wait");
         }
         const contents = [];
@@ -241,7 +245,7 @@ async function trial(image, label) {
         return { mixedMs: elapsed, assetMiBs: bytes / 1048576 / (elapsed / 1000),
             editP99Ms: percentile(latency, 0.99), assetP99Ms: percentile(assetLatency, 0.99),
             assetFailures,
-            replayMs, loadCpuMs, idleCpuMs, idleTimerArms,
+            replayMs, loadCpuMs, idleCpuMs, idleTimerArms, probeTimerArms,
             dmaBytes: counters.dma_payload_bytes ?? 0, interrupts: counters.net_interrupts ?? 0,
             poolKiB: network ? network.pool_bytes / 1024 : -1, poolPeak: network?.pool_peak ?? -1,
             txPeak: network?.tx_peak ?? -1, txFull: network?.tx_full ?? -1,

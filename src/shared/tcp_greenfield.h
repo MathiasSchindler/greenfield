@@ -7,11 +7,14 @@ enum { TCP_AGAIN = -2, TCP_CLOSED = -3 };
 typedef struct TcpMetrics {
     u64 pool_bytes, pool_peak, fast_retransmits, timeout_retransmits, reordered_bytes;
     u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
-    u64 connection_slots, buffers_used;
+    u64 connection_slots, buffers_used, reclaimed_closes;
+    u64 close_reserve_bytes, retained_closes, retained_in_use;
+    u64 awaiting_data, reclaimed_idle, handshake_timeouts, idle_timeouts;
 } TcpMetrics;
 TcpMetrics tcp_metrics(void);
 
-bool tcp_listen(unsigned short port);
+/* For client-first protocols: accept only after receiving request data. */
+bool tcp_listen_requests(unsigned short port);
 i64 tcp_connect(Net *net, u32 address, unsigned short port);
 i64 tcp_connect_until(Net *net, u32 address, unsigned short port, u64 deadline);
 void tcp_wait(u64 deadline);
