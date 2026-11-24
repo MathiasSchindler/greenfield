@@ -20,6 +20,13 @@ wakeup, internalization, size-policy and VM measurements, including regressions.
 
 ## Shared runtime
 
+[src/system/greenfield](../../src/system/greenfield/) contains the guest
+runtime: the boot syscall wrapper, completion-based I/O, IPv4/TCP/DNS,
+and the Docs guest entry and platform adapter. The kernel selects these
+sources separately from the hosted runtime. Shared TLS keeps the same
+state layout in both builds; callers can request handshake timing without
+changing that state.
+
 [src/shared](../../src/shared/) contains an initial implementation, not a
 certified implementation of every requirement in the specifications:
 

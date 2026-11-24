@@ -391,7 +391,7 @@ typedef struct FlightWork {
 } FlightWork;
 
 static bool server_flight(Ctx *ctx, Tls13Server *s, const Tls13ServerCredentials *creds,
-                          u8 *flight, usize *out_len) {
+                          u8 *flight, usize *out_len, Tls13FlightTiming *timing) {
     Tls13ClientHelloInfo client;
     if (tls13_parse_client_hello(s->handshake, s->used, &client)) return false;
     Scratch scratch = scratch_begin(ctx, 0);
@@ -423,13 +423,9 @@ static bool server_flight(Ctx *ctx, Tls13Server *s, const Tls13ServerCredentials
     used += n;
     tls13_transcript_update(&w->transcript, w->messages, used);
     tls13_transcript_final(&w->transcript, w->hash);
-#ifdef GREENFIELD_DOCS_TLS
-    u64 sign_started = time_ns();
-#endif
+    u64 sign_started = timing ? time_ns() : 0;
     if (tls13_build_certificate_verify(creds, w->hash, w->messages + used, sizeof w->messages - used, &n)) goto done;
-#ifdef GREENFIELD_DOCS_TLS
-    s->flight_sign_ns = time_ns() - sign_started;
-#endif
+    if (timing) timing->signing_ns = time_ns() - sign_started;
     tls13_transcript_update(&w->transcript, w->messages + used, n);
     used += n;
     tls13_transcript_final(&w->transcript, w->hash);
@@ -458,7 +454,7 @@ done:
 }
 
 int tls13_server_record(Ctx *ctx, Tls13Server *s, const Tls13ServerCredentials *creds,
-                        const u8 *record, usize len, u8 *plain, u8 *flight, usize *out_len) {
+                        const u8 *record, usize len, u8 *plain, u8 *flight, usize *out_len, Tls13FlightTiming *timing) {
     *out_len = 0;
     if (len < 5 || len > TLS13_WIRE_MAX || len != 5U + tls13_load_u16(record + 3)) return TLS13_ERROR;
     u8 type = record[0];
@@ -478,7 +474,7 @@ int tls13_server_record(Ctx *ctx, Tls13Server *s, const Tls13ServerCredentials *
         if (s->handshake[0] != TLS13_HS_CLIENT_HELLO || total > sizeof s->handshake || s->used > total)
             return TLS13_ERROR;
         if (s->used < total) return TLS13_MORE;
-        if (!server_flight(ctx, s, creds, flight, out_len)) return TLS13_ERROR;
+        if (!server_flight(ctx, s, creds, flight, out_len, timing)) return TLS13_ERROR;
         s->stage = EXPECT_FINISHED;
         return TLS13_FLIGHT;
     }

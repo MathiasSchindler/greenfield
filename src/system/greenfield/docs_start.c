@@ -1,0 +1,99 @@
+#include "kernel_boot.h"
+#include "docs_platform.h"
+#include "crypto/crypto_util.h"
+#include "memory.h"
+#include "tcp_greenfield.h"
+
+#ifdef GREENFIELD_DOCS_TLS
+const char docs_usage[] = "usage: docs [PORT] [--batch|--adaptive] [--tls]";
+const bool docs_tls_timing = true;
+#else
+const char docs_usage[] = "usage: docs [PORT] [--batch|--adaptive]";
+const bool docs_tls_timing = false;
+#endif
+const char *const docs_journal_warning = "Docs RAM journal: edits are lost when this server exits";
+
+void docs_tls_paths(int argc, char **argv, int *index, const char **chain, const char **key) {
+    (void)argc; (void)argv; (void)index; (void)chain; (void)key;
+#ifdef GREENFIELD_DOCS_TLS
+    *chain = "docs.chain.der";
+    *key = "docs.key.der";
+#else
+    die("docs: rebuild with KERNEL_DOCS_TLS=1 to enable guest TLS");
+#endif
+}
+
+void docs_prepare_tls(Ctx *ctx) {
+    (void)ctx;
+#ifdef GREENFIELD_DOCS_TLS
+    u8 random[32];
+    if (crypto_random_bytes(random, sizeof random)) die("docs: TLS requires a working RDRAND source");
+    crypto_secure_bzero(random, sizeof random);
+    ctx->scratch[0] = arena_create(MiB, 0);
+    if (!ctx->scratch[0]) die("docs: cannot reserve TLS scratch memory");
+#endif
+}
+
+void docs_platform_health(Out *out) {
+    out_text(out, ",\"dma_payload_bytes\":");
+    out_u64(out, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_DMA_BYTES, 0));
+    out_text(out, ",\"net_interrupts\":");
+    out_u64(out, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_IRQS, 0));
+}
+
+bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
+    bool health = size == sizeof "/net-health" - 1 && !memcmp(path, "/net-health", size);
+    bool load = size == sizeof "/net-load" - 1 && !memcmp(path, "/net-load", size);
+    if (!health && !load) return false;
+    TcpMetrics tcp = tcp_metrics();
+#define METRIC(name, value) do { out_text(out, ",\"" #name "\":"); out_u64(out, (value)); } while (0)
+    if (health) {
+        out_text(out, "{\"pool_bytes\":");
+        out_u64(out, tcp.pool_bytes);
+        METRIC(pool_peak, tcp.pool_peak);
+        METRIC(connection_slots, tcp.connection_slots);
+        METRIC(buffers_used, tcp.buffers_used);
+        METRIC(fast_retransmits, tcp.fast_retransmits);
+        METRIC(timeout_retransmits, tcp.timeout_retransmits);
+        METRIC(reordered_bytes, tcp.reordered_bytes);
+        METRIC(timer_arms, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TIMER_ARMS, 0));
+        METRIC(irq_waits, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_IRQ_WAITS, 0));
+        METRIC(tx_full, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_FULL, 0));
+        METRIC(tx_resets, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_RESETS, 0));
+        METRIC(tx_peak, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_PEAK, 0));
+        METRIC(event_idx, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_EVENT_IDX, 0));
+        METRIC(queue_publishes, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_QUEUE_PUBLISHES, 0));
+        METRIC(queue_frames, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_QUEUE_FRAMES, 0));
+        METRIC(rx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_RX_KICKS, 0));
+        METRIC(tx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_KICKS, 0));
+    } else {
+        out_text(out, "{\"bad_checksums\":");
+        out_u64(out, tcp.bad_checksums);
+        METRIC(backlog_full, tcp.backlog_full);
+        METRIC(payload_full, tcp.payload_full);
+        METRIC(tx_deferrals, tcp.tx_deferrals);
+        METRIC(older_acks, tcp.older_acks);
+        METRIC(reclaimed_closes, tcp.reclaimed_closes);
+        METRIC(close_reserve_bytes, tcp.close_reserve_bytes);
+        METRIC(retained_closes, tcp.retained_closes);
+        METRIC(retained_in_use, tcp.retained_in_use);
+        METRIC(awaiting_data, tcp.awaiting_data);
+        METRIC(reclaimed_idle, tcp.reclaimed_idle);
+        METRIC(handshake_timeouts, tcp.handshake_timeouts);
+        METRIC(idle_timeouts, tcp.idle_timeouts);
+    }
+#undef METRIC
+    out_text(out, "}\n");
+    return true;
+}
+
+BOOT_MAIN void _start(const BootArgs *args) {
+    if (!args || args->count > BOOT_ARG_MAX || args->count < 1) boot_exit(2);
+    char *argv[BOOT_ARG_MAX + 3] = {"docs", "docs.log"};
+    int argc = 2;
+    if (args->count == 1 || args->word[1][0] == '-') argv[argc++] = "18443";
+    for (u32 i = 1; i < args->count; i++) argv[argc++] = (char *)args->word[i];
+    argv[argc] = 0;
+    Ctx ctx = {0};
+    boot_exit((u32)tool_main(&ctx, argc, argv));
+}

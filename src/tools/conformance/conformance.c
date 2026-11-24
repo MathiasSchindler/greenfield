@@ -48,7 +48,7 @@ static const Exception exceptions[] = {
     {"src/shared/os_linux.c", "thread_start thread_clone", THREAD_START},
     {"src/shared/os_macos.c", "thread_start D_THREAD_REGISTER D_THREAD_CREATE", THREAD_START},
     {"src/shared/arch_aarch64.S", "thread_clone", THREAD_START},
-    {"src/shared/arch_x86_64.S", "thread_clone", THREAD_START},
+    {"src/shared/arch_linux_x86_64.S", "thread_clone", THREAD_START},
     {"src/shared/darwin.h", "D_THREAD_REGISTER D_THREAD_CREATE", THREAD_START},
     {"src/tools/rtinspect.c", "D_THREAD_CREATE D_THREAD_REGISTER", THREAD_START}, // Decode events, not syscalls.
     {"src/shared/os_macos.c", "pthread_signature_token", HOST_THREAD}, // A local ABI value, not a function.
@@ -59,7 +59,7 @@ static const Exception exceptions[] = {
     {"src/shared/memory.c", 0, RAW_VM},
     {"src/shared/os_linux.c", 0, RAW_VM},
     {"src/shared/os_macos.c", 0, RAW_VM},
-    {"src/shared/os_greenfield.c", 0, RAW_VM},
+    {"src/system/greenfield/os_greenfield.c", 0, RAW_VM},
     {"src/shared/darwin.h", 0, RAW_VM}, // Syscall tables.
     {"src/shared/linux.h", 0, RAW_VM},
     {"src/tools/conformance/faults.c", "vm_reserve vm_commit vm_release", RAW_VM}, // Test-only link substitutes.
@@ -67,7 +67,7 @@ static const Exception exceptions[] = {
     {"src/tools/rtinspect.c", "D_MMAP D_MPROTECT D_MUNMAP", RAW_VM}, // Decode diagnostics.
     {"src/shared/diagnostics_macos.c", "D_MMAP D_MPROTECT D_MUNMAP", RAW_VM}, // Trace buffer.
     {"src/shared/profile_macos.c", "vm_reserve vm_commit vm_release", RAW_VM}, // Profile export.
-    {"src/shared/io_greenfield.c", "vm_reserve vm_commit vm_release", RAW_VM}, // Volatile journal.
+    {"src/system/greenfield/io_greenfield.c", "vm_reserve vm_commit vm_release", RAW_VM}, // Volatile journal.
     {"src/projects/gnd/reader.c", "D_MMAP SYS_MMAP vm_reserve vm_commit", RAW_VM}, // Snapshot loading.
     {"src/projects/gnd/snapshot.c", "vm_reserve vm_commit", RAW_VM}, // Importer vectors.
 };

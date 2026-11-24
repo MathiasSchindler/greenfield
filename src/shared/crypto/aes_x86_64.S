@@ -24,9 +24,9 @@ crypto_aes128_encrypt_block:
 .Lshuffle:
     .byte 3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12
 
-.section .text.ghash_mul,"ax",@progbits
-.globl ghash_mul
-.type ghash_mul,@function
+.section .text.crypto_ghash_mul,"ax",@progbits
+.globl crypto_ghash_mul
+.type crypto_ghash_mul,@function
 .macro reverse_bits vector
     movdqa \vector, %xmm4
     psrlw $4, %xmm4
@@ -39,7 +39,7 @@ crypto_aes128_encrypt_block:
     pshufb %xmm4, \vector
     por %xmm5, \vector
 .endm
-ghash_mul:
+crypto_ghash_mul:
     # GHASH's first wire bit is the constant coefficient. Reverse bits within each byte.
     movdqa .Lmask(%rip), %xmm2
     movdqa .Lreverse(%rip), %xmm3
@@ -75,7 +75,7 @@ ghash_mul:
     reverse_bits %xmm0
     movdqu %xmm0, (%rdi)
     ret
-.size ghash_mul, .-ghash_mul
+.size crypto_ghash_mul, .-crypto_ghash_mul
 .balign 16
 .Lmask:
     .fill 16,1,15

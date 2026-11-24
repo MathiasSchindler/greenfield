@@ -1,4 +1,4 @@
-#include "crypto/aes.h"
+#include "crypto/aes_backend.h"
 #include "base.h"
 
 #ifdef CRYPTO_AES_TRACE
@@ -176,8 +176,7 @@ static void inv_mix_columns(unsigned char st[16]) {
 	}
 }
 
-#ifndef GREENFIELD_DOCS_AES
-void crypto_aes128_encrypt_block(const CryptoAes128Context *ctx, const unsigned char in[CRYPTO_AES128_BLOCK_SIZE], unsigned char out[CRYPTO_AES128_BLOCK_SIZE]) {
+void crypto_aes128_encrypt_portable(const CryptoAes128Context *ctx, const unsigned char in[16], unsigned char out[16]) {
 	unsigned char st[16];
 	memcpy(st, in, 16);
 	#ifdef CRYPTO_AES_TRACE
@@ -224,8 +223,6 @@ void crypto_aes128_encrypt_block(const CryptoAes128Context *ctx, const unsigned 
 	memcpy(out, st, 16);
 	memset(st, 0, sizeof(st));
 }
-
-#endif
 
 void crypto_aes256_encrypt_block(const CryptoAes256Context *ctx, const unsigned char in[CRYPTO_AES256_BLOCK_SIZE], unsigned char out[CRYPTO_AES256_BLOCK_SIZE]) {
 	unsigned char st[16];

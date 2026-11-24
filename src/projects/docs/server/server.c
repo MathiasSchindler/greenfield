@@ -4,10 +4,7 @@
 #include "docs_assets.h"
 #include "tls/tls13_server.h"
 #include "crypto/crypto_util.h"
-#ifdef GREENFIELD_GUEST
-#include "kernel_boot.h"
-#include "tcp_greenfield.h"
-#endif
+#include "docs_platform.h"
 
 enum {
     CLIENTS = 8, BUFFER = DOC_PACKET + 32, HTTP_MAX = 4096, HTTP_REQUESTS = 128,
@@ -42,9 +39,7 @@ typedef struct Client {
 typedef struct Metrics {
     u64 edits, batches, validation_ns, queue_ns, write_ns, sync_ns, sends, broadcast_ns, max_lag, timeouts;
     u64 tls_rejected;
-#ifdef GREENFIELD_DOCS_TLS
     u64 tls_flights, tls_flight_ns, tls_sign_ns, tls_established;
-#endif
     u64 timed_batches;
 } Metrics;
 typedef struct Server {
@@ -256,75 +251,18 @@ static void health(Server *s, Client *c) {
     METRIC(max_lag);
     METRIC(timeouts);
     METRIC(tls_rejected);
-#ifdef GREENFIELD_DOCS_TLS
-    METRIC(tls_flights);
-    METRIC(tls_flight_ns);
-    METRIC(tls_sign_ns);
-    METRIC(tls_established);
-#endif
+    if (docs_tls_timing) {
+        METRIC(tls_flights);
+        METRIC(tls_flight_ns);
+        METRIC(tls_sign_ns);
+        METRIC(tls_established);
+    }
     METRIC(timed_batches);
 #undef METRIC
-#ifdef GREENFIELD_GUEST
-    out_text(&out, ",\"dma_payload_bytes\":");
-    out_u64(&out, (u64)boot_call(BOOT_NET_STATS, 0, 0));
-    out_text(&out, ",\"net_interrupts\":");
-    out_u64(&out, (u64)boot_call(BOOT_NET_STATS, 1, 0));
-#endif
+    docs_platform_health(&out);
     out_text(&out, "}\n");
     response(c, "application/json", (const u8 *)out.data, (u32)out.used, false);
 }
-
-#ifdef GREENFIELD_GUEST
-static void net_health(Client *c) {
-    Out out = {0};
-    TcpMetrics tcp = tcp_metrics();
-    out_text(&out, "{\"pool_bytes\":");
-    out_u64(&out, tcp.pool_bytes);
-#define METRIC(name, value) do { out_text(&out, ",\"" #name "\":"); out_u64(&out, (value)); } while (0)
-    METRIC(pool_peak, tcp.pool_peak);
-    METRIC(connection_slots, tcp.connection_slots);
-    METRIC(buffers_used, tcp.buffers_used);
-    METRIC(fast_retransmits, tcp.fast_retransmits);
-    METRIC(timeout_retransmits, tcp.timeout_retransmits);
-    METRIC(reordered_bytes, tcp.reordered_bytes);
-    METRIC(timer_arms, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TIMER_ARMS, 0));
-    METRIC(irq_waits, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_IRQ_WAITS, 0));
-    METRIC(tx_full, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_FULL, 0));
-    METRIC(tx_resets, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_RESETS, 0));
-    METRIC(tx_peak, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_PEAK, 0));
-    METRIC(event_idx, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_EVENT_IDX, 0));
-    METRIC(queue_publishes, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_QUEUE_PUBLISHES, 0));
-    METRIC(queue_frames, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_QUEUE_FRAMES, 0));
-    METRIC(rx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_RX_KICKS, 0));
-    METRIC(tx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_KICKS, 0));
-#undef METRIC
-    out_text(&out, "}\n");
-    response(c, "application/json", (const u8 *)out.data, (u32)out.used, false);
-}
-
-static void net_load(Client *c) {
-    Out out = {0};
-    TcpMetrics tcp = tcp_metrics();
-    out_text(&out, "{\"bad_checksums\":");
-    out_u64(&out, tcp.bad_checksums);
-#define METRIC(name) do { out_text(&out, ",\"" #name "\":"); out_u64(&out, tcp.name); } while (0)
-    METRIC(backlog_full);
-    METRIC(payload_full);
-    METRIC(tx_deferrals);
-    METRIC(older_acks);
-    METRIC(reclaimed_closes);
-    METRIC(close_reserve_bytes);
-    METRIC(retained_closes);
-    METRIC(retained_in_use);
-    METRIC(awaiting_data);
-    METRIC(reclaimed_idle);
-    METRIC(handshake_timeouts);
-    METRIC(idle_timeouts);
-#undef METRIC
-    out_text(&out, "}\n");
-    response(c, "application/json", (const u8 *)out.data, (u32)out.used, false);
-}
-#endif
 
 static u32 line_end(const u8 *p, u32 start, u32 size) {
     for (u32 i = start; i + 1 < size; i++)
@@ -418,12 +356,6 @@ static void http(Server *s, Client *c) {
                         html_cached ? HTML_NOT_MODIFIED : HTML);
     } else if (same(p, line, "GET /health HTTP/1.1")) {
         health(s, c);
-#ifdef GREENFIELD_GUEST
-    } else if (same(p, line, "GET /net-health HTTP/1.1")) {
-        net_health(c);
-    } else if (same(p, line, "GET /net-load HTTP/1.1")) {
-        net_load(c);
-#endif
     } else {
         static const struct { const char *name, *type; const u8 *bytes; u32 len; } assets[] = {
             {"app.js", "text/javascript; charset=utf-8", asset_js, sizeof asset_js},
@@ -448,7 +380,12 @@ static void http(Server *s, Client *c) {
                             versioned ? VERSIONED_ASSET : NO_STORE);
             break;
         }
-        if (!start || i == sizeof assets / sizeof assets[0]) response(c, 0, 0, 0, false);
+        if (!start || i == sizeof assets / sizeof assets[0]) {
+            Out metrics = {0};
+            if (docs_platform_net_metrics(&metrics, p + 4, target_end - 4))
+                response(c, "application/json", (const u8 *)metrics.data, (u32)metrics.used, false);
+            else response(c, 0, 0, 0, false);
+        }
     }
     consume(c, end);
 }
@@ -635,17 +572,18 @@ static void tls_receive(Server *s, Client *c) {
     }
     if (q->received < len) return;
     usize n = 0;
-#ifdef GREENFIELD_DOCS_TLS
-    u64 started = q->open ? 0 : time_ns();
-#endif
-    int status = tls13_server_record(s->ctx, &q->tls, s->creds, q->rx, len, q->plain, q->tx, &n);
-#ifdef GREENFIELD_DOCS_TLS
-    if (status == TLS13_FLIGHT) {
-        s->metrics.tls_flights++;
-        s->metrics.tls_flight_ns += time_ns() - started;
-        s->metrics.tls_sign_ns += q->tls.flight_sign_ns;
-    } else if (status == TLS13_OPEN) s->metrics.tls_established++;
-#endif
+    Tls13FlightTiming timing;
+    bool measured = docs_tls_timing && !q->open;
+    u64 started = measured ? time_ns() : 0;
+    int status = tls13_server_record(s->ctx, &q->tls, s->creds, q->rx, len, q->plain, q->tx, &n,
+                                     measured ? &timing : 0);
+    if (measured) {
+        if (status == TLS13_FLIGHT) {
+            s->metrics.tls_flights++;
+            s->metrics.tls_flight_ns += time_ns() - started;
+            s->metrics.tls_sign_ns += timing.signing_ns;
+        } else if (status == TLS13_OPEN) s->metrics.tls_established++;
+    }
     q->received -= len;
     memmove(q->rx, q->rx + len, q->received);
     switch (status) {
@@ -901,12 +839,7 @@ static void dispatch(Server *s, IoOp *op) {
 }
 
 int tool_main(Ctx *c, int argc, char **argv) {
-#ifdef GREENFIELD_DOCS_TLS
-    static const char usage[] = "usage: docs [PORT] [--batch|--adaptive] [--tls]";
-#else
-    static const char usage[] = "usage: docs_server EXISTING_LOG [PORT] [--batch|--adaptive] [--tls CHAIN.der KEY.der]";
-#endif
-    if (argc < 2) die(usage);
+    if (argc < 2) die(docs_usage);
     Arena *a = arena_create(32 * MiB, 32 * MiB);
     if (!a) die("docs: cannot reserve arena");
     Server *s = new(a, Server);
@@ -917,23 +850,12 @@ int tool_main(Ctx *c, int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         const char *arg = argv[i];
         if (text_equal(arg, "--batch") || text_equal(arg, "--adaptive")) {
-            if (s->batch_wait) die(usage);
+            if (s->batch_wait) die(docs_usage);
             s->batch_wait = BATCH_NS;
             s->adaptive = text_equal(arg, "--adaptive");
         }
-        else if (text_equal(arg, "--tls") && !chain_path) {
-#ifdef GREENFIELD_DOCS_TLS
-            chain_path = "docs.chain.der";
-            key_path = "docs.key.der";
-#else
-#ifdef GREENFIELD_GUEST
-            die("docs: rebuild with KERNEL_DOCS_TLS=1 to enable guest TLS");
-#endif
-            if (i + 2 >= argc) die(usage);
-            chain_path = argv[++i];
-            key_path = argv[++i];
-#endif
-        }
+        else if (text_equal(arg, "--tls") && !chain_path)
+            docs_tls_paths(argc, argv, &i, &chain_path, &key_path);
 #ifdef RT_DEBUG
         else if (text_equal(arg, "--test-disk-full")) s->test_fault = 1;
         else if (text_equal(arg, "--test-sync-failure")) s->test_fault = 2;
@@ -943,18 +865,12 @@ int tool_main(Ctx *c, int argc, char **argv) {
             port_arg = parse_size(arg, "docs: invalid port");
             if (port_arg > 65535) die("docs: invalid port");
             port_set = true;
-        } else die(usage);
+        } else die(docs_usage);
     }
     s->journal = new_array(a, u8, LOG_MAX);
     s->io = io_create(a, CLIENTS * 2 + 2);
     if (chain_path) {
-#ifdef GREENFIELD_DOCS_TLS
-        u8 random[32];
-        if (crypto_random_bytes(random, sizeof random)) die("docs: TLS requires a working RDRAND source");
-        crypto_secure_bzero(random, sizeof random);
-        c->scratch[0] = arena_create(MiB, 0);
-        if (!c->scratch[0]) die("docs: cannot reserve TLS scratch memory");
-#endif
+        docs_prepare_tls(c);
         s->creds = new(a, Tls13ServerCredentials);
         s->secure = new_array(a, Secure, CLIENTS);
         u8 *chain = new_array(a, u8, TLS13_CERT_MAX + 1);
@@ -968,9 +884,7 @@ int tool_main(Ctx *c, int argc, char **argv) {
         if (!ok) die("docs: invalid DER chain or RSA-2048 PKCS#1 private key");
     }
     s->log = handle(io_open_log(argv[1]), "open existing log");
-#ifdef GREENFIELD_GUEST
-    warn("Docs RAM journal: edits are lost when this server exits");
-#endif
+    if (docs_journal_warning) warn(docs_journal_warning);
     replay(s);
     u16 port = (u16)port_arg;
     s->listener = handle(io_listen_loopback(&port), "listen on loopback");

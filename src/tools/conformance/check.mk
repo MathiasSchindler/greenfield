@@ -12,9 +12,8 @@ $(BUILD)/conformance.o: src/tools/conformance/conformance.c $(HEADERS) Makefile 
 $(BUILD)/conformance: $(BUILD)/conformance.o $(SHARED) $(BUILD)/io_$(OS).o $(LINKER)
 	$(DOCS_LINK)
 
-CONFORMANCE_GUEST_SHARED := $(wildcard src/shared/*_greenfield.c)
 CONFORMANCE_OS_SHARED := $(wildcard src/shared/os_*.c src/shared/io_*.c src/shared/*_macos.c)
-CONFORMANCE_RUNTIME_INPUTS := $(filter-out $(CONFORMANCE_GUEST_SHARED) $(CONFORMANCE_OS_SHARED),$(wildcard src/shared/*.c)) \
+CONFORMANCE_RUNTIME_INPUTS := $(filter-out $(CONFORMANCE_OS_SHARED),$(wildcard src/shared/*.c)) \
 	$(wildcard src/shared/crypto/*.c src/shared/tls/*.c) src/shared/os_$(OS).c src/shared/io_$(OS).c
 CONFORMANCE_TOOLS := $(filter-out src/tools/bench_hosted.c src/tools/rtinspect.c,$(wildcard src/tools/*.c)) \
 	$(wildcard src/tools/conformance/*.c)

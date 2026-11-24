@@ -20,7 +20,7 @@ components rather than parts of one executable:
 | --- | --- | --- |
 | [Greenfield kernel](../../src/projects/kernel/) | Privileged x86-64 mode in the tested QEMU configurations | Boot, page allocation and mapping, isolated user address spaces, system calls, interrupts, restricted scheduling, and device access. |
 | [Shared runtime](../../src/shared/) | In the address space of each application that uses it | Allocation by lifetime, fork/join and streaming computation on supported hosts, and a completion-based I/O interface. |
-| [Guest IPv4 implementation](../../src/shared/net_greenfield.c) and [TCP implementation](../../src/shared/tcp_greenfield.c) | In the guest user process that uses the network | Packet parsing, routing through a local subnet or default gateway, and transport state. The kernel supplies bounded access to Ethernet frames. |
+| [Guest IPv4 implementation](../../src/system/greenfield/net_greenfield.c) and [TCP implementation](../../src/system/greenfield/tcp_greenfield.c) | In the guest user process that uses the network | Packet parsing, routing through a local subnet or default gateway, and transport state. The kernel supplies bounded access to Ethernet frames. |
 | [Docs](../../src/projects/docs/) | One native server process plus code in each browser tab | Serve the editor, validate and distribute edits, and maintain an operation journal. |
 
 Most native application and runtime code is freestanding C11. Startup code,
@@ -291,7 +291,7 @@ The native Docs backends use `epoll` on Linux and `kqueue` on macOS to
 drive nonblocking sockets. Positional regular-file operations can
 execute synchronously in those backends even though the application
 receives a completion. In the guest, the
-[I/O backend](../../src/shared/io_greenfield.c) advances an internal queue
+[I/O backend](../../src/system/greenfield/io_greenfield.c) advances an internal queue
 with the userspace TCP implementation and provides a volatile file-like
 backend for the journal. There is no implied equivalence between a guest
 `IO_SYNC` and a physical disk flush.
@@ -317,7 +317,7 @@ datagrams, ICMP echo requests, and TCP traffic. The
 [DHCP client](../../src/userland/dhcp/dhcp.c) requests and installs an
 IPv4 lease, subnet mask, router, and DNS server when provided. It is a
 client only, with no background renewal. The
-[DNS client](../../src/shared/dns_greenfield.c) resolves IPv4 A records
+[DNS client](../../src/system/greenfield/dns_greenfield.c) resolves IPv4 A records
 over UDP and follows bounded alias chains; it is not a general resolver
 with TCP fallback, DNSSEC, or IPv6 support. `ping`, `traceroute`, and
 `netcat` are bounded diagnostic programs, not POSIX clones. The Docs
@@ -335,7 +335,7 @@ coverage or IPv4/TCP conformance.
 
 ### Transport state and queue bounds
 
-The [TCP implementation](../../src/shared/tcp_greenfield.c) supports
+The [TCP implementation](../../src/system/greenfield/tcp_greenfield.c) supports
 passive open on one listener and the active-open path used by `netcat`.
 It tracks sequence numbers, cumulative and partial acknowledgements,
 receive windows, peer maximum segment size (MSS), retransmission
@@ -693,7 +693,7 @@ handles physical exhaustion differently depending on the caller:
   Exhaustion here stops the guest rather than returning a launch error
   to the shell. There is no swap or OOM victim selection.
 
-The [guest runtime](../../src/shared/os_greenfield.c) translates a failed
+The [guest runtime](../../src/system/greenfield/os_greenfield.c) translates a failed
 commit to a failed `vm_commit`. The [arena](../../src/shared/memory.c)
 then follows its own failure contract: arena creation can return null;
 growth can transfer control to an installed recovery point or terminate
@@ -714,7 +714,7 @@ handles a crash in a native Docs process.
 
 ### Corrupt TCP packets and retry exhaustion
 
-The [guest TCP receive path](../../src/shared/tcp_greenfield.c)
+The [guest TCP receive path](../../src/system/greenfield/tcp_greenfield.c)
 rejects invalid lengths, unsupported IPv4 headers or fragments, and
 packets with a bad IPv4 or TCP checksum before delivering stream bytes.
 A checksum failure does not itself close the connection or acknowledge

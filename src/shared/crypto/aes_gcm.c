@@ -1,5 +1,5 @@
 #include "crypto/aes_gcm.h"
-#include "crypto/aes.h"
+#include "crypto/aes_backend.h"
 #include "crypto/crypto_util.h"
 #include "base.h"
 
@@ -28,47 +28,6 @@ static void inc32(unsigned char counter[16]) {
 	counter[15] = (unsigned char)(x >> 0);
 }
 
-static void shift_right_one(unsigned char v[16]) {
-	unsigned char carry = 0;
-	for (int i = 0; i < 16; i++) {
-		unsigned char b = v[i];
-		unsigned char new_carry = (unsigned char)(b & 1u);
-		v[i] = (unsigned char)((b >> 1) | (carry ? 0x80u : 0x00u));
-		carry = new_carry;
-	}
-}
-
-// Multiply X by H in GF(2^128) with the GCM reduction polynomial.
-// Inputs/outputs are 16-byte big-endian values.
-#ifdef GREENFIELD_DOCS_AES
-extern void ghash_mul(unsigned char x[16], const unsigned char h[16]);
-#else
-static void ghash_mul(unsigned char x[16], const unsigned char h[16]) {
-	unsigned char z[16];
-	unsigned char v[16];
-	memset(z, 0, sizeof(z));
-	memcpy(v, h, sizeof(v));
-
-	for (int byte = 0; byte < 16; byte++) {
-		unsigned char xb = x[byte];
-		for (int bit = 0; bit < 8; bit++) {
-			if (xb & 0x80u) {
-				for (int i = 0; i < 16; i++) z[i] = (unsigned char)(z[i] ^ v[i]);
-			}
-			unsigned char lsb = (unsigned char)(v[15] & 1u);
-			shift_right_one(v);
-			if (lsb) {
-				// R = 0xe1 || 0^120
-				v[0] = (unsigned char)(v[0] ^ 0xe1u);
-			}
-			xb = (unsigned char)(xb << 1);
-		}
-	}
-
-	memcpy(x, z, 16);
-}
-#endif
-
 static void ghash_build_table(unsigned char table[32][16][16], const unsigned char h[16]) {
 	unsigned char v[16];
 	unsigned char powers[4][16];
@@ -79,7 +38,7 @@ static void ghash_build_table(unsigned char table[32][16][16], const unsigned ch
 		for (int bit = 0; bit < 4; bit++) {
 			memcpy(powers[bit], v, 16);
 			unsigned char lsb = (unsigned char)(v[15] & 1u);
-			shift_right_one(v);
+			ghash_shift_right(v);
 			if (lsb) v[0] = (unsigned char)(v[0] ^ 0xe1u);
 		}
 		for (int nibble = 1; nibble < 16; nibble++) {
@@ -111,7 +70,7 @@ static void ghash_update(unsigned char y[16], const unsigned char h[16], const u
 	unsigned char block[16];
 	while (len >= 16) {
 		for (int i = 0; i < 16; i++) y[i] = (unsigned char)(y[i] ^ data[i]);
-		ghash_mul(y, h);
+		crypto_ghash_mul(y, h);
 		data += 16;
 		len -= 16;
 	}
@@ -119,7 +78,7 @@ static void ghash_update(unsigned char y[16], const unsigned char h[16], const u
 		memset(block, 0, sizeof(block));
 		memcpy(block, data, len);
 		for (int i = 0; i < 16; i++) y[i] = (unsigned char)(y[i] ^ block[i]);
-		ghash_mul(y, h);
+		crypto_ghash_mul(y, h);
 	}
 }
 
@@ -130,7 +89,7 @@ static void ghash_final_lengths(unsigned char y[16], const unsigned char h[16], 
 	store_be64(lens + 0, a_bits);
 	store_be64(lens + 8, c_bits);
 	for (int i = 0; i < 16; i++) y[i] = (unsigned char)(y[i] ^ lens[i]);
-	ghash_mul(y, h);
+	crypto_ghash_mul(y, h);
 }
 
 static void ghash_update_table(unsigned char y[16], const unsigned char table[32][16][16], const unsigned char *data, size_t len) {

@@ -148,22 +148,28 @@ QEMU_STDIO := -display none -serial stdio
 DOCS := $(ROOT)/src/projects/docs
 GND := $(ROOT)/src/projects/gnd
 SHARED := $(ROOT)/src/shared
+GUEST := $(ROOT)/src/system/greenfield
 DOCS_ASSETS := $(ROOT)/build/x86_64/release/docs_assets.h
-DOCS_COMMON := base memory os_greenfield io_greenfield tcp_greenfield net_greenfield \
+DOCS_COMMON := base memory \
 	crypto/aes crypto/aes_gcm crypto/crypto_util crypto/curve25519 crypto/hkdf_sha256 \
 	crypto/hmac_sha2 crypto/rsa crypto/sha256 crypto/sha512 \
 	tls/tls13 tls/tls13_record tls/tls13_transcript tls/tls13_server
-DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) start arch server websocket doc))
+GUEST_TRANSPORT := $(addprefix $(BUILD)/guest/runtime/,os_greenfield.o net_greenfield.o tcp_greenfield.o)
+GUEST_IO := $(BUILD)/guest/runtime/io_greenfield.o
+DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) arch server websocket doc)) \
+	$(GUEST_TRANSPORT) $(GUEST_IO) $(BUILD)/guest/runtime/docs_start.o
 ifeq ($(KERNEL_DOCS_AES),1)
 DOCS_OBJECTS += $(BUILD)/guest/aes_x86_64.o
-$(BUILD)/guest/crypto/aes.o $(BUILD)/guest/crypto/aes_gcm.o: DOCS_FLAGS += -DGREENFIELD_DOCS_AES
+else
+DOCS_OBJECTS += $(BUILD)/guest/crypto/aes_portable.o
 endif
-NET_COMMON := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base os_greenfield arch net_greenfield dns_greenfield tcp_greenfield))
+NET_COMMON := $(addprefix $(BUILD)/guest/,base.o arch.o runtime/dns_greenfield.o) $(GUEST_TRANSPORT)
 DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
-	-DGREENFIELD_GUEST $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS) -ffunction-sections -fdata-sections -MMD -MP
-$(BUILD)/guest/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
-GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory os_greenfield io_greenfield tcp_greenfield net_greenfield arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode))
-GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch os_greenfield gnd_ap_worker gnd_reader))
+	-I$(GUEST) -ffunction-sections -fdata-sections -MMD -MP
+$(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
+$(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
+GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode)) $(GUEST_TRANSPORT) $(GUEST_IO)
+GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch runtime/os_greenfield gnd_ap_worker gnd_reader))
 
 include $(ROOT)/src/tools/conformance/scan.mk
 
@@ -174,8 +180,8 @@ endif
 conformance-source:
 	$(call conformance_scan,$(abspath $(wildcard *.c *.S drivers/*.c tests/*.c tests/*.S)),$(CFLAGS) $(KERNEL_FLAGS))
 ifeq ($(KERNEL_BOOT),multiboot)
-	$(call conformance_scan,$(abspath $(wildcard $(ROOT)/src/userland/*/*.c $(ROOT)/src/system/init/*.c $(SHARED)/*_greenfield.c $(DOCS)/server/*.c $(GND)/*.c)),$(DOCS_FLAGS) -I$(DOCS)/core -I$(dir $(DOCS_ASSETS)) -I$(BUILD))
-	$(call conformance_scan,$(abspath $(SHARED)/arch_x86_64.S),$(TARGET) -DGREENFIELD_GUEST)
+	$(call conformance_scan,$(abspath $(wildcard $(ROOT)/src/userland/*/*.c $(ROOT)/src/system/init/*.c $(GUEST)/*.c $(DOCS)/server/*.c $(GND)/*.c)),$(DOCS_FLAGS) -DGREENFIELD_GUEST $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS) -I$(DOCS)/server -I$(DOCS)/core -I$(dir $(DOCS_ASSETS)) -I$(BUILD))
+	$(call conformance_scan,$(abspath $(SHARED)/arch_x86_64.S),$(TARGET))
 endif
 
 conformance-symbols: $(BUILD)/docs.user.elf $(BUILD)/echo.user.elf
@@ -394,13 +400,17 @@ $(BUILD)/guest/%.o: $(SHARED)/%.c Makefile
 	mkdir -p $(@D)
 	$(CC) $(DOCS_FLAGS) -c $< -o $@
 
-$(BUILD)/guest/start.o: docs_start.c Makefile
+$(BUILD)/guest/runtime/%.o: $(GUEST)/%.c Makefile
 	mkdir -p $(@D)
 	$(CC) $(DOCS_FLAGS) -c $< -o $@
 
+$(BUILD)/guest/runtime/docs_start.o: $(GUEST)/docs_start.c $(DOCS)/server/docs_platform.h Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -I$(DOCS)/server -c $< -o $@
+
 $(BUILD)/guest/arch.o: $(SHARED)/arch_x86_64.S Makefile
 	mkdir -p $(@D)
-	$(CC) $(TARGET) -DGREENFIELD_GUEST -c $< -o $@
+	$(CC) $(TARGET) -c $< -o $@
 
 $(BUILD)/guest/aes_x86_64.o: $(SHARED)/crypto/aes_x86_64.S Makefile
 	mkdir -p $(@D)
@@ -422,6 +432,7 @@ $(BUILD)/guest/gnd_start.o: gnd_start.c $(BOOT_HEADER) | $(BUILD)
 	mkdir -p "$(@D)"
 	$(CC) $(DOCS_FLAGS) -c $< -o $@
 
+$(BUILD)/guest/gnd_%.o: DOCS_FLAGS += -DGREENFIELD_GUEST
 $(BUILD)/guest/gnd_%.o: $(GND)/%.c $(GND)/service.h Makefile | $(BUILD)
 	mkdir -p "$(@D)"
 	$(CC) $(DOCS_FLAGS) -I$(BUILD) -c $< -o $@

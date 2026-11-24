@@ -487,8 +487,8 @@ is full. `KERNEL_DOCS_SHARED=1 make kernel-docs-check` verifies browser
 edits while a foreground diagnostic is pending.
 
 The actual [Docs server](../docs/) runs in ring 3 against the
-[guest I/O backend](../../shared/io_greenfield.c) and an
-[in-tree TCP implementation](../../shared/tcp_greenfield.c). It listens on
+[guest I/O backend](../../system/greenfield/io_greenfield.c) and an
+[in-tree TCP implementation](../../system/greenfield/tcp_greenfield.c). It listens on
 the configured guest address; if no address has been set, the built-in
 QEMU Docs profile uses `10.0.2.15`. The QEMU forwarding and HTTP origin
 remain host-loopback-only. The virtio driver batches

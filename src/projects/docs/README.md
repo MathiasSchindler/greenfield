@@ -20,6 +20,7 @@ This prototype serves **one document per process**, with no sign-in or document 
 | [`client/`](./client/) | Visual editing, Markdown source and preview, browser selection and IME handling, IndexedDB outbox, and WebSocket sync. Rendering stays in the browser. |
 | [`core/`](./core/) | Replicated Growable Array (RGA), compiled into the native server and into Wasm. Stable character IDs let concurrent inserts and deletes converge without relying on the arrival order of independent edits. |
 | [`server/`](./server/) | One event loop serves embedded browser assets and the `/sync` WebSocket, validates edits, deduplicates retries, and commits them to the journal. The server understands text operations, not Markdown formatting. |
+| [Platform adapters](./server/docs_platform.h) | The build links either the [hosted adapter](./server/platform_hosted.c) or the [Greenfield guest adapter](../../system/greenfield/docs_start.c) for TLS startup policy and platform diagnostics. |
 | [`src/shared/`](../../shared/) | Greenfield's runtime and completion-based I/O. It uses `kqueue` on macOS and `epoll` on Linux. Optional inbound TLS 1.3 builds from the in-tree CC0 code adapted from newos. |
 | [`tests/`](./tests/) | Native and Wasm checks, browser regressions, sync and recovery tests, TLS interoperability checks, and benchmarks. |
 

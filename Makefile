@@ -93,7 +93,8 @@ LINKER_OBJECTS := $(addprefix $(LINKER_BUILD)/,linker.o sha256.o base.o memory.o
 LINKER_CHECK_OBJECTS := $(filter-out $(LINKER_BUILD)/linker.o,$(LINKER_OBJECTS))
 SEED_OBJECTS := $(patsubst $(LINKER_BUILD)/%,$(LINKER_BUILD)/seed-obj/%,$(LINKER_OBJECTS))
 else ifeq ($(OS),linux)
-ARCH_SOURCE := src/shared/arch_$(ARCH).S
+ARCH_SOURCE := src/shared/arch_$(if $(filter x86_64,$(ARCH)),linux_)$(ARCH).S
+ARCH_DEPS := $(if $(filter x86_64,$(ARCH)),src/shared/arch_x86_64.S)
 else
 $(error OS must be macos or linux)
 endif
@@ -140,7 +141,7 @@ $(BUILD):
 $(BUILD)/%.o: src/shared/%.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/arch.o: $(ARCH_SOURCE) | $(BUILD)
+$(BUILD)/arch.o: $(ARCH_SOURCE) $(ARCH_DEPS) | $(BUILD)
 	$(CC) --target=$(TARGET) -c $< -o $@
 
 $(BUILD)/tool_%.o: src/tools/%.c $(HEADERS) | $(BUILD)
@@ -344,11 +345,11 @@ DOCS_SMOKE := $(BUILD)/docs_smoke
 DOCS_OBJECTS := $(BUILD)/docs_test_smoke.o $(BUILD)/io_$(OS).o
 DOCS_SERVER := $(BUILD)/docs_server
 DOCS_CORE_OBJECT := $(BUILD)/docs_core_doc.o
-DOCS_CRYPTO := aes aes_gcm crypto_util curve25519 hkdf_sha256 hmac_sha2 rsa sha256 sha512
+DOCS_CRYPTO := aes aes_gcm aes_portable crypto_util curve25519 hkdf_sha256 hmac_sha2 rsa sha256 sha512
 DOCS_TLS := tls13 tls13_record tls13_transcript tls13_server
 DOCS_CRYPTO_OBJECTS := $(addprefix $(BUILD)/docs_crypto_,$(addsuffix .o,$(DOCS_CRYPTO)))
 DOCS_TLS_OBJECTS := $(addprefix $(BUILD)/docs_tls_,$(addsuffix .o,$(DOCS_TLS)))
-DOCS_SERVER_OBJECTS := $(addprefix $(BUILD)/,docs_server_server.o docs_server_websocket.o io_$(OS).o) \
+DOCS_SERVER_OBJECTS := $(addprefix $(BUILD)/,docs_server_server.o docs_server_platform_hosted.o docs_server_websocket.o io_$(OS).o) \
 	$(DOCS_CORE_OBJECT) $(DOCS_CRYPTO_OBJECTS) $(DOCS_TLS_OBJECTS)
 DOCS_WASM := $(BUILD)/edit.wasm
 DOCS_ASSETS := $(BUILD)/docs_assets.h
@@ -382,13 +383,13 @@ $(DOCS_WASM): $(DOCS_CORE)/doc.c $(DOCS_CLIENT)/doc_wasm.c $(DOCS_CORE)/doc.h Ma
 $(DOCS_ASSETS): $(DOCS_CLIENT)/embed-assets.sh $(DOCS_CLIENT)/index.html $(DOCS_CLIENT)/app.js $(DOCS_CLIENT)/markdown.mjs $(DOCS_CLIENT)/visual.mjs $(DOCS_WASM) Makefile
 	sh $(DOCS_CLIENT)/embed-assets.sh $(DOCS_CLIENT) $(DOCS_WASM) >$@.tmp && mv $@.tmp $@
 
-$(BUILD)/docs_server_%.o: $(DOCS_SERVER_DIR)/%.c $(HEADERS) Makefile | $(BUILD)
+$(BUILD)/docs_server_%.o: $(DOCS_SERVER_DIR)/%.c $(DOCS_SERVER_DIR)/docs_platform.h $(HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -I$(BUILD) -I$(DOCS_CORE) -c $< -o $@
 
-$(BUILD)/docs_crypto_%.o: src/shared/crypto/%.c $(HEADERS) Makefile | $(BUILD)
+$(BUILD)/docs_crypto_%.o: src/shared/crypto/%.c $(wildcard src/shared/crypto/*.h) $(HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/docs_tls_%.o: src/shared/tls/%.c $(HEADERS) Makefile | $(BUILD)
+$(BUILD)/docs_tls_%.o: src/shared/tls/%.c $(wildcard src/shared/tls/*.h) $(HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/docs_server_server.o: $(DOCS_ASSETS)
