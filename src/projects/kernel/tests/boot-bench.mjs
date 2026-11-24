@@ -9,7 +9,8 @@ if (!Number.isInteger(runs) || runs < 1 || runs > 200 ||
     throw new Error("expected KERNEL_BOOT_RUNS in 1..200 and KERNEL_TIMEOUT in 1..600 seconds");
 }
 
-const phases = ["long_mode_entry", "serial_init", "memory_map_and_paging", "traps_and_syscalls",
+const phases = ["long_mode_entry", "serial_init", "memory_map_and_paging", "before_clock_calibration",
+    "clock_calibration", "before_ap_startup", "ap_startup", "remaining_cpu_setup",
     "page_check_and_init_elf", "init_to_shell_elf", "shell_to_prompt"];
 const prompt = "greenfield> ";
 const mark = /^boot-timing: ([\da-f]{16}(?: [\da-f]{16})*)\r?\n/m;

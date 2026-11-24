@@ -78,7 +78,7 @@ for line in 'cat [-n] FILE ... (-n numbers lines)' 'edit: saved' '14 copy' \
     'driver: none (no PCI network device)' 'reboot: requesting system reset'; do
     printf '%s\n' "$transcript" | grep -Fxq "$line"
 done
-printf '%s\n' "$transcript" | grep -Eq '^\[[0-9]+ ms\] kernel: x86-64 booted$'
+printf '%s\n' "$transcript" | grep -Eq '^\[[0-9]+\.[0-9]{3} ms\] kernel: x86-64 booted$'
 printf '%s\n' "$transcript" | grep -Eq '^uptime: [0-9]+ ms$'
 printf '%s\n' "$transcript" | grep -Eq '^elapsed: [0-9]+ ms$'
 test "$(printf '%s\n' "$transcript" | grep -Fxc 'recall')" -eq 2

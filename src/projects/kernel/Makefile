@@ -18,6 +18,8 @@ KERNEL_GND ?= 0
 KERNEL_DOCS_TLS ?= 0
 KERNEL_DOCS_AES ?= 0
 KERNEL_AP_READY ?= 0
+KERNEL_FAST_BOOT ?= 0
+KERNEL_BOOT_TRACE ?= 0
 KERNEL_TCP_CLOSE_RESERVE ?= 0
 KERNEL_GND_PORT ?= 18084
 KERNEL_GND_RAM ?= 2G
@@ -83,6 +85,16 @@ ifneq ($(KERNEL_AP_READY),1)
 $(error KERNEL_AP_READY must be 0 or 1)
 endif
 endif
+ifneq ($(KERNEL_FAST_BOOT),0)
+ifneq ($(KERNEL_FAST_BOOT),1)
+$(error KERNEL_FAST_BOOT must be 0 or 1)
+endif
+endif
+ifneq ($(KERNEL_BOOT_TRACE),0)
+ifneq ($(KERNEL_BOOT_TRACE):$(KERNEL_BOOT),1:uefi)
+$(error KERNEL_BOOT_TRACE must be 0, or 1 with UEFI)
+endif
+endif
 comma := ,
 
 ifneq ($(KERNEL_TCP_CLOSE_RESERVE),0)
@@ -94,6 +106,8 @@ endif
 ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BOOT_TRACE)),/boot-trace)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS)),/docs-tls)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_AES)),/aes)
@@ -108,6 +122,7 @@ OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o)
 KERNEL_FLAGS := -DGREENFIELD_UEFI $(if $(filter 1,$(KERNEL_UEFI_FAULT)),-DUEFI_FAULT_TEST)
 KERNEL_FLAGS += $(if $(filter trap,$(KERNEL_UEFI_FAULT)),-DUEFI_TRAP_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),-DUEFI_LENOVO_XHCI)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_BOOT_TRACE)),-DUEFI_BOOT_TRACE)
 KERNEL_LINK := --defsym=kernel_load_base=0x2000000 -e uefi_entry
 QEMU_BOOT := sh uefi-qemu.sh "$(EFI_DIR)" "$(BUILD)/esp" "$(QEMU)"
 QEMU_BOOT_ARGS := -device VGA -device qemu-xhci,id=xhci,msi=on,msix=off -device usb-kbd,bus=xhci.0,port=2
@@ -127,6 +142,7 @@ OBJECTS += $(BUILD)/virtio_blk.o
 KERNEL_FLAGS += -DGREENFIELD_DOCS_TLS
 endif
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_AP_READY)),-DGREENFIELD_AP_READY)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_FAST_BOOT)),-DGREENFIELD_FAST_BOOT)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
 BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
 programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)
@@ -250,7 +266,8 @@ endif
 
 kernel-check: $(IMAGE)
 ifeq ($(KERNEL_BOOT),uefi)
-	node tests/uefi-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_THREADS)" "$(KERNEL_UEFI_FAULT)" $(QEMU_BOOT) $(QEMU_ARGS) $(QEMU_STDIO)
+	KERNEL_BOOT_TRACE=$(KERNEL_BOOT_TRACE) KERNEL_FAST_BOOT=$(KERNEL_FAST_BOOT) \
+		node tests/uefi-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_THREADS)" "$(KERNEL_UEFI_FAULT)" $(QEMU_BOOT) $(QEMU_ARGS) $(QEMU_STDIO)
 else
 	node tests/shell-check.mjs "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(KERNEL_CPUS)" "$(KERNEL_THREADS)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 endif
@@ -327,7 +344,7 @@ $(BUILD)/pci.o: pci.c pci.h port.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_NET_TX_FAULT)),-DNET_TX_FAULT_TEST) -c $< -o $@

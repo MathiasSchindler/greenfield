@@ -9,6 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 const [timeout, seconds, cpus, threads, fault, ...qemu] = process.argv.slice(2);
 const duration = Number(seconds);
 assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
+const trace = process.env.KERNEL_BOOT_TRACE === "1";
+const overlap = process.env.KERNEL_FAST_BOOT === "1" && Number(cpus) > 1;
 const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
 const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? "" : "";
 assert(["", "active", "inactive"].includes(iommu));
@@ -147,27 +149,33 @@ async function checkShell(command) {
     const acpi = new RegExp(`kernel: ACPI MADT CPUs=0x${count} IOAPICs=0x0*[1-9a-f][0-9a-f]*; MCFG validated`);
     assert.match(output, acpi);
     assert.match(output, /kernel: PCI ECAM base=0x[0-9a-f]{16} buses=00-ff\n/);
-    const inventory = [...output.matchAll(/^kernel: PCI ([\da-f]{2}):([\da-f]{2})\.([0-7]) ([\da-f]{4}):([\da-f]{4}) class=([\da-f]{6}) rev=([\da-f]{2})$/gm)];
-    const bdf = (bus, slot, fn) => `${bus}:${slot}.${fn}`;
-    const fromGuest = new Map(inventory.map(([, bus, slot, fn, vendor, device, cls]) => [
-        bdf(parseInt(bus, 16), parseInt(slot, 16), Number(fn)),
-        [parseInt(vendor, 16), parseInt(device, 16), parseInt(cls, 16) >> 8],
-    ]));
-    const fromQemu = new Map();
-    function collect(devices) {
-        for (const dev of devices) {
-            fromQemu.set(bdf(dev.bus, dev.slot, dev.function), [dev.id.vendor, dev.id.device, dev.class_info.class]);
-            if (dev.pci_bridge?.devices) collect(dev.pci_bridge.devices);
+    const bootInventory = [...output.matchAll(/^kernel: PCI ([\da-f]{2}:.+)$/gm)].map(match => match[1]);
+    const verifyInventory = async pci => {
+        const inventory = [...pci.matchAll(/^([\da-f]{2}):([\da-f]{2})\.([0-7]) ([\da-f]{4}):([\da-f]{4}) class=([\da-f]{6}) rev=([\da-f]{2}) driver=(\w+)$/gm)];
+        assert.equal(inventory.length, pci.split("\n").length);
+        const bdf = (bus, slot, fn) => `${bus}:${slot}.${fn}`;
+        const fromGuest = new Map(inventory.map(([, bus, slot, fn, vendor, device, cls]) => [
+            bdf(parseInt(bus, 16), parseInt(slot, 16), Number(fn)),
+            [parseInt(vendor, 16), parseInt(device, 16), parseInt(cls, 16) >> 8],
+        ]));
+        const fromQemu = new Map();
+        function collect(devices) {
+            for (const dev of devices) {
+                fromQemu.set(bdf(dev.bus, dev.slot, dev.function), [dev.id.vendor, dev.id.device, dev.class_info.class]);
+                if (dev.pci_bridge?.devices) collect(dev.pci_bridge.devices);
+            }
         }
-    }
-    for (const bus of await command("query-pci")) collect(bus.devices);
-    assert.equal(fromGuest.size, inventory.length, "duplicate PCI function");
-    assert.deepEqual(fromGuest, fromQemu);
-    assert(inventory.some(([, bus, , , vendor, , cls]) => bus !== "00" && vendor === "8086" && cls === "020000"),
-        "expected the test NIC behind a PCI bridge");
-    assert(inventory.some(([, bus, , , , , cls]) => bus !== "00" && cls === "010802"),
-        "expected the test NVMe controller behind a PCI bridge");
-    assert.match(output, /kernel: PCI .* 1b36:000d class=0c0330 rev=[0-9a-f]{2}\n/);
+        for (const bus of await command("query-pci")) collect(bus.devices);
+        assert.equal(fromGuest.size, inventory.length, "duplicate PCI function");
+        assert.deepEqual(fromGuest, fromQemu);
+        assert(inventory.some(([, bus, , , vendor, , cls]) => bus !== "00" && vendor === "8086" && cls === "020000"),
+            "expected the test NIC behind a PCI bridge");
+        assert(inventory.some(([, bus, , , , , cls]) => bus !== "00" && cls === "010802"),
+            "expected the test NVMe controller behind a PCI bridge");
+        assert.deepEqual(bootInventory, trace ? inventory.map(match => match[0].split(" driver=")[0]) : []);
+        assert.match(pci, / 1b36:000d class=0c0330 rev=[0-9a-f]{2} driver=xhci$/m);
+        return inventory;
+    };
     const ram = /kernel: UEFI RAM eligible ([1-9]\d*) MiB \((\d+) MiB above 4 GiB\)\n/.exec(output);
     assert(ram && Number(ram[2]) <= Number(ram[1]));
     if (qemu[qemu.indexOf("-m") + 1] === "7G") {
@@ -180,6 +188,13 @@ async function checkShell(command) {
         assert.match(output, /experimental xHCI DMA preflight passed/);
     }
     assert.match(output, /kernel: USB HID boot keyboard ready\n/);
+    assert.equal(output.match(/^kernel: probing USB keyboard$/gm)?.length, 1);
+    if (Number(cpus) > 1) {
+        const usbReady = output.indexOf("kernel: USB HID boot keyboard ready\n");
+        const smpReady = output.indexOf(`kernel: SMP verified ${cpus} CPUs\n`);
+        assert(smpReady >= 0);
+        assert.equal(usbReady < smpReady, overlap, "unexpected USB/SMP initialization order");
+    }
     assert.match(output, /kernel: TSC calibrated to [1-9]\d* kHz using PIT\n/);
     await checkConsoleLine(command, "greenfield> ", 10);
 
@@ -225,8 +240,7 @@ async function checkShell(command) {
         }
         return output.slice(start).split("\n").slice(1, -1).join("\n");
     };
-    assert.equal(await shell("lspci"), inventory.map(match => match[0].slice("kernel: PCI ".length) +
-        ` driver=${match[4] === "1b36" && match[5] === "000d" ? "xhci" : "unclaimed"}`).join("\n"));
+    const inventory = await verifyInventory(await shell("lspci"));
     assert.equal(await shell("rtl8168"), "rtl8168: no Realtek 10ec:8168 Ethernet controller found\nexit status 1");
     const usb = await shell("lsusb");
     const controller = inventory.find(match => match[4] === "1b36" && match[5] === "000d");
@@ -234,8 +248,11 @@ async function checkShell(command) {
     assert(usb.startsWith(`xHCI ${controller[1]}:${controller[2]}.${controller[3]} -> Root port ${route} -> boot keyboard: `));
     assert.match(usb, /ID 0627:0001 interface=03:01:01 \((?:12|480) Mb\/s\) \(configured devices only\)$/);
     const log = await shell("dmesg");
-    assert.match(log, /^\[\d+ ms\] kernel: UEFI GOP console$/m);
-    assert.match(log, /^\[\d+ ms\] kernel: USB HID boot keyboard ready$/m);
+    assert.match(log, /^\[\d+\.\d{3} ms\] kernel: UEFI GOP console$/m);
+    assert.match(log, /^\[\d+\.\d{3} ms\] kernel: USB HID boot keyboard ready$/m);
+    assert([...log.matchAll(/^\[\d+\.(\d{3}) ms\]/gm)].some(match => match[1] !== "000"),
+        "expected dmesg to preserve sub-millisecond timing");
+    assert.equal(/kernel: PCI [\da-f]{2}:/.test(log), trace);
     assert.match(await shell("netinfo"), /^driver: none \(unsupported PCI network device\)$/m);
     // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.
     const started = performance.now();
@@ -259,7 +276,7 @@ async function checkShell(command) {
         assert.match(cpu, new RegExp(`^Online physical cores: ${Number(cpus) / 2}$`, "m"));
     }
     if (Number(cpus) > 1) {
-        assert.match(log, new RegExp(`^\\[\\d+ ms\\] kernel: SMP verified ${cpus} CPUs$`, "m"));
+        assert.match(log, new RegExp(`^\\[\\d+\\.\\d{3} ms\\] kernel: SMP verified ${cpus} CPUs$`, "m"));
         const seen = new Set();
         for (let i = 1; i < Number(cpus); i++) {
             const probe = /^probe: hello from ring 3 on CPU (\d+)\nexit status 7$/.exec(await shell("probe --quick"));

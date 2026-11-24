@@ -427,6 +427,7 @@ static const char *scan_keyboards(u32 ports, u32 slots) {
         if (!usb2_speed_ids[port][0]) continue;
         usize port_reg = 0x400 + (port - 1) * 16;
         if (!(get(op, port_reg) & 1)) continue;
+        u64 started = boot_stamp_now();
         put(op, port_reg, PORT_POWER | (1 << 4) | PORT_CHANGE);
         if (!wait_bits(op, port_reg, 0x13, 3, 1000000000)) return "USB port reset timed out";
         u32 id = get(op, port_reg) >> 10 & 15, speed = USB_FULL;
@@ -435,6 +436,7 @@ static const char *scan_keyboards(u32 ports, u32 slots) {
         if (speed > USB_HIGH) return "unexpected USB 2 root port speed";
         put(op, port_reg, PORT_POWER | PORT_CHANGE);
         usb_delay(10000000);
+        boot_uefi_add(BOOT_USB_ROOT_RESET_TICKS, started);
         const char *failure = probe_device((UsbPath){.root = port, .speed = speed}, slots);
         if (failure || keyboard_slot) return failure;
     }
@@ -507,6 +509,7 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     }
     if (powered) usb_delay(100000000);
 
+    boot_uefi_mark(BOOT_USB_CONTROLLER_READY);
     const char *failure = scan_keyboards(ports, slots);
     if (failure) return failure;
     ready = true;

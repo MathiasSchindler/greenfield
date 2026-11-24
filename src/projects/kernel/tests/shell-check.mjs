@@ -306,7 +306,7 @@ await check([
     assert.match(output, /ls -l\n8 note\n14 new\n/);
     assert.match(output, /cat -n new\n1  one\n2  two\n3  three\n/);
     assert.match(output, /remove note\? \[y\/N\] \nremove new\? \[y\/N\] \ngreenfield> ls -l\n8 note\ngreenfield> /);
-    assert.match(output, /dmesg\n(?:\[\d+ ms\] .*\n)*\[\d+ ms\] kernel: x86-64 booted\n/);
+    assert.match(output, /dmesg\n(?:\[\d+\.\d{3} ms\] .*\n)*\[\d+\.\d{3} ms\] kernel: x86-64 booted\n/);
     assert.match(output, /uptime: \d+ ms\n/);
     assert.match(output, /time echo elapsed-test\nelapsed-test\nelapsed: \d+ ms\n/);
     assert.match(output, /netinfo\ndriver: none \(no PCI network device\)\nlink: unknown\nIPv4: not configured\ninterrupts: 0\n/);

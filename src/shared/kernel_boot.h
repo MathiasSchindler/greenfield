@@ -181,7 +181,7 @@ typedef struct BootNetInfo {
 
 enum { BOOT_LOG_TEXT = 112 };
 typedef struct BootLog {
-    u64 millis;
+    u64 micros;
     char text[BOOT_LOG_TEXT];
 } BootLog;
 

@@ -109,6 +109,9 @@ The automated check compares the inventory against QEMU, including a NIC
 and an NVMe controller behind PCIe bridges. It puts a mouse before the
 keyboard on the USB root ports, verifies USB wake and typed input, and
 checks serial input and an elapsed-time interval in userland.
+`lspci` lists all discovered functions. Boot prints the ECAM summary, not
+each device; set `KERNEL_BOOT_TRACE=1` on a UEFI build to also print the
+per-device inventory and retain it in `dmesg`.
 `KERNEL_UEFI_USB_HUB=1 make kernel-check KERNEL_BOOT=uefi` repeats
 the check with a keyboard behind two emulated full-speed hubs; the value
 `empty` checks that an empty hub doesn't prevent a later root-port
@@ -128,6 +131,28 @@ is missing or unstable. Physical UEFI also requires an invariant TSC.
 Multiboot retains the nominal 1 GHz QEMU TCG clock. This does not
 calibrate the separate local APIC timer or verify clocks across
 physical CPUs.
+
+`KERNEL_FAST_BOOT=1` builds a separate `fast-boot` image. It sends a
+targeted INIT to each prepared secondary CPU, then waits 10 ms after the
+last delivery instead of waiting 10 ms per CPU. INIT deassertion, SIPI,
+and the online acknowledgement are still handled one CPU at a time,
+so the startup trampoline can keep its single stack and CPU handoff.
+There is no broadcast, and the same startup timeout and AP work checks
+apply.
+
+On QEMU UEFI with secondary CPUs, the boot CPU initializes the keyboard
+during the shared INIT wait. If USB initialization returns early, it
+waits out the rest of the 10 ms before sending SIPIs. USB reset and
+recovery delays are unchanged, and the prompt still comes after both
+USB setup (or a reported failure) and SMP verification. The physical UEFI
+path does not overlap the two.
+
+On QEMU and the in-tree emulator, the fast image first tries three
+roughly 2 ms PIT samples and accepts their median only if they are in
+range and within a 1% spread. It retries the original three 10 ms samples
+if the short measurement fails. Physical UEFI keeps the original
+calibration even in the fast image. The fast image is opt-in; its AP
+startup has not been validated on the physical Lenovo.
 
 For a first physical smoke boot, copy the normal `BOOTX64.EFI` to
 `EFI/BOOT/BOOTX64.EFI` on a removable FAT32 USB drive. Use the firmware's
@@ -196,9 +221,13 @@ reimplementations. Their sources are in [`src/userland`](../../userland).
 Use `help` for the command overview and `help COMMAND` for syntax.
 `clear` clears the framebuffer and sends a clear-screen sequence to serial.
 `dmesg` shows the latest 64 completed kernel log lines with milliseconds since
-kernel entry; it does not capture user output, firmware/GRUB messages, or
-previous boots. `uptime` reads that same clock and `time COMMAND [ARG ...]`
-reports elapsed milliseconds for a foreground program (not a shell builtin).
+kernel entry and three decimal places (e.g. `[15.237 ms]`). The display has
+microsecond resolution; accuracy depends on the calibrated clock. If
+calibration is unavailable, the timestamp reads `[clock unavailable]`.
+The log does not capture user output, firmware/GRUB messages, or previous
+boots. `uptime` reads the same clock in whole milliseconds, and
+`time COMMAND [ARG ...]` reports elapsed whole milliseconds for a foreground
+program (not a shell builtin).
 
 `probe` checks ring-3 startup, virtual memory, and system calls. `probe -v`
 reports each group, and `probe --quick -v` skips the 32 MiB VM exercise.
@@ -302,6 +331,20 @@ shell's first request for console input. The kernel prints the buffered
 markers only after taking that last timestamp. Guest TSC ticks under TCG
 are virtual elapsed time, not physical CPU cycles or instruction counts.
 Compare like QEMU, machine, CPU, and host configurations across runs.
+The benchmark reports PIT calibration and AP startup separately. Run it
+with and without `KERNEL_FAST_BOOT=1` at the same `KERNEL_CPUS` to compare.
+UEFI images built with `BOOT_TIMING=1` emit the same markers, starting
+at the UEFI kernel entry rather than the Multiboot entry.
+They also emit `boot-uefi:` with PCI start/end, USB start, USB controller
+and root-port power ready, cumulative root-port reset/recovery ticks,
+and keyboard ready (report armed). All fields but the cumulative count
+are guest TSC timestamps; zero means a phase was not reached. The
+remaining interval after controller readiness, minus root-port reset
+ticks, includes device enumeration, downstream hubs, and keyboard
+configuration. With overlap, the AP startup interval includes the USB
+work it overlaps; don't add those two intervals. Keyboard readiness to
+userland can be checked by sending a QMP `send-key` at the first prompt
+and waiting for the character echo.
 
 ## RAM filesystem
 

@@ -414,10 +414,14 @@ static void show_log(void) {
         i64 status = boot_call(BOOT_LOG_READ, (usize)&line, i);
         if (!status) return;
         if (status < 0) { BOOT_WARN("dmesg: cannot read kernel log\n"); return; }
-        if (line.millis == (u64)-1) COMMAND_TEXT("[clock unavailable] ");
+        if (line.micros == (u64)-1) COMMAND_TEXT("[clock unavailable] ");
         else {
+            u64 fraction = line.micros % 1000;
+            const char digits[] = {'.', (char)('0' + fraction / 100),
+                (char)('0' + fraction / 10 % 10), (char)('0' + fraction % 10)};
             COMMAND_TEXT("[");
-            command_decimal(line.millis);
+            command_decimal(line.micros / 1000);
+            command_write(digits, sizeof digits);
             COMMAND_TEXT(" ms] ");
         }
         command_write(line.text, command_length(line.text));

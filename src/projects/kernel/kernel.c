@@ -67,7 +67,11 @@ static usize pci_count;
 static bool pci_scanned, pci_truncated;
 static u64 boot_tsc_start, uptime_scale;
 static bool log_lock;
-static BootLog log_lines[65];
+typedef struct KernelLogLine {
+    u64 ticks;
+    char text[BOOT_LOG_TEXT];
+} KernelLogLine;
+static KernelLogLine log_lines[65];
 enum { LOG_SLOTS = sizeof log_lines / sizeof *log_lines };
 static usize log_next, log_count, log_len;
 u64 clock_scale = BOOT_CLOCK_UNIT;
@@ -150,8 +154,8 @@ static void serial_byte(u8 byte) {
     stop(0x11);
 }
 
-static u64 elapsed_ms(u64 ticks) {
-    return (u64)(((__uint128_t)ticks * uptime_scale) >> 32) / 1000000;
+static u64 elapsed_ns(u64 ticks) {
+    return (u64)(((__uint128_t)ticks * uptime_scale) >> 32);
 }
 
 static void console_output(u8 byte) {
@@ -165,8 +169,8 @@ static void console_output(u8 byte) {
 /* Kernel diagnostics only. Keep the current line separate from the 64 completed lines. */
 void console_byte(u8 byte) {
     if (!__atomic_test_and_set(&log_lock, __ATOMIC_ACQUIRE)) {
-        BootLog *line = &log_lines[log_next];
-        if (!log_len) line->millis = boot_tsc() - boot_tsc_start;
+        KernelLogLine *line = &log_lines[log_next];
+        if (!log_len) line->ticks = boot_tsc() - boot_tsc_start;
         if (byte == '\n') {
             line->text[log_len] = 0;
             log_next = (log_next + 1) % LOG_SLOTS;
@@ -190,6 +194,15 @@ static void console_hex(u64 value, u32 width) {
 #ifdef BOOT_TIMING
 u64 boot_entry_tsc;
 static u64 boot_stamp[BOOT_PHASES];
+#ifdef GREENFIELD_UEFI
+static u64 boot_uefi_stamp[BOOT_UEFI_PHASES];
+
+void boot_uefi_mark(BootUefiPhase phase) { boot_uefi_stamp[phase] = boot_stamp_now(); }
+
+void boot_uefi_add(BootUefiPhase phase, u64 started) {
+    boot_uefi_stamp[phase] += boot_stamp_now() - started;
+}
+#endif
 
 void boot_mark(BootPhase phase) {
     u32 lo, hi;
@@ -215,6 +228,16 @@ void boot_ready(void) {
         boot_hex(boot_stamp[i]);
     }
     console_byte('\n');
+#ifdef GREENFIELD_UEFI
+    if (efi_booted) {
+        serial_text("boot-uefi:");
+        for (u32 i = 0; i < BOOT_UEFI_PHASES; i++) {
+            serial_byte(' ');
+            boot_hex(boot_uefi_stamp[i]);
+        }
+        console_byte('\n');
+    }
+#endif
 }
 #endif
 
@@ -322,13 +345,12 @@ static void uefi_framebuffer(const UefiBoot *boot) {
 
 #endif
 
-static u64 pit_tsc_sample(void) {
-    enum { COUNT = (PIT_HZ + 50) / 100 };
+static u64 pit_tsc_sample(u32 count) {
     u8 state = in8(0x61);
     out8(0x61, (u8)(state & ~3u));
     out8(0x43, 0xb0);
-    out8(0x42, (u8)COUNT);
-    out8(0x42, (u8)(COUNT >> 8));
+    out8(0x42, (u8)count);
+    out8(0x42, (u8)(count >> 8));
     u64 start = boot_tsc(), elapsed = 0;
     out8(0x61, (u8)((state & ~2u) | 1u));
     while (!(in8(0x61) & 0x20)) {
@@ -337,16 +359,27 @@ static u64 pit_tsc_sample(void) {
     }
     if (in8(0x61) & 0x20) elapsed = boot_tsc() - start;
     out8(0x61, state);
-    return elapsed * PIT_HZ / COUNT;
+    return elapsed * PIT_HZ / count;
 }
 
-static u64 measure_clock(u64 minimum) {
-    u64 a = pit_tsc_sample(), b = pit_tsc_sample(), c = pit_tsc_sample();
+static u64 measure_clock(u64 minimum, u32 count, u32 spread_divisor) {
+    u64 a = pit_tsc_sample(count), b = pit_tsc_sample(count), c = pit_tsc_sample(count);
     if (a < minimum || a > 20000000000ull || b < minimum || b > 20000000000ull ||
         c < minimum || c > 20000000000ull) return 0;
     u64 low = min_size(a, min_size(b, c)), high = max_size(a, max_size(b, c));
     u64 hz = a + b + c - low - high;
-    return high - low > hz / 20 ? 0 : hz;
+    return high - low > hz / spread_divisor ? 0 : hz;
+}
+
+static u64 measure_boot_clock(u64 minimum) {
+    boot_mark(BOOT_CLOCK_START);
+    u64 hz = 0;
+#ifdef GREENFIELD_FAST_BOOT
+    if (qemu_platform()) hz = measure_clock(minimum, (PIT_HZ + 250) / 500, 100);
+#endif
+    if (!hz) hz = measure_clock(minimum, (PIT_HZ + 50) / 100, 20);
+    boot_mark(BOOT_CLOCK_READY);
+    return hz;
 }
 
 #ifdef GREENFIELD_UEFI
@@ -359,7 +392,7 @@ static void uefi_clock_init(void) {
         __asm__ volatile("cpuid" : "+a"(leaf), "=d"(flags) :: "rbx", "rcx");
         if (!(flags & (1u << 8))) panic("invariant TSC is required");
     }
-    u64 hz = measure_clock(100000000);
+    u64 hz = measure_boot_clock(100000000);
     if (!hz) panic("TSC calibration against PIT failed or was unstable");
     uptime_scale = clock_scale = (1000000000ull * BOOT_CLOCK_UNIT) / hz;
     serial_text("kernel: TSC calibrated to ");
@@ -367,8 +400,9 @@ static void uefi_clock_init(void) {
     serial_text(" kHz using PIT\n");
 }
 
-static void report_pci(const PciDevice *dev) {
+static void uefi_record_pci(const PciDevice *dev) {
     save_pci(dev);
+#ifdef UEFI_BOOT_TRACE
     serial_text("kernel: PCI ");
     console_hex(dev->bus, 2);
     console_byte(':');
@@ -384,6 +418,7 @@ static void report_pci(const PciDevice *dev) {
     serial_text(" rev=");
     console_hex(dev->revision, 2);
     console_byte('\n');
+#endif
     if (!uefi_xhci.config && dev->class_code == 0x0c0330 &&
         efi_qemu && dev->vendor == 0x1b36 && dev->device == 0x000d)
         uefi_xhci = *dev;
@@ -425,7 +460,7 @@ static void uefi_pci_init(const PciEcam *range) {
     console_byte('-');
     console_hex(range->last_bus, 2);
     console_byte('\n');
-    pci_enumerate((volatile u8 *)ECAM_VIRTUAL, range, report_pci);
+    pci_enumerate((volatile u8 *)ECAM_VIRTUAL, range, uefi_record_pci);
     pci_scanned = true;
 }
 
@@ -485,6 +520,8 @@ static const char *check_amd_dma(void) {
 #endif
 
 static void uefi_keyboard_init(void) {
+    boot_uefi_mark(BOOT_USB_START);
+    serial_text("kernel: probing USB keyboard\n");
 #ifndef UEFI_LENOVO_XHCI
     if (!efi_qemu) {
         serial_text("kernel: USB keyboard unavailable: only QEMU xHCI is supported\n");
@@ -527,7 +564,10 @@ static void uefi_keyboard_init(void) {
         serial_text("kernel: USB keyboard unavailable: ");
         serial_text(failure);
         console_byte('\n');
-    } else serial_text("kernel: USB HID boot keyboard ready\n");
+    } else {
+        boot_uefi_mark(BOOT_USB_READY);
+        serial_text("kernel: USB HID boot keyboard ready\n");
+    }
 }
 #endif
 
@@ -709,20 +749,25 @@ static bool wait_cpu(const u32 *value, u32 expected, u64 timeout) {
     return false;
 }
 
-static void lapic_send(u32 id, u32 command) {
+static void lapic_wait_delivery(void) {
     u64 start = clock_ns();
     while (*lapic_reg(0x300) & (1u << 12)) {
         if (clock_ns() - start >= 500000000) panic("xAPIC delivery timeout");
         cpu_relax();
     }
+}
+
+static void lapic_send(u32 id, u32 command) {
+    lapic_wait_delivery();
     *lapic_reg(0x310) = id << 24;
     *lapic_reg(0x300) = command;
 }
 
-static void ap_delay(u64 delay) {
-    u64 start = ap_clock_ns();
+static void ap_wait_since(u64 start, u64 delay) {
     while (ap_clock_ns() - start < delay) cpu_relax();
 }
+
+static void ap_delay(u64 delay) { ap_wait_since(ap_clock_ns(), delay); }
 
 _Noreturn void ap_idle(Cpu *cpu) {
     Dispatch *work = &cpu->dispatch;
@@ -775,7 +820,8 @@ static void relocate_trampoline(usize base, const u8 *field) {
     for (u32 i = 0; i < 4; i++) out[i] = (u8)(addr >> (8 * i));
 }
 
-static void smp_start(void) {
+static bool smp_start(void (*during_init_wait)(void)) {
+    bool overlapped = false;
     u32 targets[BOOT_MAX_CPUS - 1], count = 0;
     vm_set_kernel_pdpt_slot(3, (u64)lapic_pd | PTE_PRESENT | PTE_WRITE);
     lapic_pd[(LAPIC_BASE >> 21) & 511] = (u64)lapic_pt | PTE_PRESENT | PTE_WRITE;
@@ -798,7 +844,7 @@ static void smp_start(void) {
         }
         if (!found_bsp) {
             serial_text("kernel: SMP unavailable: boot APIC ID missing from MADT\n");
-            return;
+            return false;
         }
         if (count + 1 < firmware_count)
             serial_text("kernel: some firmware CPUs exceed the Greenfield xAPIC or CPU limit\n");
@@ -813,10 +859,10 @@ static void smp_start(void) {
             if (id != boot_cpu.apic_id) targets[count++] = id;
         if (vm_trampoline_usable()) ap_trampoline = MB_AP_TRAMPOLINE;
     }
-    if (!count) return;
+    if (!count) return false;
     if (!ap_trampoline) {
         serial_text("kernel: SMP unavailable: no reserved low-memory trampoline page\n");
-        return;
+        return false;
     }
 
     usize size = (usize)ap_trampoline_end - (usize)ap_trampoline_start;
@@ -831,6 +877,7 @@ static void smp_start(void) {
     vm_set_low_page(ap_trampoline, ap_trampoline | PTE_PRESENT);
     vm_activate_kernel();
     ap_boot_cr3 = (u32)vm_kernel_root();
+    u32 prepared = 0;
     for (u32 i = 0; i < count; i++) {
         Cpu *cpu = &ap_cpus[i];
         if (!vm_ap_stack(i, &cpu->syscall_stack, &cpu->trap_stack)) {
@@ -838,12 +885,34 @@ static void smp_start(void) {
             break;
         }
         cpu->id = i + 1;
-        u32 id = cpu->apic_id = targets[i];
+        cpu->apic_id = targets[i];
+        prepared++;
+    }
+#ifdef GREENFIELD_FAST_BOOT
+    if (prepared) {
+        /* Share the INIT wait, but keep the trampoline handoff serial. */
+        for (u32 i = 0; i < prepared; i++) lapic_send(targets[i], 0xc500);
+        lapic_wait_delivery();
+        u64 started = ap_clock_ns();
+        if (during_init_wait) {
+            during_init_wait();
+            overlapped = true;
+        }
+        ap_wait_since(started, 10000000);
+    }
+#else
+    (void)during_init_wait;
+#endif
+    for (u32 i = 0; i < prepared; i++) {
+        Cpu *cpu = &ap_cpus[i];
+        u32 id = cpu->apic_id;
         ap_boot_cpu = cpu;
         ap_boot_stack = cpu->syscall_stack;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#ifndef GREENFIELD_FAST_BOOT
         lapic_send(id, 0xc500); /* INIT level assert, then deassert. */
         ap_delay(10000000);
+#endif
         lapic_send(id, 0x8500);
         ap_delay(200000);
         u32 sipi = 0x4600 | (u32)(ap_trampoline / PAGE);
@@ -881,6 +950,7 @@ static void smp_start(void) {
         console_decimal(secondary_count + 1);
         serial_text(" CPUs\n");
     }
+    return overlapped;
 }
 
 Cpu *idle_secondary(void) {
@@ -1078,7 +1148,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         return frame;
     case BOOT_UPTIME:
         if (cpu != &boot_cpu || !uptime_scale || arg || len) break;
-        frame->rax = elapsed_ms(boot_tsc() - boot_tsc_start);
+        frame->rax = elapsed_ns(boot_tsc() - boot_tsc_start) / 1000000;
         return frame;
     case BOOT_CONSOLE_CLEAR:
         if (cpu != &boot_cpu || !cpu->chain || cpu->chain->depth != 1 ||
@@ -1096,8 +1166,8 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         frame->rax = 0;
         if (len < log_count) {
             BootLog *out = (BootLog *)arg;
-            const BootLog *line = &log_lines[(log_next + LOG_SLOTS - log_count + len) % LOG_SLOTS];
-            out->millis = uptime_scale ? elapsed_ms(line->millis) : (u64)-1;
+            const KernelLogLine *line = &log_lines[(log_next + LOG_SLOTS - log_count + len) % LOG_SLOTS];
+            out->micros = uptime_scale ? elapsed_ns(line->ticks) / 1000 : (u64)-1;
             for (usize i = 0; i < sizeof out->text; i++)
                 if (!(out->text[i] = line->text[i])) break;
             frame->rax = 1;
@@ -1189,7 +1259,6 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
 }
 
 static _Noreturn void kernel_start(void) {
-    boot_mark(BOOT_VM_READY);
     boot_cpu.syscall_stack = (usize)__kernel_stack_top;
     boot_cpu.trap_stack = (usize)__trap_stack_top;
     boot_cpu.chain = &boot_chain;
@@ -1205,12 +1274,17 @@ static _Noreturn void kernel_start(void) {
 #ifdef GREENFIELD_UEFI
     if (efi_booted) serial_text("kernel: initializing local APIC\n");
 #endif
-    smp_start();
+    boot_mark(BOOT_AP_START);
+#if defined(GREENFIELD_UEFI) && defined(GREENFIELD_FAST_BOOT)
+    bool usb_overlapped = smp_start(efi_qemu ? uefi_keyboard_init : 0);
+#else
+    bool usb_overlapped = smp_start(0);
+#endif
+    boot_mark(BOOT_AP_READY);
 #ifdef GREENFIELD_UEFI
-    if (efi_booted) {
-        serial_text("kernel: probing USB keyboard\n");
-        uefi_keyboard_init();
-    }
+    if (efi_booted && !usb_overlapped) uefi_keyboard_init();
+#else
+    (void)usb_overlapped;
 #endif
     boot_mark(BOOT_CPU_READY);
     check_page_reuse();
@@ -1230,7 +1304,8 @@ _Noreturn void kernel_main(u32 magic, u32 info) {
     if (magic != 0x2badb002) panic("bad Multiboot magic");
     pages_init(info);
     paging_init();
-    u64 hz = measure_clock(1000000);
+    boot_mark(BOOT_VM_READY);
+    u64 hz = measure_boot_clock(1000000);
     if (hz) uptime_scale = (1000000000ull * BOOT_CLOCK_UNIT) / hz;
     else serial_text("kernel: uptime clock calibration failed\n");
     kernel_start();
@@ -1250,10 +1325,15 @@ static usize uefi_ap_page(const UefiBoot *boot) {
 
 _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     boot_tsc_start = boot_tsc();
+#ifdef BOOT_TIMING
+    boot_entry_tsc = boot_tsc_start;
+#endif
+    boot_mark(BOOT_LONG_MODE);
     efi_booted = true;
     efi_qemu = qemu_platform();
     serial_present = in8(COM1 + 5) != 0xff;
     if (serial_present) serial_init();
+    boot_mark(BOOT_SERIAL_READY);
     uefi_framebuffer(boot);
     usize offset = boot->framebuffer % PAGE;
     framebuffer_init((volatile u32 *)(usize)boot->framebuffer, boot->width, boot->height, boot->pitch);
@@ -1288,6 +1368,7 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     if (!acpi_discover(boot, info)) panic("invalid or unsupported ACPI tables");
     serial_text("kernel: switching to kernel page tables\n");
     paging_init();
+    boot_mark(BOOT_VM_READY);
     framebuffer_rebind((volatile u32 *)(FB_VIRTUAL + offset));
     serial_text("kernel: kernel page tables active\n");
     serial_text("kernel: ACPI MADT CPUs=0x");
@@ -1298,7 +1379,9 @@ _Noreturn void kernel_uefi_main(const UefiBoot *boot) {
     serial_text(info->ivrs_valid ? "kernel: ACPI IVRS checksum valid; DMA remapping not configured\n" :
                 info->ivrs_present ? "kernel: ACPI IVRS invalid; DMA remapping not configured\n" :
                 "kernel: ACPI IVRS not found\n");
+    boot_uefi_mark(BOOT_PCI_START);
     uefi_pci_init(&info->ecam);
+    boot_uefi_mark(BOOT_PCI_READY);
     serial_text("kernel: calibrating TSC against PIT\n");
     uefi_clock_init();
     kernel_start();
