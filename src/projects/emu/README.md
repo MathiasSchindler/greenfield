@@ -19,6 +19,7 @@ make emu-smp-bench # fixed Linux userspace work on 1, 2 and 4 guest CPUs
 make emu-fixture   # build and copy the standalone guest to data/emu/mini-guest.bin
 make emu-bench     # host launch-to-prompt and sustained guest execution
 make emu-differential-check  # run the same CPU probe in the emulator and QEMU
+make emu-crypto-check        # compare cryptographic instruction results with QEMU TCG
 make emu-alpine-check        # real Linux decompression and early kernel boot
 make emu-alpine-userspace-check       # diskless PID 1 answers a serial command
 make emu-alpine-qemu-userspace-check  # verify the same diskless fixture under QEMU
@@ -147,8 +148,13 @@ exceptions reach `#XM` (or `#UD` with CR4.OSXMMEXCPT clear).
 The decoder also supports SSE3 arithmetic and duplicate moves, XMM SSSE3
 shuffle and horizontal operations, and SSE4.1/4.2 operations including
 rounding, blending, dot products, packed string comparisons and CRC32C.
-CPUID exposes the SSE3 through SSE4.2 features; legacy MMX forms,
-XSAVE/AVX and full x87 exception semantics are not implemented.
+CPUID exposes SSE3 through SSE4.2, legacy XMM AES-NI and PCLMULQDQ,
+the SHA-1/SHA-256 instruction extension, and the scalar BMI2 and ADX
+extensions. Scalar BMI2 uses VEX encodings but does not require AVX
+state. The CLI exposes RDRAND and RDSEED backed by the host OS random
+source; the random bytes are not deterministic and there is no
+deterministic fallback. Legacy MMX forms, XSAVE/AVX/AVX2 and full x87
+exception semantics are not implemented.
 Nested fault escalation, compatibility-mode `SYSRET` and firmware are not
 implemented.
 This is a development tool, not an isolation boundary for untrusted guests.

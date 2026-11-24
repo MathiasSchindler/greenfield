@@ -1,21 +1,22 @@
 .PHONY: emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 	emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-	emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-churn-check emu-differential-check emu-smp-check emu-smp-bench
+	emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-churn-check emu-differential-check emu-crypto-check emu-smp-check emu-smp-bench
 
 ifeq ($(LTO),0)
 EMU_DIR := src/projects/emu
 EMU_BIN := $(BUILD)/emu
 EMU_TEST := $(BUILD)/emu_check
-EMU_OBJECTS := $(addprefix $(BUILD)/emu_,$(addsuffix .o,x86 pc multiboot multiboot2 linux_boot disk net net_host))
+EMU_OBJECTS := $(addprefix $(BUILD)/emu_,$(addsuffix .o,x86 x86_crypto pc multiboot multiboot2 linux_boot disk net net_host))
 EMU_MINI := $(BUILD)/emu_mini_guest.bin
 EMU_BENCH_IMAGE := $(BUILD)/emu_bench_guest.bin
 EMU_BENCH_PAGES := $(BUILD)/emu_bench_pages.bin
 EMU_BENCH_REP := $(BUILD)/emu_bench_rep.bin
 EMU_DIFF_IMAGE := $(BUILD)/emu_differential_guest.bin
+EMU_CRYPTO_IMAGE := $(BUILD)/emu_crypto_guest.bin
 EMU_SMALL_INITRD := $(BUILD)/emu_alpine_init.cpio
 EMU_SMP_INITRD := $(BUILD)/emu_alpine_smp_bench.cpio
 
-$(BUILD)/emu_%.o: $(EMU_DIR)/%.c $(EMU_DIR)/x86.h $(EMU_DIR)/pc.h $(HEADERS) $(EMU_DIR)/build.mk Makefile | $(BUILD)
+$(BUILD)/emu_%.o: $(EMU_DIR)/%.c $(EMU_DIR)/x86.h $(EMU_DIR)/x86_crypto.h $(EMU_DIR)/pc.h $(HEADERS) $(EMU_DIR)/build.mk Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(EMU_BIN): $(BUILD)/emu_main.o $(EMU_OBJECTS) $(SHARED) $(BUILD)/io_$(OS).o $(LINKER)
@@ -57,7 +58,10 @@ $(BUILD)/emu_bench_rep.o: $(EMU_DIR)/tests/mini-guest.S $(EMU_DIR)/build.mk | $(
 $(BUILD)/emu_differential_guest.o: $(EMU_DIR)/tests/mini-guest.S $(EMU_DIR)/tests/differential.inc $(EMU_DIR)/build.mk | $(BUILD)
 	$(CC) --target=x86_64-unknown-none-elf -DEMU_DIFFERENTIAL -c $< -o $@
 
-$(EMU_MINI) $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES) $(EMU_BENCH_REP) $(EMU_DIFF_IMAGE): %.bin: %.o $(EMU_DIR)/build.mk
+$(BUILD)/emu_crypto_guest.o: $(EMU_DIR)/tests/mini-guest.S $(EMU_DIR)/tests/crypto.inc $(EMU_DIR)/build.mk | $(BUILD)
+	$(CC) --target=x86_64-unknown-none-elf -DEMU_CRYPTO -c $< -o $@
+
+$(EMU_MINI) $(EMU_BENCH_IMAGE) $(EMU_BENCH_PAGES) $(EMU_BENCH_REP) $(EMU_DIFF_IMAGE) $(EMU_CRYPTO_IMAGE): %.bin: %.o $(EMU_DIR)/build.mk
 	$(LD) -m elf_x86_64 --no-undefined --image-base=0x100000 -Ttext=0x100000 --entry=entry --oformat=binary $< -o $@
 
 emu-fixture: $(EMU_MINI)
@@ -81,6 +85,9 @@ emu-check: emu $(EMU_TEST) $(EMU_MINI) $(EMU_DIFF_IMAGE)
 	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)"
 
 EMU_QEMU ?= qemu-system-x86_64
+emu-crypto-check: emu $(EMU_CRYPTO_IMAGE)
+	sh "$(EMU_DIR)/tests/check-crypto.sh" "$(EMU_BIN)" "$(EMU_CRYPTO_IMAGE)" "$(TIMEOUT)" "$(EMU_QEMU)"
+
 emu-differential-check: emu $(EMU_DIFF_IMAGE)
 	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)" "$(EMU_QEMU)"
 
@@ -149,6 +156,6 @@ emu-alpine-bench: emu
 else
 emu emu-check emu-fixture emu-bench emu-tiny64os-check emu-alpine-check emu-alpine-bench \
 emu-alpine-userspace-check emu-alpine-qemu-userspace-check emu-alpine-apic-check emu-alpine-login-check \
-emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-churn-check emu-differential-check emu-smp-check emu-smp-bench:
+emu-alpine-platform-check emu-alpine-smp-check emu-net-check emu-churn-check emu-differential-check emu-crypto-check emu-smp-check emu-smp-bench:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif

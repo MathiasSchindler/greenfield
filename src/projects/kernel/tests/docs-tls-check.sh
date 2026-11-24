@@ -12,4 +12,8 @@ trap 'rm -f "$dir/key.pem" "$dir/cert.pem" "$dir/key.der" "$dir/chain.der" "$dir
 openssl x509 -in "$dir/cert.pem" -outform DER -out "$dir/chain.der"
 openssl rsa -in "$dir/key.pem" -traditional -outform DER -out "$dir/key.der" 2>/dev/null
 node tests/docs-tls-disk.mjs "$dir/chain.der" "$dir/key.der" "$dir/docs.raw"
+if [ "$1" = --load ]; then
+    NODE_EXTRA_CA_CERTS="$dir/cert.pem" node tests/network-load-check.mjs docs-https "$2" "$dir/docs.raw"
+    exit
+fi
 NODE_EXTRA_CA_CERTS="$dir/cert.pem" node tests/docs-tls-check.mjs "$dir/docs.raw" "$@"

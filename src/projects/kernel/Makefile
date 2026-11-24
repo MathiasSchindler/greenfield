@@ -16,6 +16,7 @@ KERNEL_THREADS ?= 1
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
 KERNEL_DOCS_TLS ?= 0
+KERNEL_DOCS_AES ?= 0
 KERNEL_AP_READY ?= 0
 KERNEL_TCP_CLOSE_RESERVE ?= 0
 KERNEL_GND_PORT ?= 18084
@@ -43,6 +44,11 @@ $(error KERNEL_DOCS_TLS must be 0 or 1)
 endif
 ifneq ($(KERNEL_BOOT):$(KERNEL_GND),multiboot:0)
 $(error KERNEL_DOCS_TLS requires the Multiboot Docs profile)
+endif
+endif
+ifneq ($(KERNEL_DOCS_AES),0)
+ifneq ($(KERNEL_DOCS_AES):$(KERNEL_DOCS_TLS),1:1)
+$(error KERNEL_DOCS_AES=1 requires KERNEL_DOCS_TLS=1)
 endif
 endif
 ifeq ($(KERNEL_BOOT),uefi)
@@ -90,6 +96,7 @@ BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(i
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS)),/docs-tls)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_AES)),/aes)
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
@@ -120,6 +127,7 @@ OBJECTS += $(BUILD)/virtio_blk.o
 KERNEL_FLAGS += -DGREENFIELD_DOCS_TLS
 endif
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_AP_READY)),-DGREENFIELD_AP_READY)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
 BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
 programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)
 USER_COMMANDS := $(call programs,$$3 == "tool")
@@ -131,7 +139,8 @@ CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
 	-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-mno-red-zone -mgeneral-regs-only -Wall -Wextra -Werror -Wconversion \
 	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I. -I$(ROOT)/src/shared
-QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on)$(if $(filter 1,$(KERNEL_DOCS_TLS)),$(comma)+rdrand) -m $(QEMU_MEMORY) \
+DOCS_AES_CPU := $(if $(filter 1,$(KERNEL_DOCS_AES)),$(comma)+aes$(comma)+ssse3$(comma)+pclmulqdq)
+QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on)$(if $(filter 1,$(KERNEL_DOCS_TLS)),$(comma)+rdrand)$(DOCS_AES_CPU) -m $(QEMU_MEMORY) \
 	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CORES),threads=$(KERNEL_THREADS) -nodefaults \
 	-monitor none -nic none -no-reboot \
 	-device isa-debug-exit,iobase=0xf4,iosize=4 $(QEMU_BOOT_ARGS)
@@ -145,6 +154,10 @@ DOCS_COMMON := base memory os_greenfield io_greenfield tcp_greenfield net_greenf
 	crypto/hmac_sha2 crypto/rsa crypto/sha256 crypto/sha512 \
 	tls/tls13 tls/tls13_record tls/tls13_transcript tls/tls13_server
 DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) start arch server websocket doc))
+ifeq ($(KERNEL_DOCS_AES),1)
+DOCS_OBJECTS += $(BUILD)/guest/aes_x86_64.o
+$(BUILD)/guest/crypto/aes.o $(BUILD)/guest/crypto/aes_gcm.o: DOCS_FLAGS += -DGREENFIELD_DOCS_AES
+endif
 NET_COMMON := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base os_greenfield arch net_greenfield dns_greenfield tcp_greenfield))
 DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
 	-DGREENFIELD_GUEST $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS) -ffunction-sections -fdata-sections -MMD -MP
@@ -217,12 +230,15 @@ else
 		"$(KERNEL_DOCS_PORT)" $(QEMU_BOOT) $(QEMU_ARGS)
 endif
 
-.PHONY: kernel-docs-tls-check
+.PHONY: kernel-docs-tls-check kernel-docs-https-bench
 ifeq ($(KERNEL_DOCS_TLS),1)
 kernel-docs-tls-check: $(IMAGE)
 	sh tests/docs-tls-check.sh "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+kernel-docs-https-bench: $(IMAGE)
+	QEMU="$(QEMU)" KERNEL_LOAD_QEMU_CPU="qemu64,+rdrand$(DOCS_AES_CPU)" \
+		sh tests/docs-tls-check.sh "$(TIMEOUT)" --load "$(IMAGE)"
 else
-kernel-docs-tls-check:
+kernel-docs-tls-check kernel-docs-https-bench:
 	@printf '%s\n' 'This check requires KERNEL_DOCS_TLS=1.' >&2; exit 2
 endif
 
@@ -338,7 +354,7 @@ $(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/s
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/probe_start.user.o: tests/probe.S Makefile | $(BUILD)
-	$(CC) $(TARGET) -c $< -o $@
+	$(CC) $(TARGET) $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES) -c $< -o $@
 
 $(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -347,6 +363,7 @@ $(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/queryprobe.user.o $(BUIL
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/probe.user.o: $(ROOT)/src/userland/commands.h
+$(BUILD)/probe.user.o: CFLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
 
 $(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -384,6 +401,10 @@ $(BUILD)/guest/start.o: docs_start.c Makefile
 $(BUILD)/guest/arch.o: $(SHARED)/arch_x86_64.S Makefile
 	mkdir -p $(@D)
 	$(CC) $(TARGET) -DGREENFIELD_GUEST -c $< -o $@
+
+$(BUILD)/guest/aes_x86_64.o: $(SHARED)/crypto/aes_x86_64.S Makefile
+	mkdir -p $(@D)
+	$(CC) $(TARGET) -c $< -o $@
 
 $(BUILD)/guest/server.o $(BUILD)/guest/websocket.o: $(BUILD)/guest/%.o: $(DOCS)/server/%.c $(DOCS_ASSETS) Makefile
 	mkdir -p $(@D)

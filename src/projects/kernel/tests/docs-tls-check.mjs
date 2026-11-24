@@ -37,7 +37,7 @@ async function run(args, extra, test, background = false) {
     try {
         await until("greenfield> ");
         guest.stdin.write(`docs ${port} --tls${background ? " &" : ""}\n`);
-        await test(until, () => output);
+        await test(until, () => output, guest.stdin);
         guest.stdin.write("shutdown\n");
         assert.equal((await exited)[0], 33);
         assert.match(output, /all allocated pages reclaimed/);
@@ -66,7 +66,7 @@ await run(boot, [], refuses("open TLS credential"));
 await run(boot, drive("off"), refuses("virtio-blk refuses writable media"));
 console.log("PASS: Docs TLS did not start without entropy, a credential disk, or read-only media");
 
-await run(boot, drive("on"), async until => {
+await run(boot, drive("on"), async (until, transcript, input) => {
     await until(`${origin}\n`);
     const options = { host, port, ALPNProtocols: ["h2", "http/1.1"] };
     const socket = tlsConnect(options);
@@ -109,4 +109,15 @@ await run(boot, drive("on"), async until => {
         await replay.close();
     } finally { for (const ws of peers) ws.close(); }
     console.log("PASS: guest terminated verified TLS 1.3, rejected TLS 1.2, served HTTPS assets and replayed WSS edits");
+    if (boot[cpu + 1].split(",").includes("+aes")) {
+        input.write("cpuburn 300 &\n");
+        await until("background job 2 started\ngreenfield> ");
+        const pass = "\nprobe: PASS fresh and preserved XMM state\ngreenfield> ";
+        for (let i = 0; i < 2; i++) {
+            const at = transcript().length;
+            input.write("probe simd\n");
+            while (!transcript().slice(at).includes(pass)) await delay(15, undefined, { signal: deadline });
+        }
+        console.log("PASS: accelerated guest starts with clean XMM state and preserves it while scheduling another job");
+    }
 }, true);

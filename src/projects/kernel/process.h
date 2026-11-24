@@ -12,6 +12,10 @@ typedef struct Space {
     bool may_shutdown, may_net, may_configure_net, on_ap, may_background, net_opened;
     bool may_query, query_worker, may_block, may_input, may_sched_bench;
     BootSchedSample sched_sample;
+#ifdef GREENFIELD_DOCS_AES
+    _Alignas(16) u8 fxstate[512];
+    bool fx_valid;
+#endif
 } Space;
 
 enum { BOOT_DEPTH = 3 };
@@ -22,6 +26,7 @@ typedef struct BootChain {
 } BootChain;
 
 void enter_space(Cpu *cpu, Space *space);
+void leave_space(Cpu *cpu);
 _Noreturn void start_program(Cpu *cpu, Space *space);
 void space_destroy(Space *space);
 i64 prepare_child(u32 depth, Space *child, const BootArgs *args);

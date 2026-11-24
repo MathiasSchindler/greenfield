@@ -55,6 +55,20 @@ static void report_cpu(u32 cpu) {
 }
 
 _Noreturn void probe_main(const BootArgs *args) {
+#ifdef GREENFIELD_DOCS_AES
+    if (args->count == 2 && command_is(args->word[1], "simd")) {
+        extern u64 probe_xmm_set(u64 marker), probe_xmm_get(void);
+        const u64 marker = 0x7842aa67cc137911ull;
+        if (probe_xmm_set(marker)) FAIL("simd/fresh state");
+        i64 scale = boot_call(BOOT_CLOCK_SCALE, 0, 0);
+        if (scale <= 0) FAIL("simd/clock");
+        u64 start = boot_clock_ns((u64)scale);
+        while (boot_clock_ns((u64)scale) - start < 100000000) cpu_relax();
+        if (probe_xmm_get() != marker) FAIL("simd/context switch");
+        BOOT_PRINT("probe: PASS fresh and preserved XMM state\n");
+        boot_exit(0);
+    }
+#endif
     if (args->count == 2 && command_is(args->word[1], "fault")) probe_fault();
     bool verbose = false, quick = false;
     for (u32 i = 1; i < args->count; i++) {

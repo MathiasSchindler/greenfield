@@ -42,6 +42,9 @@ typedef struct Client {
 typedef struct Metrics {
     u64 edits, batches, validation_ns, queue_ns, write_ns, sync_ns, sends, broadcast_ns, max_lag, timeouts;
     u64 tls_rejected;
+#ifdef GREENFIELD_DOCS_TLS
+    u64 tls_flights, tls_flight_ns, tls_sign_ns, tls_established;
+#endif
     u64 timed_batches;
 } Metrics;
 typedef struct Server {
@@ -253,6 +256,12 @@ static void health(Server *s, Client *c) {
     METRIC(max_lag);
     METRIC(timeouts);
     METRIC(tls_rejected);
+#ifdef GREENFIELD_DOCS_TLS
+    METRIC(tls_flights);
+    METRIC(tls_flight_ns);
+    METRIC(tls_sign_ns);
+    METRIC(tls_established);
+#endif
     METRIC(timed_batches);
 #undef METRIC
 #ifdef GREENFIELD_GUEST
@@ -626,7 +635,17 @@ static void tls_receive(Server *s, Client *c) {
     }
     if (q->received < len) return;
     usize n = 0;
+#ifdef GREENFIELD_DOCS_TLS
+    u64 started = q->open ? 0 : time_ns();
+#endif
     int status = tls13_server_record(s->ctx, &q->tls, s->creds, q->rx, len, q->plain, q->tx, &n);
+#ifdef GREENFIELD_DOCS_TLS
+    if (status == TLS13_FLIGHT) {
+        s->metrics.tls_flights++;
+        s->metrics.tls_flight_ns += time_ns() - started;
+        s->metrics.tls_sign_ns += q->tls.flight_sign_ns;
+    } else if (status == TLS13_OPEN) s->metrics.tls_established++;
+#endif
     q->received -= len;
     memmove(q->rx, q->rx + len, q->received);
     switch (status) {

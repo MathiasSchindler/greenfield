@@ -33,4 +33,16 @@ _start:
 .Lstack_name: .ascii "startup/stack-zero"
 .Lstack_end:
 
+#ifdef GREENFIELD_DOCS_AES
+.globl probe_xmm_set
+probe_xmm_set:
+    movq %xmm15, %rax
+    movq %rdi, %xmm15
+    ret
+.globl probe_xmm_get
+probe_xmm_get:
+    movq %xmm15, %rax
+    ret
+#endif
+
 .section .note.GNU-stack,"",@progbits

@@ -1,4 +1,5 @@
 #include "x86.h"
+#include "x86_crypto.h"
 
 #define PG (1ull << 31)
 #define PE (1ull << 0)
@@ -550,7 +551,9 @@ static bool cpuid(X86 *x) {
     case 0: a = x->cpu_count > 1 ? 0x0b : 7; b = 0x65657247; d = 0x6569666e; c = 0x4d56646c; break; // GreenfieldVM
     case 1:
         a = 0x600;
-        c = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
+        c = (1u << 0) | (1u << 1) | (1u << 9) | (1u << 13) | (1u << 19) |
+            (1u << 20) | (1u << 23) | (1u << 25);
+        if (x->random) c |= 1u << 30;
         d = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) | (1u << 15) |
             (1u << 24) | (1u << 25) | (1u << 26);
         if (x->apic.advertised) { d |= 1u << 9; c |= 1u << 24; }
@@ -559,7 +562,10 @@ static bool cpuid(X86 *x) {
             d |= (1u << 28) | (1u << 9);
         }
         break;
-    case 7: if (!(u32)x->gpr[X86_CX]) b = 1; break; // FSGSBASE.
+    case 7:
+        if (!(u32)x->gpr[X86_CX])
+            b = 1u | (1u << 8) | (1u << 19) | (1u << 29) | (x->random ? 1u << 18 : 0);
+        break;
     case 0x0b:
         if (x->cpu_count > 1) {
             u32 level = (u32)x->gpr[X86_CX];
@@ -799,6 +805,15 @@ static bool cmpxchg_pair(Decode *d) {
     X86 *x = d->x;
     ModRM m = modrm(d);
     if (x->stop != X86_RUNNING) return false;
+    if (m.operand.is_reg && (m.group == 6 || m.group == 7)) {
+        if (d->lock || d->rep || !x->random) return ud(x, "unavailable or invalid random instruction");
+        u8 bytes[8];
+        u32 width = d->rex & 8 ? 8u : d->op16 ? 2u : 4u;
+        bool ok = x->random(bytes, width) == 0;
+        set_reg(x, m.operand.reg, width, ok ? little_get(bytes, width) : 0);
+        x->flags = (x->flags & ~(OF | SF | ZF | AF | PF | CF)) | (ok ? CF : 0);
+        return true;
+    }
     if (m.group != 1 || m.operand.is_reg) return unsupported(x, "CMPXCHG8B/16B encoding");
     if (d->rex & 8) {
         u64 address = linear(d, m.operand);
@@ -2479,6 +2494,26 @@ static bool xmm_map(Decode *d, u8 map) {
     u8 imm = map == 0x3a ? take_byte(d) : 0;
     if (x->stop != X86_RUNNING) return false;
     if (map == 0x38 && d->rep == 0xf2 && (op == 0xf0 || op == 0xf1)) return crc32c(d, m, op);
+    if (map == 0x38 && op == 0xf6 &&
+        ((d->op16 && !d->rep) || (!d->op16 && d->rep == 0xf3))) {
+        u32 width = d->rex & 8 ? 8u : 4u;
+        u64 source, flag = d->rep ? OF : CF;
+        if (!operand_read(d, m.operand, width, &source)) return false;
+        __uint128_t sum = (__uint128_t)read_reg(d, m.reg, width) + source + ((x->flags & flag) != 0);
+        set_reg(x, m.reg, width, (u64)sum);
+        x->flags = (x->flags & ~flag) | ((sum >> (width * 8)) ? flag : 0);
+        return true;
+    }
+    bool crypto = !d->rep && (d->op16 ?
+        (map == 0x38 ? op >= 0xdb && op <= 0xdf : op == 0x44 || op == 0xdf) :
+        (map == 0x38 ? op >= 0xc8 && op <= 0xcd : op == 0xcc));
+    if (crypto) {
+        if (!fpu_access(x, true)) return false;
+        u8 source[16];
+        if (!xmm_aligned_source(d, m.operand, source)) return false;
+        return x86_crypto_vector(map, op, imm, d->op16, (u8 *)x->fpu.xmm[m.reg],
+                                 source, (const u8 *)x->fpu.xmm[0]);
+    }
     if (!d->op16 || d->rep) return unsupported(x, "unsupported vector-map prefix");
     if (!fpu_access(x, true)) return false;
     u8 *dest = (u8 *)x->fpu.xmm[m.reg], input[16], result[16] = {0};
@@ -2641,6 +2676,51 @@ static bool read_timestamp(X86 *x, bool auxiliary) {
     set_reg(x, X86_AX, 4, x->ticks);
     set_reg(x, X86_DX, 4, x->ticks >> 32);
     if (auxiliary) set_reg(x, X86_CX, 4, x->tsc_aux);
+    return true;
+}
+
+static bool bmi2(Decode *d) {
+    X86 *x = d->x;
+    u8 first = take_byte(d), second = take_byte(d), op = take_byte(d);
+    if (x->stop != X86_RUNNING) return false;
+    if (x->bootstrap16 || (!x->mode64 && (first & 0xc0) != 0xc0) ||
+        d->rex || d->rep || d->op16 || d->lock || (second & 4)) return ud(x, "invalid scalar VEX");
+    u32 map = first & 31, pp = second & 3, v = ((u8)~second >> 3) & 15;
+    bool rorx = map == 3 && op == 0xf0 && pp == 3 && v == 0;
+    if (!rorx && (map != 2 || !((op == 0xf5 && pp != 1) || (op == 0xf6 && pp == 3) ||
+                              (op == 0xf7 && pp)))) return ud(x, "unsupported scalar VEX");
+    if (x->mode64) d->rex = (u8)(0x40 | (((u8)~first >> 5) & 7) | ((second >> 4) & 8));
+    else v &= 7;
+    u32 width = d->rex & 8 ? 8u : 4u, bits = width * 8;
+    ModRM m = modrm(d);
+    u32 count = rorx ? take_byte(d) : (u8)x->gpr[v];
+    if (x->stop != X86_RUNNING) return false;
+    u64 source, result;
+    if (!operand_read(d, m.operand, width, &source)) return false;
+    if (rorx) {
+        count &= bits - 1;
+        result = count ? (source >> count) | (source << (bits - count)) : source;
+    } else if (op == 0xf6) {
+        __uint128_t product = (__uint128_t)source * read_reg(d, X86_DX, width);
+        set_reg(x, v, width, (u64)product);
+        result = (u64)(product >> bits);
+    } else if (op == 0xf7) {
+        count &= bits - 1;
+        result = pp == 1 ? source << count : pp == 3 ? source >> count :
+                 (u64)((i64)sign_extend(source, width) >> count);
+    } else if (!pp) {
+        result = count >= bits ? source : source & ((1ull << count) - 1);
+        x->flags = (x->flags & ~(OF | SF | ZF | CF)) | (result ? 0 : ZF) |
+            ((result >> (bits - 1)) ? SF : 0) | (count >= bits ? CF : 0);
+    } else {
+        u64 input = read_reg(d, v, width);
+        result = 0;
+        for (u32 i = 0; source; i++, source &= source - 1) {
+            u32 bit = (u32)__builtin_ctzll(source);
+            result |= pp == 2 ? ((input >> bit) & 1) << i : ((input >> i) & 1) << bit;
+        }
+    }
+    set_reg(x, m.reg, width, result);
     return true;
 }
 
@@ -3080,6 +3160,7 @@ static inline __attribute__((always_inline)) bool execute(Decode *d, u8 op, u64 
     }
     switch (op) {
     case 0x0f: return two_byte(d, size);
+    case 0xc4: return bmi2(d);
     case 0xcf: return iret(d);
     case 0xcc: case 0xcd: {
         u8 vector = op == 0xcc ? 3 : take_byte(d);

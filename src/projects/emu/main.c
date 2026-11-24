@@ -286,6 +286,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         elf ? multiboot2_load(cpus, ram, ram_size, image.data, image.size) :
         multiboot_load(cpus, ram, ram_size, image.data, image.size);
     if (error) die(error);
+    cpus->random = platform_random_bytes;
     if (apic) linux_apic_tables(cpus, cpu_count);
     arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};

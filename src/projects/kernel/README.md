@@ -404,7 +404,7 @@ window. It validates file and memory ranges and the executable entry point,
 zero-fills segment tails (including BSS), and rejects writable code pages
 in the user mapping. There is no executable loading from the RAM
 filesystem, dynamic linking, relocation, or thread-local storage. FP/SIMD is
-disabled and kernel stack canaries are not yet initialized; this is not
+disabled by default and kernel stack canaries are not yet initialized; this is not
 intended for untrusted workloads.
 
 ## Networking and Docs
@@ -715,6 +715,30 @@ This profile does not add authentication, durable guest storage, or a
 physical NIC driver. It is a QEMU loopback development profile, not a
 public deployment configuration. Treat snapshots and dumps of the
 running guest as sensitive too.
+
+Run `make kernel-docs-https-bench` to measure the HTTPS rate ramp with a
+temporary, locally trusted certificate. It compares a prewarmed
+keep-alive pool (four sockets by default, configurable via
+`KERNEL_LOAD_WARM_SOCKETS`) with a full handshake per request. A separate
+warmed probe measures how load affects an established connection.
+The benchmark disables client TLS session caching and verifies response
+bytes. It reports client handshake latency separately from the guest's
+mean server-flight and certificate-signing time. `KERNEL_LOAD_DOCS_EMPTY=1`
+substitutes an empty 404 response for the normal HTML/JS/Wasm mix;
+use `KERNEL_LOAD_RAMP_ONLY=1` for the corresponding plaintext control.
+The usual `KERNEL_LOAD_RATES`, `KERNEL_LOAD_LOW_RATE`,
+`KERNEL_LOAD_STAGE_MS`, `KERNEL_LOAD_P99_MS`, and `KERNEL_LOAD_RESULTS`
+options apply. Baseline or recovery misses are reported even when the
+benchmark is intentionally run beyond its latency budget.
+
+Add `KERNEL_DOCS_AES=1` to the guest TLS check or benchmark for an
+opt-in AES-128-GCM build using AES-NI for AES rounds and PCLMULQDQ
+for GHASH. It also requires SSSE3, SSE2 and FXSAVE. The kernel saves
+and restores the guest's x87/XMM/MXCSR state per address space on
+switches, starts new address spaces with clean state, and still does
+not use SIMD in kernel code. The AES build does not enable AVX or
+change RSA signing or TCP. The TLS check also exercises XMM state
+while a second task runs.
 
 ## Read-only GND guest
 

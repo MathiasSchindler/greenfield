@@ -1371,6 +1371,29 @@ static void readonly_disk(Arena *a) {
     CHECK(!x.mmio(x.bus, 0x050, 4, true, &value) && little_get(ram + 0x2002, 2) == 3);
 }
 
+static int fixed_random(u8 *out, usize size) {
+    if (size != 2) return -1;
+    out[0] = 0x34;
+    out[1] = 0x12;
+    return 0;
+}
+
+static void random_instructions(Arena *a) {
+    u8 *ram = new_array(a, u8, 4096);
+    static const u8 code[] = {0x66, 0x0f, 0xc7, 0xf0, 0x0f, 0xc7, 0xf9}; // rdrand ax; rdseed ecx.
+    memcpy(ram, code, sizeof code);
+    X86 x;
+    x86_init(&x, ram, 4096, 0);
+    CHECK(x86_run(&x, 1, 0) == X86_FAULT && x.fault_vector == 6);
+    x86_init(&x, ram, 4096, 0);
+    x.random = fixed_random;
+    x.gpr[X86_AX] = 0xaaaa5678;
+    x.gpr[X86_CX] = 0xbbbbbbbb;
+    x.flags = 0x8d6;
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.gpr[X86_AX] == 0xaaaa1234 && x.flags == 3);
+    CHECK(x86_run(&x, 1, 0) == X86_LIMIT && x.gpr[X86_CX] == 0 && x.flags == 2);
+}
+
 static void (*const tests[])(Arena *) = {
     execution, arithmetic, paging, address_override, xmm_integer, xmm_scalar_double, simd_environment, x87_binary80,
     debug_exceptions, atomic_pair_faults,
@@ -1379,7 +1402,7 @@ static void (*const tests[])(Arena *) = {
 #ifdef __APPLE__
     worker_register_boundary,
 #endif
-    divide, atomics, segment_base,
+    divide, atomics, segment_base, random_instructions,
     decoder_bounds, fetch_boundary, page_memo, decoded_coherence, large_page_bits, loader, elf_loader,
     linux_loader, legacy_ports, rtc_vga, readonly_disk, virtio_net_bounds,
 };

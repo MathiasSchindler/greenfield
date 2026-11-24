@@ -315,10 +315,9 @@ void scheduler_discard_job(void) {
 
 SysFrame *scheduler_finish_job(Cpu *cpu, u32 status) {
     Task *job = &tasks[running];
-    vm_activate_kernel();
+    leave_space(cpu);
     save_sample(job, status, 0);
     space_destroy(job->space);
-    cpu->current = 0;
     job->status = status;
     job->state = TASK_DONE;
     (void)service_waiters(false);

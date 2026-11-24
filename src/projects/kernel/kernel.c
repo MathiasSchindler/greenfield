@@ -592,6 +592,19 @@ static u64 rdmsr(u32 reg) {
 }
 
 static void cpu_init(Cpu *cpu) {
+#ifdef GREENFIELD_DOCS_AES
+    u32 a = 1, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    const u32 crypto = (1u << 25) | (1u << 9) | (1u << 1);
+    if ((c & crypto) != crypto ||
+        (d & ((1u << 24) | (1u << 26))) != ((1u << 24) | (1u << 26)))
+        panic("Docs AES build requires AES-NI, PCLMULQDQ, SSSE3, SSE2 and FXSAVE");
+    u64 cr0, cr4;
+    __asm__ volatile("mov %%cr0,%0; mov %%cr4,%1" : "=r"(cr0), "=r"(cr4));
+    cr0 = (cr0 & ~12ull) | 2;
+    cr4 |= 0x600;
+    __asm__ volatile("mov %0,%%cr0; mov %1,%%cr4" :: "r"(cr0), "r"(cr4) : "memory");
+#endif
     cpu->self = cpu;
     traps_init(cpu);
     wrmsr(0xc0000101, (u64)cpu); /* GS base in kernel mode. */
@@ -902,8 +915,7 @@ _Noreturn void exit_secondary(Cpu *cpu, u32 status) {
         cpu->dispatch.space != cpu->current) panic("secondary CPU exited without a job");
     if (cpu->current->query_worker) query_watchdog(false);
     // Detach and flush locally before the parent is allowed to free these pages.
-    vm_activate_kernel();
-    cpu->current = 0;
+    leave_space(cpu);
     cpu->dispatch.status = status;
     ap_resume(cpu);
 }

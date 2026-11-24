@@ -482,8 +482,8 @@ kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-chur
 	$(MAKE) -C src/projects/kernel $@
 
 .PHONY: kernel-gnd-check kernel-gnd-run
-.PHONY: kernel-docs-tls-check
-kernel-docs-tls-check:
+.PHONY: kernel-docs-tls-check kernel-docs-https-bench
+kernel-docs-tls-check kernel-docs-https-bench:
 	$(MAKE) -C src/projects/kernel $@ KERNEL_DOCS_TLS=1
 
 kernel-gnd-check kernel-gnd-run:

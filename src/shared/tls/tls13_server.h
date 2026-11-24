@@ -13,6 +13,9 @@ typedef struct Tls13ServerCredentials {
 } Tls13ServerCredentials;
 
 typedef struct Tls13Server {
+#ifdef GREENFIELD_DOCS_TLS
+    u64 flight_sign_ns;
+#endif
     u8 key_in[16], iv_in[12], key_out[16], iv_out[12];
     u8 hs_key[16], hs_iv[12], expected[32];
     u64 seq_in, seq_out, hs_seq;

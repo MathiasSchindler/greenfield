@@ -423,7 +423,13 @@ static bool server_flight(Ctx *ctx, Tls13Server *s, const Tls13ServerCredentials
     used += n;
     tls13_transcript_update(&w->transcript, w->messages, used);
     tls13_transcript_final(&w->transcript, w->hash);
+#ifdef GREENFIELD_DOCS_TLS
+    u64 sign_started = time_ns();
+#endif
     if (tls13_build_certificate_verify(creds, w->hash, w->messages + used, sizeof w->messages - used, &n)) goto done;
+#ifdef GREENFIELD_DOCS_TLS
+    s->flight_sign_ns = time_ns() - sign_started;
+#endif
     tls13_transcript_update(&w->transcript, w->messages + used, n);
     used += n;
     tls13_transcript_final(&w->transcript, w->hash);

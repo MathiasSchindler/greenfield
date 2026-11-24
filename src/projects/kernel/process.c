@@ -9,8 +9,22 @@
 extern _Noreturn void enter_user(usize ip, usize sp, usize args);
 
 void enter_space(Cpu *cpu, Space *space) {
+#ifdef GREENFIELD_DOCS_AES
+    _Alignas(16) static const u8 initial_fp[512] = {0x7f, 3, [24] = 0x80, [25] = 0x1f};
+    if (cpu->current) {
+        __asm__ volatile("fxsave64 %0" : "=m"(cpu->current->fxstate));
+        cpu->current->fx_valid = true;
+    }
+    if (space->fx_valid) __asm__ volatile("fxrstor64 %0" :: "m"(space->fxstate));
+    else __asm__ volatile("fxrstor64 %0" :: "m"(initial_fp));
+#endif
     cpu->current = space;
     vm_activate(&space->vm);
+}
+
+void leave_space(Cpu *cpu) {
+    vm_activate_kernel();
+    cpu->current = 0;
 }
 
 _Noreturn void start_program(Cpu *cpu, Space *s) {
@@ -174,8 +188,9 @@ SysFrame *process_exit_status(Cpu *cpu, u32 status) {
     BootChain *chain = cpu->chain;
     if (!chain) exit_secondary(cpu, status);
     if (scheduler_is_job(cpu)) return scheduler_finish_job(cpu, status);
-    vm_activate_kernel();
-    space_destroy(cpu->current);
+    Space *space = cpu->current;
+    leave_space(cpu);
+    space_destroy(space);
     if (chain->depth) {
         u32 depth = --chain->depth;
         enter_space(cpu, &chain->spaces[depth]);

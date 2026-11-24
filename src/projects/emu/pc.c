@@ -589,6 +589,7 @@ static void bind_cpu(Pc *pc, X86 *cpu, u8 id) {
     cpu->in = pc_read;
     cpu->out = pc_write;
     cpu->bus = pc;
+    cpu->random = pc->cpu->random;
     cpu->ioapic_mmio = ioapic_access;
     cpu->apic_eoi = ioapic_eoi;
     cpu->mmio = pc->cpu->mmio;

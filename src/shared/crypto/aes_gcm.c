@@ -40,6 +40,9 @@ static void shift_right_one(unsigned char v[16]) {
 
 // Multiply X by H in GF(2^128) with the GCM reduction polynomial.
 // Inputs/outputs are 16-byte big-endian values.
+#ifdef GREENFIELD_DOCS_AES
+extern void ghash_mul(unsigned char x[16], const unsigned char h[16]);
+#else
 static void ghash_mul(unsigned char x[16], const unsigned char h[16]) {
 	unsigned char z[16];
 	unsigned char v[16];
@@ -64,6 +67,7 @@ static void ghash_mul(unsigned char x[16], const unsigned char h[16]) {
 
 	memcpy(x, z, 16);
 }
+#endif
 
 static void ghash_build_table(unsigned char table[32][16][16], const unsigned char h[16]) {
 	unsigned char v[16];

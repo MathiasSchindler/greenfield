@@ -136,6 +136,9 @@ long_mode:
     jmp differential
 .Lsuccess:
 #endif
+#ifdef EMU_CRYPTO
+    call crypto_probe
+#endif
     lea message(%rip), %rsi
     call print
     mov $0x10, %eax
@@ -159,6 +162,9 @@ print:
 
 #ifdef EMU_DIFFERENTIAL
 #include "differential.inc"
+#endif
+#ifdef EMU_CRYPTO
+#include "crypto.inc"
 #endif
 message: .asciz "mini-guest: x86-64 ok\n"
 .balign 8

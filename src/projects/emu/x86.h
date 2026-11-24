@@ -14,6 +14,7 @@ typedef X86Io X86Out(void *bus, u16 port, u32 width, u32 value);
 typedef bool X86Mmio(void *bus, u32 offset, u32 width, bool write, u64 *value);
 typedef void X86Eoi(void *bus, u8 id, u8 vector);
 typedef bool X86Ipi(void *bus, u8 id, u32 destination, u32 command);
+typedef int X86Random(u8 *out, usize size);
 #define X86_IOAPIC_BASE 0xfec00000ull
 
 typedef struct X86Apic {
@@ -79,6 +80,7 @@ typedef struct X86 {
     X86Mmio *mmio, *ioapic_mmio;
     X86Eoi *apic_eoi;
     X86Ipi *ipi;
+    X86Random *random;
     struct X86 *peers;
     u64 mmio_base;
     u32 mmio_size;
