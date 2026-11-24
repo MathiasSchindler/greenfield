@@ -369,7 +369,7 @@ $(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(S
 $(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_NET_TX_FAULT)),-DNET_TX_FAULT_TEST) -c $< -o $@
 
-$(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h kernel.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 .PHONY: kernel-rtl8168-check
@@ -382,7 +382,7 @@ $(BUILD)/rtl8168-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_TEST -I. -I$(SHARED) \
 		tests/rtl8168-check.c drivers/rtl8168.c -o $@
 
-$(BUILD)/rtl8168-net-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/rtl8168-net-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h kernel.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_NET -I. -I$(SHARED) \
 		tests/rtl8168-check.c drivers/rtl8168.c -o $@
 

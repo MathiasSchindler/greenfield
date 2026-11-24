@@ -160,8 +160,11 @@ BOOT_MAIN void _start(const BootArgs *args) {
             if (!lease.config.gateway) lease.config.gateway = net.config.gateway;
             if (!lease.config.dns) lease.config.dns = net.config.dns;
         } else {
-            ok = exchange(&net, xid, DISCOVER, 0, &offer, 0, 0xffffffffu, 0) &&
-                exchange(&net, xid, REQUEST, &offer, &lease, 0, 0xffffffffu, offer.server);
+            if (!exchange(&net, xid, DISCOVER, 0, &offer, 0, 0xffffffffu, 0)) {
+                BOOT_WARN("dhcp: no offer received\n");
+                boot_exit(1);
+            }
+            ok = exchange(&net, xid, REQUEST, &offer, &lease, 0, 0xffffffffu, offer.server);
         }
         if (!ok) {
             BOOT_WARN("dhcp: no lease acknowledged\n");

@@ -518,9 +518,12 @@ This profile retains the Lenovo USB keyboard and attaches the allowlisted
 RTL8168H to the IPv4 stack if PCI identity, BAR2, power, and the DMA
 preflight pass. It will not disable active IOMMU translation. The NIC
 polls kernel-owned DMA rings and can receive unicast and broadcast frames.
+The receive ring is padded away from driver state, and a write into its
+guard descriptor stops the NIC and is reported on the console.
 It starts without a static IPv4 address. The console reports driver and
 link state, then runs `dhcp` before the shell prompt. A failed or timed-out
-attempt does not prevent use of the shell. Check `netinfo` and `rtl8168`,
+attempt does not prevent use of the shell. Check `netinfo` for TX completions,
+received and rejected frames, and RX ring faults, and check `rtl8168`
 or run `dhcp` again once carrier is up. Connect the onboard Ethernet port
 to a DHCP-enabled LAN; the direct cable to the Linux USB peer does not
 provide DHCP when Linux is not running. No Realtek firmware is loaded;

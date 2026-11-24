@@ -263,8 +263,9 @@ async function checkShell(command) {
         assert.match(startup, /network: attempting DHCP\n/);
         assert.match(netinfo, /^driver: virtio-net$/m);
         if (noDhcp) {
-            assert.match(startup, /dhcp: no lease acknowledged\nnetwork: boot DHCP failed;/);
+            assert.match(startup, /dhcp: no offer received\nnetwork: boot DHCP failed;/);
             assert.match(netinfo, /^IPv4: (?!DHCP)/m);
+            assert.equal(await shell("dhcp"), "dhcp: no offer received\nexit status 1");
         } else {
             assert.match(startup, /address 10\.0\.2\.15 mask 255\.255\.255\.0 gateway 0\.0\.0\.0 dns 0\.0\.0\.0\nnetwork: boot DHCP configured IPv4\n/);
             assert.match(netinfo, /^IPv4: DHCP$/m);

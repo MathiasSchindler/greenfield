@@ -1,4 +1,7 @@
 #include "rtl8168.h"
+#ifdef UEFI_RTL8168_NET
+#include "kernel.h"
+#endif
 
 enum { PCI_COMMAND_MEMORY = 2, PCI_STATUS_CAPS = 0x10, PCI_CAP_PM = 1,
        PCI_CAP_MSI = 5, PCI_CAP_PCIE = 0x10, PCI_CAP_MSIX = 0x11 };
@@ -123,9 +126,9 @@ enum {
 #define RTL_READY_NS 250000000ull
 
 #ifdef UEFI_RTL8168_NET
-enum { RING_COUNT = 32 };
+enum { TX_COUNT = 32, RX_COUNT = 64 };
 #else
-enum { RING_COUNT = 4 };
+enum { TX_COUNT = 4, RX_COUNT = 4 };
 static const u8 probe_signature[] = {'G', 'F', 'R', 'T', 'L', '1'};
 #endif
 
@@ -136,8 +139,13 @@ typedef struct RtlDescriptor {
 _Static_assert(sizeof(RtlDescriptor) == 16, "RTL8168 DMA descriptor layout");
 
 /* These UEFI image addresses are identity-mapped, and never enter the page allocator. */
-static _Alignas(256) volatile RtlDescriptor tx_ring[RING_COUNT], rx_ring[RING_COUNT];
-static _Alignas(256) u8 tx_buffers[RING_COUNT][RX_BYTES], rx_buffers[RING_COUNT][RX_BYTES];
+static _Alignas(256) volatile RtlDescriptor tx_ring[TX_COUNT];
+/* Leave a CPU-owned descriptor immediately after EOR and keep any writeback there off driver state. */
+static _Alignas(4096) volatile struct {
+    RtlDescriptor ring[RX_COUNT];
+    RtlDescriptor padding[256];
+} rx_dma;
+static _Alignas(256) u8 tx_buffers[TX_COUNT][RX_BYTES], rx_buffers[RX_COUNT][RX_BYTES];
 static bool dma_unconfirmed;
 
 static volatile u16 *reg16(volatile u8 *mmio, usize offset) {
@@ -225,31 +233,50 @@ static bool unicast_mac(const u8 *mac) {
     return bits && !(mac[0] & 1);
 }
 
-static void prepare_rings(volatile u8 *mmio) {
-    for (usize i = 0; i < RING_COUNT; i++) {
-        u32 end = i == RING_COUNT - 1 ? DESC_END : 0;
+static void prepare_rings(volatile u8 *mmio, const u8 *mac) {
+    for (usize i = 0; i < TX_COUNT; i++) {
+        u32 end = i == TX_COUNT - 1 ? DESC_END : 0;
         tx_ring[i] = (RtlDescriptor){.status = end, .address = (usize)tx_buffers[i]};
-        rx_ring[i] = (RtlDescriptor){.status = DESC_OWN | end | RX_BYTES, .address = (usize)rx_buffers[i]};
     }
+    for (usize i = 0; i < RX_COUNT; i++) {
+        u32 end = i == RX_COUNT - 1 ? DESC_END : 0;
+        rx_dma.ring[i] = (RtlDescriptor){.status = DESC_OWN | end | RX_BYTES, .address = (usize)rx_buffers[i]};
+    }
+    for (usize i = 0; i < sizeof rx_dma.padding / sizeof *rx_dma.padding; i++)
+        rx_dma.padding[i] = (RtlDescriptor){0};
     mmio[CFG_LOCK] = 0xc0;
+#ifdef UEFI_RTL8168_NET
+    // Restore the receive address filter after taking over from firmware.
+    *reg32(mmio, MAC_ADDRESS + 4) = (u32)mac[4] | (u32)mac[5] << 8;
+    (void)*reg32(mmio, MAC_ADDRESS + 4);
+    *reg32(mmio, MAC_ADDRESS) = (u32)mac[0] | (u32)mac[1] << 8 | (u32)mac[2] << 16 | (u32)mac[3] << 24;
+    (void)*reg32(mmio, MAC_ADDRESS);
+#else
+    (void)mac;
+#endif
     *reg16(mmio, CPLUS) &= (u16)~0x60u; /* RX checksum and VLAN offload are not used. */
     *reg16(mmio, IRQ_COALESCE) = 0;
     *reg16(mmio, RX_LIMIT) = RX_BYTES;
     mmio[TX_LIMIT] = 0x27;
     ring_address(mmio, TX_RING, tx_ring);
-    ring_address(mmio, RX_RING, rx_ring);
+    ring_address(mmio, RX_RING, rx_dma.ring);
     mmio[CFG_LOCK] = 0;
     *reg32(mmio, MAC_MISC) &= ~((u32)RX_GATE);
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 
 static void release_rx(u32 slot) {
-    rx_ring[slot].options = 0;
+    rx_dma.ring[slot].options = 0;
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    rx_ring[slot].status = DESC_OWN | (slot == RING_COUNT - 1 ? DESC_END : 0) | RX_BYTES;
+    rx_dma.ring[slot].status = DESC_OWN | (slot == RX_COUNT - 1 ? DESC_END : 0) | RX_BYTES;
 }
 
 static void enable_datapath(volatile u8 *mmio, u32 accept) {
+#ifdef UEFI_RTL8168_NET
+    // Keep RX closed and select legacy descriptors before enabling the engines.
+    *reg32(mmio, RX_CONFIG) = RX_FETCH | RX_EARLY_OFF | RX_DMA_BURST;
+    (void)*reg32(mmio, RX_CONFIG);
+#endif
     mmio[CHIP_COMMAND] = RX_ENABLE | TX_ENABLE;
     *reg32(mmio, TX_CONFIG) = TX_SHORT_IFG | TX_DMA_BURST | TX_AUTO_FIFO;
     *reg32(mmio, RX_CONFIG) = RX_FETCH | RX_EARLY_OFF | RX_DMA_BURST | accept;
@@ -311,7 +338,7 @@ static i64 start_dma(RtlOwner *owner, const PciDevice *dev, volatile u8 *mmio, B
             delay(now, RTL_LINK_POLL_NS);
         }
     }
-    prepare_rings(mmio);
+    prepare_rings(mmio, info->mac);
     if (pci_command(dev, owner->owned | PCI_BUS_MASTER)) return 0;
     result = BOOT_RTL8168_TEST_PCI;
 fail:
@@ -354,18 +381,18 @@ static i64 exchange_burst(RtlExchange *exchange, u32 bytes, u32 batch, u64 rx_ns
     u64 (*now)(void) = exchange->now;
     u32 head = exchange->tx;
     for (u32 i = 0; i < batch; i++)
-        prepare_frame(tx_buffers[(head + i) % RING_COUNT], exchange->mac, exchange->nonce++, bytes);
+        prepare_frame(tx_buffers[(head + i) % TX_COUNT], exchange->mac, exchange->nonce++, bytes);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     // Publish the head last, so the NIC cannot see an incomplete burst.
     for (u32 i = batch; i-- > 0;) {
-        u32 slot = (head + i) % RING_COUNT;
-        tx_ring[slot].status = DESC_OWN | DESC_SINGLE | bytes | (slot == RING_COUNT - 1 ? DESC_END : 0);
+        u32 slot = (head + i) % TX_COUNT;
+        tx_ring[slot].status = DESC_OWN | DESC_SINGLE | bytes | (slot == TX_COUNT - 1 ? DESC_END : 0);
     }
     exchange->mmio[TX_POLL] = TX_KICK;
 
     u64 kick = now();
     for (u32 i = 0; i < batch; i++) {
-        u32 slot = (head + i) % RING_COUNT;
+        u32 slot = (head + i) % TX_COUNT;
         while (tx_ring[slot].status & DESC_OWN) {
             u64 time = now();
             if (time - kick >= RTL_TX_NS || (load && time - exchange->start >= RTL_LOAD_NS))
@@ -374,20 +401,20 @@ static i64 exchange_burst(RtlExchange *exchange, u32 bytes, u32 batch, u64 rx_ns
         }
         if (load) load->transmitted++;
     }
-    exchange->tx = (head + batch) % RING_COUNT;
+    exchange->tx = (head + batch) % TX_COUNT;
 
     u32 pending = (1u << batch) - 1;
     u64 wait = now();
     do {
         u32 rx = exchange->rx;
-        u32 status = rx_ring[rx].status;
+        u32 status = rx_dma.ring[rx].status;
         if (!(status & DESC_OWN)) {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (load) load->rx_descriptors++;
             if ((status & (DESC_SINGLE | RX_ERROR | RX_LENGTH)) == (DESC_SINGLE | (bytes + FCS_BYTES))) {
                 for (u32 i = 0; i < batch; i++) {
                     u32 bit = 1u << i;
-                    if (!(pending & bit) || !received_reply(rx_buffers[rx], tx_buffers[(head + i) % RING_COUNT], bytes))
+                    if (!(pending & bit) || !received_reply(rx_buffers[rx], tx_buffers[(head + i) % TX_COUNT], bytes))
                         continue;
                     pending &= ~bit;
                     if (load) load->received++;
@@ -395,7 +422,7 @@ static i64 exchange_burst(RtlExchange *exchange, u32 bytes, u32 batch, u64 rx_ns
                 }
             }
             release_rx(rx);
-            exchange->rx = (rx + 1) % RING_COUNT;
+            exchange->rx = (rx + 1) % RX_COUNT;
         } else cpu_relax();
         if (!pending) return 0;
         u64 time = now();
@@ -428,7 +455,7 @@ static i64 exchange_frames(volatile u8 *mmio, const u8 *mac, u64 (*now)(void), B
                 break;
             }
             u32 remaining = BOOT_RTL8168_LOAD_FRAMES - load->transmitted;
-            u32 batch = remaining < RING_COUNT ? remaining : RING_COUNT;
+            u32 batch = remaining < TX_COUNT ? remaining : TX_COUNT;
             result = exchange_burst(&exchange, BOOT_RTL8168_LOAD_FRAME_BYTES, batch, RTL_RX_NS, load);
         }
         load->elapsed_ns = now() - exchange.start;
@@ -454,16 +481,20 @@ static RtlOwner nic;
 static u8 mac_address[6], phy_link;
 static bool active, tx_wait;
 static u32 generation, rx_head, tx_head, tx_tail, tx_pending;
-static u64 tx_deadlines[RING_COUNT], tx_full, tx_resets;
+static u64 tx_deadlines[TX_COUNT], tx_full, tx_resets;
+static u64 tx_completed, rx_accepted, rx_rejected, rx_ring_faults;
 
 i64 rtl8168_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void)) {
+    if (active) return BOOT_RTL8168_TEST_PCI;
     i64 result = start_dma(&nic, dev, mmio, info, now, false);
     if (result) return result;
     for (usize i = 0; i < 6; i++) mac_address[i] = info->mac[i];
     enable_datapath(mmio, RX_OWN_MAC | RX_BROADCAST);
     *reg16(mmio, IRQ_STATUS) = 0xffff;
     phy_link = read_link(mmio[PHY_STATUS]);
-    generation = 1;
+    rx_head = tx_head = tx_tail = tx_pending = 0;
+    tx_wait = false;
+    generation++;
     active = true;
     return 0;
 }
@@ -504,11 +535,26 @@ bool rtl8168_open(u8 *mac) {
 
 u64 rtl8168_deadline(void) { return tx_pending && active ? tx_deadlines[tx_tail] : 0; }
 
-bool rtl8168_service(u64 now) {
+static void rx_fault(void) {
+    rx_ring_faults++;
+    serial_text("kernel: RTL8168H RX ring corrupted; stopped networking\n");
+    if (!rtl8168_stop()) serial_text("kernel: RTL8168H DMA stop could not be confirmed\n");
+}
+
+static bool rx_ring_ok(void) {
     if (!active) return false;
+    const volatile RtlDescriptor *guard = &rx_dma.padding[0];
+    if (rx_head < RX_COUNT && !guard->status && !guard->options && !guard->address) return true;
+    rx_fault();
+    return false;
+}
+
+bool rtl8168_service(u64 now) {
+    if (!rx_ring_ok()) return false;
     while (tx_pending && !(tx_ring[tx_tail].status & DESC_OWN)) {
-        tx_tail = (tx_tail + 1) % RING_COUNT;
+        tx_tail = (tx_tail + 1) % TX_COUNT;
         tx_pending--;
+        tx_completed++;
     }
     if (tx_pending && now >= tx_deadlines[tx_tail]) {
         tx_resets++;
@@ -521,11 +567,15 @@ bool rtl8168_service(u64 now) {
 u64 rtl8168_stat(usize which) {
     if (which == BOOT_NET_TX_FULL) return tx_full;
     if (which == BOOT_NET_TX_RESETS) return tx_resets;
+    if (which == BOOT_NET_TX_COMPLETED) return tx_completed;
+    if (which == BOOT_NET_RX_ACCEPTED) return rx_accepted;
+    if (which == BOOT_NET_RX_REJECTED) return rx_rejected;
+    if (which == BOOT_NET_RX_RING_FAULTS) return rx_ring_faults;
     return 0;
 }
 
 bool rtl8168_tx_ready(void) {
-    bool ready = active && tx_wait && (tx_pending < RING_COUNT || !(tx_ring[tx_tail].status & DESC_OWN));
+    bool ready = active && tx_wait && (tx_pending < TX_COUNT || !(tx_ring[tx_tail].status & DESC_OWN));
     if (ready) tx_wait = false;
     return ready;
 }
@@ -533,7 +583,7 @@ bool rtl8168_tx_ready(void) {
 i64 rtl8168_queue(const u8 *head, usize len, const u8 *tail, usize tail_len) {
     if (!active) return BOOT_NOT_FOUND;
     if (len < 14 || len > BOOT_NET_FRAME_MAX || tail_len > BOOT_NET_FRAME_MAX - len) return BOOT_INVALID;
-    if (tx_pending == RING_COUNT) {
+    if (tx_pending == TX_COUNT) {
         tx_wait = true;
         tx_full++;
         return BOOT_NO_SPACE;
@@ -546,8 +596,8 @@ i64 rtl8168_queue(const u8 *head, usize len, const u8 *tail, usize tail_len) {
     tx_deadlines[slot] = nic.now() + RTL_TX_NS;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     tx_ring[slot].status = DESC_OWN | DESC_SINGLE | (u32)(size < FRAME_BYTES ? FRAME_BYTES : size) |
-                           (slot == RING_COUNT - 1 ? DESC_END : 0);
-    tx_head = (slot + 1) % RING_COUNT;
+                           (slot == TX_COUNT - 1 ? DESC_END : 0);
+    tx_head = (slot + 1) % TX_COUNT;
     tx_pending++;
     return (i64)size;
 }
@@ -556,24 +606,34 @@ void rtl8168_kick(void) {
     if (active && tx_pending) nic.mmio[TX_POLL] = TX_KICK;
 }
 
-bool rtl8168_rx_ready(void) { return active && !(rx_ring[rx_head].status & DESC_OWN); }
+bool rtl8168_rx_ready(void) { return rx_ring_ok() && !(rx_dma.ring[rx_head].status & DESC_OWN); }
 
 void rtl8168_rx_release(void) {
-    release_rx(rx_head);
-    rx_head = (rx_head + 1) % RING_COUNT;
+    if (!rx_ring_ok()) return;
+    u32 slot = rx_head;
+    release_rx(slot);
+    rx_head = (slot + 1) % RX_COUNT;
 }
 
 i64 rtl8168_rx_peek(u8 **frame) {
-    for (u32 i = 0; i < RING_COUNT && active; i++) {
-        u32 status = rx_ring[rx_head].status;
+    for (u32 i = 0; i < RX_COUNT; i++) {
+        if (!rx_ring_ok()) return BOOT_NOT_FOUND;
+        u32 slot = rx_head;
+        u32 status = rx_dma.ring[slot].status;
         if (status & DESC_OWN) break;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (rx_dma.ring[slot].address != (usize)rx_buffers[slot]) {
+            rx_fault();
+            return BOOT_NOT_FOUND;
+        }
         u32 size = status & RX_LENGTH;
         if ((status & (DESC_SINGLE | RX_ERROR)) == DESC_SINGLE &&
             size >= 14 + FCS_BYTES && size <= BOOT_NET_FRAME_MAX + FCS_BYTES) {
-            *frame = rx_buffers[rx_head];
+            rx_accepted++;
+            *frame = rx_buffers[slot];
             return (i64)(size - FCS_BYTES);
         }
+        rx_rejected++;
         rtl8168_rx_release();
     }
     return 0;
