@@ -249,10 +249,18 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
             frame->rax = (u64)status;
             return frame;
         }
-        Cpu *target = depth == 1 && child->on_ap ? idle_secondary() : 0;
+        Cpu *target = depth == 1 && child->on_ap && !scheduler_has_local_jobs() ? idle_secondary() : 0;
         if (target) {
+            /* Shared-state AP commands borrow the BSP's exclusive kernel access. */
+            scheduler_pause_quantum();
+            current->wait_started = process_pause(current);
             dispatch_to(target, child);
-            return scheduler_wait_ap(cpu, frame, target, child);
+            frame->rax = join_secondary(target);
+            space_destroy(child);
+            process_wait_end(current, false, clock_ns());
+            process_resume(current);
+            scheduler_refresh_quantum(cpu);
+            return frame;
         }
 #ifdef GREENFIELD_SSH
         if (capture) {

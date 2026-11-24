@@ -121,7 +121,9 @@ The normal image does not enable physical xHCI. USB 3 hubs, multi-TT hubs,
 hotplug, and other USB device classes are not supported. The kernel uses the
 ACPI MADT for secondary CPU bring-up, not for legacy interrupt routing. The QEMU
 UEFI profile provides 128 MiB of RAM. The allocator also uses eligible
-conventional memory above the low identity-mapped area.
+conventional memory above the low identity-mapped area. The UEFI kernel
+can track every descriptor in the loader's 64 KiB memory-map handoff,
+even when the ranges are not adjacent.
 After paging is active, GOP scrolling uses a text cache in RAM and only
 writes pixels whose glyphs change. It does not read the framebuffer when
 scrolling.
@@ -134,6 +136,12 @@ is missing or unstable. Physical UEFI also requires an invariant TSC.
 Multiboot retains the nominal 1 GHz QEMU TCG clock. This does not
 calibrate the separate local APIC timer or verify clocks across
 physical CPUs.
+
+Use `make kernel KERNEL_PROFILE=lenovo` for the physical Lenovo keyboard,
+RTL8168H, and boot DHCP. Use `make kernel KERNEL_PROFILE=lenovo-amdvi` for
+the separate AMD-Vi and fast-boot test image. These presets retain the
+existing image paths and individual build flags; the default build and
+installed EFI images do not change.
 
 `KERNEL_FAST_BOOT=1` builds a separate `fast-boot` image. It sends a
 targeted INIT to each prepared secondary CPU, then waits 10 ms after the
@@ -395,6 +403,8 @@ The file utilities are separate ELF programs under
 - [kernel.c](kernel.c) handles boot, x86-64 CPU and interrupt setup, console
   I/O, and top-level syscall dispatch. [entry.S](entry.S) and [cpu.h](cpu.h)
   define the entry paths and saved CPU frame layout.
+- [uefi_platform.c](uefi_platform.c) maps GOP and PCI MMIO and handles
+  UEFI USB, NIC, and DMA-remapping bring-up.
 - [vm.c](vm.c) owns physical pages, page tables, and validation of user
   mappings. [process.c](process.c) owns program launch, exit, and teardown;
   it releases network references before destroying an address space.
@@ -802,9 +812,7 @@ users can read the EFI partition, do not install this build there.
 Build a separate Lenovo test image from the repository root:
 
 ```sh
-make -C src/projects/kernel KERNEL_BOOT=uefi KERNEL_UEFI_LENOVO_XHCI=1 \
-  KERNEL_UEFI_RTL8168_NET=1 KERNEL_UEFI_AMDVI=1 KERNEL_FAST_BOOT=1 \
-  KERNEL_SSH_DIR="$sshdir" kernel
+make -C src/projects/kernel KERNEL_PROFILE=lenovo-amdvi KERNEL_SSH_DIR="$sshdir" kernel
 ```
 
 The resulting `BOOTX64.EFI` is under
@@ -1140,8 +1148,10 @@ Greenfield can bring up to 16 logical CPUs online in xAPIC mode. The
 Multiboot VM path gets the count from fw_cfg and assumes consecutive APIC IDs.
 UEFI takes enabled APIC IDs from the ACPI MADT and reserves a low-memory page
 for startup before leaving boot services. If no suitable page is available,
-the kernel logs the reason and continues on the boot CPU. x2APIC mode is not
-supported.
+the kernel logs the reason and continues on the boot CPU. An x2APIC firmware
+handoff is rejected: interrupt delivery and device MSI destinations use xAPIC.
+MADT entries marked only Online Capable are not started; Greenfield does
+not implement CPU hotplug.
 
 `make kernel-run KERNEL_CPUS=16 KERNEL_THREADS=2` models eight cores with two
 threads each; add `KERNEL_BOOT=uefi` to use OVMF. The default remains one logical
@@ -1151,9 +1161,15 @@ on its own guarded stacks and completes two interrupt-driven kernel jobs.
 Each CPU has its own GDT, TSS, IDT, and GS-based CPU state. Secondary CPUs
 halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
 per core when CPUID describes the topology, and online hardware APIC IDs.
+Every CPU enables SMEP when CPUID advertises it. To verify the CR4 bit on
+each emulated CPU, run `KERNEL_CHECK_SMEP=1 make kernel-check KERNEL_BOOT=uefi KERNEL_CPUS=4`.
 
-With secondary CPUs online, `probe` and the file tools run to completion
-on secondary CPUs in round-robin order. The shell waits without spinning.
+`probe` and the AP-enabled file tools can run on a secondary CPU while
+the boot CPU waits without servicing jobs. This gives the command exclusive
+access to the allocator, console, and RAM files. If a local background job is
+live or no AP is idle, the foreground command runs on the boot CPU instead.
+Compute-only AP jobs and query workers can still run concurrently; background
+network jobs cannot access RAM files.
 `probe` prints a Greenfield logical CPU ID, not a hardware APIC ID. Running it
 repeatedly shows the placement. Init, the shell, networking (including Docs), and
 shutdown stay on the boot CPU. The catalog's `IMAGE_AP` flag opts a command

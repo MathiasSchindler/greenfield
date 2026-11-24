@@ -72,7 +72,7 @@ typedef void (__attribute__((sysv_abi)) *KernelEntry)(const UefiBoot *);
 extern const u8 *const payload_base;
 extern const usize payload_size;
 static UefiBoot handoff;
-static _Alignas(8) u8 memory_map[64 * 1024];
+static _Alignas(8) u8 memory_map[UEFI_MEMORY_MAP_CAPACITY];
 
 static bool guid_equal(const Guid *a, const Guid *b) {
     const u8 *x = (const u8 *)a, *y = (const u8 *)b;

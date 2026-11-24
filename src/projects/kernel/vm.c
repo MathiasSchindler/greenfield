@@ -27,7 +27,15 @@ static usize live_pages, next_free, page_limit = LOW_PAGES;
 static usize tracked_pages, high_pages;
 static usize permanent_pages, peak_used_pages, quarantined_pages;
 static u64 alloc_failures;
-static struct { usize first, end; bool usable; } high_ranges[128];
+typedef struct HighRange { u32 first, end; bool usable; } HighRange;
+_Static_assert(PHYS_PAGES <= (u32)-1, "high range page indexes fit in 32 bits");
+static HighRange high_ranges[
+#ifdef GREENFIELD_UEFI
+    UEFI_MEMORY_MAP_CAPACITY / sizeof(UefiMemory)
+#else
+    128
+#endif
+];
 static usize high_count;
 static bool trampoline_usable;
 
@@ -60,10 +68,15 @@ static void mark_range(usize start, usize end, bool usable, usize first) {
         low_state[i] = usable ? PAGE_FREE : PAGE_UNAVAILABLE;
     lo = max_size(lo, LOW_PAGES);
     if (lo < hi) {
+        if (high_count) {
+            HighRange *last = &high_ranges[high_count - 1];
+            if (last->usable == usable) {
+                if (last->end == lo) { last->end = (u32)hi; return; }
+                if (last->first == hi) { last->first = (u32)lo; return; }
+            }
+        }
         if (high_count == sizeof high_ranges / sizeof high_ranges[0]) panic("too many high memory ranges");
-        high_ranges[high_count].first = lo;
-        high_ranges[high_count].end = hi;
-        high_ranges[high_count++].usable = usable;
+        high_ranges[high_count++] = (HighRange){(u32)lo, (u32)hi, usable};
     }
 }
 
@@ -302,7 +315,8 @@ bool vm_ap_stack(u32 slot, usize *syscall, usize *trap) {
 
 #ifdef GREENFIELD_UEFI
 UefiRam uefi_memory_init(const UefiBoot *boot) {
-    if (!boot->map || !boot->map_size || boot->descriptor_size < sizeof(UefiMemory) ||
+    if (!boot->map || !boot->map_size || boot->map_size > UEFI_MEMORY_MAP_CAPACITY ||
+        boot->descriptor_size < sizeof(UefiMemory) ||
         boot->descriptor_size % 8 || boot->map_size % boot->descriptor_size)
         panic("invalid UEFI memory map");
     next_free = LARGE_PAGE / PAGE;

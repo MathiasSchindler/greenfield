@@ -407,6 +407,9 @@ pic_spurious_entry:
 
 .globl ap_work_entry
 ap_work_entry:
+    # Boot-only notification; never use kernel GS on a ring-3 entry.
+    testb $3, 8(%rsp)
+    jnz .Llapic_eoi
     lock incl %gs:CPU_WORK_IPIS
     jmp .Llapic_eoi
 .globl dispatch_entry

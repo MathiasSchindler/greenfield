@@ -10,11 +10,11 @@ _Static_assert(BOOT_PROC_MAX >= BOOT_BACKGROUND_MAX + BOOT_DEPTH + BOOT_MAX_CPUS
                "process snapshot capacity");
 typedef enum TaskState {
     TASK_FREE, TASK_RUNNING, TASK_READY, TASK_CONSOLE, TASK_NET,
-    TASK_WAIT_JOB, TASK_WAIT_AP, TASK_QUERY, TASK_SLEEP, TASK_REMOTE, TASK_DONE
+    TASK_WAIT_JOB, TASK_QUERY, TASK_SLEEP, TASK_REMOTE, TASK_DONE
 } TaskState;
 
 typedef struct Task {
-    Space *space, *ap_child;
+    Space *space;
     Cpu *worker;
     SysFrame saved;
     TaskState state;
@@ -70,13 +70,22 @@ static bool needs_quantum(const Cpu *cpu) {
     if (!running && foreground_interruptible(cpu)) return true;
     for (u32 slot = 0; slot < TASKS; slot++) {
         TaskState state = tasks[slot].state;
-        if (state == TASK_CONSOLE || state == TASK_NET || state == TASK_WAIT_AP ||
+        if (state == TASK_CONSOLE || state == TASK_NET ||
             state == TASK_WAIT_JOB || state == TASK_QUERY || state == TASK_SLEEP) return true;
     }
     return false;
 }
 
 void scheduler_refresh_quantum(const Cpu *cpu) { quantum(needs_quantum(cpu)); }
+void scheduler_pause_quantum(void) { quantum(false); }
+
+bool scheduler_has_local_jobs(void) {
+    for (u32 slot = 1; slot < TASKS; slot++) {
+        TaskState state = tasks[slot].state;
+        if (state != TASK_FREE && state != TASK_DONE && state != TASK_REMOTE) return true;
+    }
+    return false;
+}
 
 static SysFrame *interrupt_foreground(Cpu *cpu) {
     console_output('^');
@@ -153,24 +162,17 @@ static void promote_ready(void) {
 #endif
 
 static void collect_workers(void) {
-    for (u32 slot = 0; slot < TASKS; slot++) {
+    for (u32 slot = 1; slot < TASKS; slot++) {
         Task *task = &tasks[slot];
-        if ((task->state != TASK_REMOTE && task->state != TASK_WAIT_AP) ||
+        if (task->state != TASK_REMOTE ||
             load_acquire(&task->worker->dispatch.state) != DISPATCH_DONE) continue;
         u32 cpu = task->worker->id, status = join_secondary(task->worker);
         task->worker = 0;
-        if (task->state == TASK_WAIT_AP) {
-            space_destroy(task->ap_child);
-            task->ap_child = 0;
-            task->saved.rax = status;
-            enqueue(slot, clock_ns());
-        } else {
-            save_sample(task, status, cpu);
-            save_exit(task, status, cpu);
-            space_destroy(task->space);
-            task->status = status;
-            task->state = TASK_DONE;
-        }
+        save_sample(task, status, cpu);
+        save_exit(task, status, cpu);
+        space_destroy(task->space);
+        task->status = status;
+        task->state = TASK_DONE;
     #ifdef GREENFIELD_AP_READY
         promote_ready();
     #endif
@@ -354,12 +356,6 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
     return frame;
 }
 
-SysFrame *scheduler_wait_ap(Cpu *cpu, SysFrame *frame, Cpu *worker, Space *child) {
-    tasks[running].worker = worker;
-    tasks[running].ap_child = child;
-    return block(cpu, frame, TASK_WAIT_AP, 0);
-}
-
 void scheduler_discard_job(void) {
     for (u32 slot = 1; slot < TASKS; slot++) {
         Task *job = &tasks[slot];
@@ -391,9 +387,25 @@ bool scheduler_is_job(const Cpu *cpu) {
 }
 
 bool scheduler_allows_call(const Cpu *cpu, u64 op) {
-    if (!scheduler_is_job(cpu) || op == BOOT_EXIT || op == BOOT_CPU_ID || op == BOOT_CLOCK_SCALE) return true;
+    if (op == BOOT_EXIT || op == BOOT_CPU_ID || op == BOOT_CLOCK_SCALE) return true;
+    if (!scheduler_is_job(cpu)) {
+        if (!cpu->id) return true;
+        /* Only the exclusive foreground AP handoff grants shared-state syscalls. */
+        if (!cpu->current->on_ap) return false;
+        switch (op) {
+        case BOOT_WRITE: case BOOT_ERROR:
+        case BOOT_VM_RESERVE: case BOOT_VM_COMMIT: case BOOT_VM_DECOMMIT: case BOOT_VM_RELEASE:
+        case BOOT_FILE_LIST: case BOOT_FILE_READ: case BOOT_FILE_STORE: case BOOT_FILE_TOUCH:
+            return true;
+        default:
+            return false;
+        }
+    }
+    if (cpu->id) return false;
     return cpu->current->may_net && op != BOOT_READ && op != BOOT_RUN &&
-           op != BOOT_START && op != BOOT_JOB;
+           op != BOOT_START && op != BOOT_JOB && op != BOOT_FILE_LIST &&
+           op != BOOT_FILE_READ && op != BOOT_FILE_STORE && op != BOOT_FILE_TOUCH &&
+           op != BOOT_FILE_REMOVE;
 }
 
 SysFrame *scheduler_sample(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
@@ -426,7 +438,6 @@ static u32 snapshot_state(TaskState state) {
     case TASK_READY: return BOOT_PROC_READY;
     case TASK_CONSOLE: return BOOT_PROC_CONSOLE;
     case TASK_NET: return BOOT_PROC_NET;
-    case TASK_WAIT_AP: return BOOT_PROC_CHILD;
     case TASK_WAIT_JOB: return BOOT_PROC_JOB;
     case TASK_QUERY: return BOOT_PROC_QUERY;
     case TASK_SLEEP: return BOOT_PROC_SLEEP;
@@ -443,19 +454,6 @@ static void snapshot(Cpu *cpu, BootProcessList *list) {
     for (u32 i = 0; i <= cpu->chain->depth; i++)
         process_report(&list->rows[list->count++], &cpu->chain->spaces[i], list->now_ns, 0,
                        i < cpu->chain->depth ? BOOT_PROC_CHILD : snapshot_state(tasks[0].state));
-    if (tasks[0].state == TASK_WAIT_AP) {
-        const Cpu *worker = tasks[0].worker;
-        u32 state = load_acquire(&worker->dispatch.state);
-        BootProcess *row = &list->rows[list->count++];
-        process_report(row, tasks[0].ap_child, list->now_ns, worker->id,
-                       state == DISPATCH_DONE ? BOOT_PROC_DONE :
-                       state == DISPATCH_QUEUED ? BOOT_PROC_READY : BOOT_PROC_RUNNING);
-        if (state == DISPATCH_DONE) {
-            row->private_kib = row->reserved_kib = row->shared_kib = 0;
-            row->status = worker->dispatch.status;
-            row->ap_ticks += worker->dispatch.run_ticks;
-        }
-    }
     for (const Task *job = job_after(0); job; job = job_after(job->id)) {
         BootProcess *row = &list->rows[list->count++];
         if (job->state == TASK_DONE) *row = job->finished;

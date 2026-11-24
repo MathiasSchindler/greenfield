@@ -50,7 +50,7 @@ try {
     }
     const blob = (await readFile(`${client}.pub`, "utf8")).split(" ")[1];
     await writeFile(join(scratch, "authorized.blob"), Buffer.from(blob, "base64"));
-    execFileSync(make, ["KERNEL_BOOT=multiboot", "KERNEL_GND=0", "KERNEL_DOCS_TLS=0", "KERNEL_DOCS_AES=0",
+    execFileSync(make, ["KERNEL_PROFILE=", "KERNEL_BOOT=multiboot", "KERNEL_GND=0", "KERNEL_DOCS_TLS=0", "KERNEL_DOCS_AES=0",
         "KERNEL_AP_READY=0", "KERNEL_FAST_BOOT=0", "BOOT_TIMING=0", "KERNEL_BOOT_TRACE=0",
         "KERNEL_TCP_CLOSE_RESERVE=0", "KERNEL_NET_TX_FAULT=0", `KERNEL_SSH_DIR=${scratch}`, "kernel"],
     { timeout: 120000, stdio: ["ignore", "ignore", "inherit"] });

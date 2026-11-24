@@ -13,6 +13,19 @@ KERNEL_NET_TX_FAULT ?= 0
 KERNEL_NETWORK ?= off
 KERNEL_CPUS ?= 1
 KERNEL_THREADS ?= 1
+KERNEL_PROFILE ?=
+ifneq ($(KERNEL_PROFILE),)
+ifneq ($(KERNEL_PROFILE),lenovo)
+ifneq ($(KERNEL_PROFILE),lenovo-amdvi)
+$(error KERNEL_PROFILE must be lenovo or lenovo-amdvi)
+endif
+endif
+KERNEL_BOOT ?= uefi
+KERNEL_UEFI_LENOVO_XHCI ?= 1
+KERNEL_UEFI_RTL8168_NET ?= 1
+KERNEL_UEFI_AMDVI ?= $(if $(filter lenovo-amdvi,$(KERNEL_PROFILE)),1,0)
+KERNEL_FAST_BOOT ?= $(KERNEL_UEFI_AMDVI)
+endif
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
 KERNEL_DOCS_TLS ?= 0
@@ -145,7 +158,7 @@ OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o process.o scheduler
 ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
-OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o)
+OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o uefi_platform.o)
 OBJECTS += $(if $(filter 1,$(KERNEL_UEFI_AMDVI)),$(BUILD)/amdvi.o)
 KERNEL_FLAGS := -DGREENFIELD_UEFI $(if $(filter 1,$(KERNEL_UEFI_FAULT)),-DUEFI_FAULT_TEST)
 KERNEL_FLAGS += $(if $(filter trap,$(KERNEL_UEFI_FAULT)),-DUEFI_TRAP_TEST)
@@ -228,7 +241,7 @@ ifeq ($(KERNEL_BOOT),multiboot)
 conformance-source: $(DOCS_ASSETS) $(BUILD)/gnd_unicode.h $(BUILD)/gnd_style.h
 endif
 conformance-source:
-	$(call conformance_scan,$(abspath $(wildcard *.c *.S drivers/*.c tests/*.c tests/*.S)),$(CFLAGS) $(KERNEL_FLAGS))
+	$(call conformance_scan,$(abspath $(filter-out tests/uefi-memory-check.c,$(wildcard *.c *.S drivers/*.c tests/*.c tests/*.S))),$(CFLAGS) $(KERNEL_FLAGS))
 ifeq ($(KERNEL_BOOT),multiboot)
 	$(call conformance_scan,$(abspath $(wildcard $(ROOT)/src/userland/*/*.c $(ROOT)/src/system/init/*.c $(GUEST)/*.c $(DOCS)/server/*.c $(GND)/*.c)),$(DOCS_FLAGS) -DGREENFIELD_GUEST $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS) -I$(DOCS)/server -I$(DOCS)/core -I$(dir $(DOCS_ASSETS)) -I$(BUILD))
 	$(call conformance_scan,$(abspath $(SHARED)/arch_x86_64.S),$(TARGET))
@@ -305,7 +318,13 @@ endif
 kernel-check: $(IMAGE)
 ifeq ($(KERNEL_BOOT),uefi)
 kernel-check: $(BUILD)/framebuffer-check
+ifeq ($(shell uname -s -m),Linux x86_64)
+kernel-check: $(BUILD)/uefi-memory-check
+endif
 	$(BUILD)/framebuffer-check
+ifeq ($(shell uname -s -m),Linux x86_64)
+	$(BUILD)/uefi-memory-check
+endif
 	KERNEL_BOOT_TRACE=$(KERNEL_BOOT_TRACE) KERNEL_FAST_BOOT=$(KERNEL_FAST_BOOT) \
 		KERNEL_UEFI_RTL8168_NET=$(KERNEL_UEFI_RTL8168_NET) KERNEL_UEFI_AMDVI=$(KERNEL_UEFI_AMDVI) \
 		KERNEL_TEST_ELF="$(ELF)" \
@@ -337,7 +356,7 @@ kernel-net-check kernel-network-check kernel-docs-check kernel-memory-check kern
 endif
 
 kernel-boot-bench:
-	$(MAKE) KERNEL_BOOT=multiboot BOOT_TIMING=1 boot-timing-run
+	$(MAKE) KERNEL_PROFILE= KERNEL_BOOT=multiboot BOOT_TIMING=1 boot-timing-run
 
 boot-timing-run: $(IMAGE)
 	node tests/boot-bench.mjs "$(KERNEL_BOOT_RUNS)" "$(KERNEL_TIMEOUT)" \
@@ -353,7 +372,7 @@ $(BUILD)/entry.o: cpu_offsets.h
 
 KERNEL_PRIVATE_HEADERS := kernel.h net.h vm.h process.h scheduler.h query.h cpu.h cpu_offsets.h elf.h $(SHARED)/base.h $(BOOT_HEADER) $(if $(KERNEL_FLAGS),$(SHARED)/uefi_boot.h)
 
-$(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/rtl8168_info.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h drivers/xhci.h $(SHARED)/uefi_boot.h) | $(BUILD)
+$(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/rtl8168_info.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h drivers/xhci.h uefi_platform.h $(SHARED)/uefi_boot.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/kernel.o: drivers/virtio_blk.h
@@ -391,10 +410,17 @@ $(BUILD)/framebuffer-check: tests/framebuffer-check.c framebuffer.c framebuffer.
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -I. -I$(SHARED) \
 		tests/framebuffer-check.c framebuffer.c -o $@
 
+$(BUILD)/uefi-memory-check: tests/uefi-memory-check.c vm.c acpi.c acpi.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -ffunction-sections \
+		-DGREENFIELD_UEFI -I. -I$(SHARED) -Wl,--gc-sections tests/uefi-memory-check.c vm.c acpi.c -o $@
+
 $(BUILD)/pci.o: pci.c pci.h port.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/uefi_platform.o: uefi_platform.c uefi_platform.h $(KERNEL_PRIVATE_HEADERS) pci.h acpi.h drivers/amdvi.h drivers/rtl8168.h drivers/xhci.h $(SHARED)/rtl8168_info.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)

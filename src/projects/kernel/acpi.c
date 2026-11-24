@@ -51,6 +51,8 @@ static bool madt_cpu(AcpiInfo *info, u32 apic_id) {
 }
 
 static bool madt(const u8 *p, usize len, AcpiInfo *info) {
+    /* Online Capable without Enabled requires CPU hotplug support. */
+    enum { MADT_CPU_ENABLED = 1 };
     if (len < 44) return false;
     for (usize at = 44; at < len;) {
         if (len - at < 2) return false;
@@ -59,7 +61,7 @@ static bool madt(const u8 *p, usize len, AcpiInfo *info) {
         switch (p[at]) {
         case 0:
             if (entry != 8) return false;
-            if ((le32(p + at + 4) & 1) && !madt_cpu(info, p[at + 3])) return false;
+            if ((le32(p + at + 4) & MADT_CPU_ENABLED) && !madt_cpu(info, p[at + 3])) return false;
             break;
         case 1:
             if (entry != 12) return false;
@@ -67,7 +69,7 @@ static bool madt(const u8 *p, usize len, AcpiInfo *info) {
             break;
         case 9:
             if (entry != 16) return false;
-            if ((le32(p + at + 8) & 1) && !madt_cpu(info, le32(p + at + 4))) return false;
+            if ((le32(p + at + 8) & MADT_CPU_ENABLED) && !madt_cpu(info, le32(p + at + 4))) return false;
             break;
         }
         at += entry;

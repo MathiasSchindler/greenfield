@@ -14,6 +14,12 @@ const overlap = process.env.KERNEL_FAST_BOOT === "1" && Number(cpus) > 1;
 const bootDhcp = process.env.KERNEL_UEFI_RTL8168_NET === "1";
 const noDhcp = process.env.KERNEL_BOOT_DHCP_NO_SERVER === "1";
 const isolated = process.env.KERNEL_UEFI_AMDVI === "1";
+const smep = process.env.KERNEL_CHECK_SMEP === "1";
+if (smep) {
+    const cpu = qemu.indexOf("-cpu");
+    assert(cpu >= 0);
+    qemu[cpu + 1] += ",+smep";
+}
 const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
 const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? (isolated ? "isolated" : "") : "";
 assert(["", "active", "inactive", "isolated"].includes(iommu));
@@ -196,6 +202,13 @@ async function checkConsoleLine(command, text, columns, atTop = false) {
 }
 
 async function checkShell(command) {
+    if (smep) {
+        const registers = await command("human-monitor-command", { "command-line": "info registers -a" });
+        const cr4 = [...registers.matchAll(/\bCR4=([0-9a-f]+)/gi)];
+        assert.equal(cr4.length, Number(cpus));
+        assert(cr4.every(([, value]) => Number.parseInt(value, 16) & (1 << 20)), "SMEP on every CPU");
+        console.log(`PASS: SMEP enabled on all ${cpus} CPUs`);
+    }
     const count = Number(cpus).toString(16).padStart(8, "0");
     const acpi = new RegExp(`kernel: ACPI MADT CPUs=0x${count} IOAPICs=0x0*[1-9a-f][0-9a-f]*; MCFG validated`);
     assert.match(output, acpi);
@@ -339,6 +352,18 @@ async function checkShell(command) {
             await delay(100, undefined, { signal: deadline });
             guest.stdin.write("\x03CANCEL\n");
             await waitFor("^C\nexit status 130\ngreenfield> echo AFTER-CANCEL\nAFTER-CANCEL\ngreenfield> ");
+            if (Number(cpus) > 1) {
+                const start = output.length;
+                guest.stdin.write("nettraffic 3 &\n");
+                await waitAfter(start, "nettraffic: sampling\n");
+                assert.equal(await shell("probe"), "probe: hello from ring 3 on CPU 0\nexit status 7");
+                assert.equal(await shell("echo ramfs > scratch"), "");
+                assert.equal(await shell("cp scratch copy"), "");
+                assert.equal(await shell("cat copy"), "ramfs");
+                const joined = await shell("wait");
+                assert.match(joined, /exit status 0$/m);
+                console.log("PASS: foreground VM and RAM files stay on the BSP while a network job is live");
+            }
         }
     } else assert.match(netinfo, /^driver: none \(unsupported PCI network device\)$/m);
     // The virtual TSC frequency can vary by host; check the calibrated clock against elapsed time.
