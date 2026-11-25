@@ -30,6 +30,14 @@ void rtl8168_kick(void);
 bool rtl8168_rx_ready(void);
 void rtl8168_rx_release(void);
 i64 rtl8168_rx_peek(u8 **frame);
+#ifdef UEFI_RTL8168_MSI
+void rtl8168_enable_msi(u32 apic_id);
+bool rtl8168_msi(void);
+void rtl8168_arm(void);
+void rtl8168_disarm(void);
+bool rtl8168_irq_pending(void);
+void rtl8168_ack(void);
+#endif
 #endif
 
 #endif

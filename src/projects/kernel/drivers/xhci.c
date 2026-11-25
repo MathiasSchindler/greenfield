@@ -103,30 +103,6 @@ static bool dma_buffer(const void *buffer, usize size, usize align) {
            size <= 65536 - start % 65536;
 }
 
-static bool msi_program(const PciDevice *info, u32 apic_id, u8 vector) {
-    if (!(pci_read32(info, 4) & (1u << 20)) || apic_id > 255) return false;
-    u32 offset = pci_read32(info, 0x34) & 0xfcu, msi = 0, msix = 0;
-    for (u32 n = 0; n < 48 && offset >= 0x40; n++) {
-        u32 value = pci_read32(info, offset);
-        if ((value & 255) == 5) msi = offset;
-        if ((value & 255) == 0x11) msix = offset;
-        offset = (value >> 8) & 0xfcu;
-    }
-    if (offset || !msi) return false;
-    u16 cfg = (u16)(pci_read32(info, msi) >> 16);
-    bool wide = (cfg & 0x80) != 0, maskable = (cfg & 0x100) != 0;
-    u32 mask = wide ? 16 : 12;
-    if (msi + (maskable ? mask : wide ? 12u : 8u) > 0xfc) return false;
-    if (msix) pci_write16(info, msix + 2, (u16)((pci_read32(info, msix) >> 16) & 0x7fffu));
-    pci_write16(info, msi + 2, (u16)(cfg & ~0x71u));
-    pci_write32(info, msi + 4, 0xfee00000u | apic_id << 12);
-    if (wide) pci_write32(info, msi + 8, 0);
-    pci_write16(info, msi + (wide ? 12 : 8), vector);
-    if (maskable) pci_write32(info, msi + mask, pci_read32(info, msi + mask) & ~1u);
-    pci_write16(info, msi + 2, (u16)((cfg & ~0x70u) | 1));
-    return true;
-}
-
 static u32 get(const volatile u8 *base, usize reg) {
     return *(const volatile u32 *)(base + reg);
 }
@@ -791,7 +767,7 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     put(op, 0, 2);
     if (!wait_bits(op, 0, 2, 0, 1000000000) || !wait_bits(op, 4, 1 << 11, 0, 1000000000))
         return "controller reset timed out";
-    if (!(get(op, 8) & 1) || (!serial_only && !msi_program(info, apic_id, vector)))
+    if (!(get(op, 8) & 1) || (!serial_only && !pci_enable_msi(info, apic_id, vector)))
         return "4 KiB pages or MSI unavailable";
 
     if (!dma_buffer(command_trbs, sizeof command_trbs, 64) ||

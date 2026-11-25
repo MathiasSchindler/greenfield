@@ -54,3 +54,33 @@ bool pci_assigned_memory_bar0(const PciDevice *dev, u64 *address) {
     return *address != 0;
 }
 
+u8 pci_enable_msi(const PciDevice *dev, u32 apic_id, u8 vector) {
+    if (!(pci_read32(dev, 4) & (1u << 20)) || apic_id > 255) return 0;
+    u32 offset = pci_read32(dev, 0x34) & 0xfcu, msi = 0, msix = 0;
+    for (u32 n = 0; n < 48 && offset >= 0x40; n++) {
+        u32 value = pci_read32(dev, offset);
+        if ((value & 255) == 5) msi = offset;
+        if ((value & 255) == 0x11) msix = offset;
+        offset = (value >> 8) & 0xfcu;
+    }
+    if (offset || !msi) return 0;
+    u16 cfg = (u16)(pci_read32(dev, msi) >> 16);
+    bool wide = (cfg & 0x80) != 0, maskable = (cfg & 0x100) != 0;
+    u32 mask = wide ? 16 : 12;
+    if (msi + (maskable ? mask : wide ? 12u : 8u) > 0xfc) return 0;
+    if (msix) pci_write16(dev, msix + 2, (u16)((pci_read32(dev, msix) >> 16) & 0x7fffu));
+    pci_write16(dev, msi + 2, (u16)(cfg & ~0x71u));
+    pci_write32(dev, msi + 4, 0xfee00000u | apic_id << 12);
+    if (wide) pci_write32(dev, msi + 8, 0);
+    pci_write16(dev, msi + (wide ? 12 : 8), vector);
+    if (maskable) pci_write32(dev, msi + mask, pci_read32(dev, msi + mask) & ~1u);
+    pci_write16(dev, msi + 2, (u16)((cfg & ~0x70u) | 1));
+    return pci_read32(dev, msi) & (1u << 16) ? (u8)msi : 0;
+}
+
+void pci_disable_msi(const PciDevice *dev, u8 capability) {
+    u16 control = (u16)(pci_read32(dev, capability) >> 16);
+    pci_write16(dev, (usize)capability + 2, (u16)(control & ~1u));
+    (void)pci_read32(dev, capability);
+}
+

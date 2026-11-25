@@ -42,9 +42,17 @@ void docs_platform_health(Out *out) {
 }
 
 bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
+#ifdef GREENFIELD_DOCS_BENCH_PROFILE
+    if (size == sizeof "/net-benchmark" - 1 && !memcmp(path, "/net-benchmark", size)) {
+        out_text(out, "{\"benchmark\":\"docs-cable-v1\",\"profile\":\"" GREENFIELD_DOCS_BENCH_PROFILE "\"}\n");
+        return true;
+    }
+#endif
     bool health = size == sizeof "/net-health" - 1 && !memcmp(path, "/net-health", size);
     bool load = size == sizeof "/net-load" - 1 && !memcmp(path, "/net-load", size);
-    if (!health && !load) return false;
+    bool stats = size == sizeof "/net-traffic" - 1 && !memcmp(path, "/net-traffic", size);
+    bool stalls = size == sizeof "/net-tcp-stalls" - 1 && !memcmp(path, "/net-tcp-stalls", size);
+    if (!health && !load && !stats && !stalls) return false;
     TcpMetrics tcp = tcp_metrics();
 #define METRIC(name, value) do { out_text(out, ",\"" #name "\":"); out_u64(out, (value)); } while (0)
     if (health) {
@@ -69,7 +77,7 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         METRIC(queue_frames, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_QUEUE_FRAMES, 0));
         METRIC(rx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_RX_KICKS, 0));
         METRIC(tx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_KICKS, 0));
-    } else {
+    } else if (load) {
         out_text(out, "{\"bad_checksums\":");
         out_u64(out, tcp.bad_checksums);
         METRIC(backlog_full, tcp.backlog_full);
@@ -85,6 +93,25 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         METRIC(reclaimed_idle, tcp.reclaimed_idle);
         METRIC(handshake_timeouts, tcp.handshake_timeouts);
         METRIC(idle_timeouts, tcp.idle_timeouts);
+    } else if (stats) {
+        BootNetTraffic traffic;
+        if (boot_call(BOOT_NET_TRAFFIC, (usize)&traffic, sizeof traffic))
+            die("docs: kernel network traffic counters unavailable");
+        out_text(out, "{\"rx_udp_frames\":");
+        out_u64(out, traffic.rx[BOOT_TRAFFIC_UDP4].frames);
+        METRIC(rx_budget_hits, traffic.budget_hits);
+        METRIC(polling_wakes, traffic.polling_wakes);
+        METRIC(nic_interrupts, traffic.interrupts);
+        METRIC(endpoint_drops, traffic.endpoint_drops);
+        METRIC(rx_ring_faults, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_RX_RING_FAULTS, 0));
+    } else {
+        out_text(out, "{\"slow_ack_drained\":");
+        out_u64(out, tcp.slow_ack_drained);
+        METRIC(slow_ack_cwnd, tcp.slow_ack_cwnd);
+        METRIC(slow_ack_window, tcp.slow_ack_window);
+        METRIC(slow_ack_recovery, tcp.slow_ack_recovery);
+        METRIC(slow_ack_tx_busy, tcp.slow_ack_tx_busy);
+        METRIC(slow_ack_runnable, tcp.slow_ack_runnable);
     }
 #undef METRIC
     out_text(out, "}\n");

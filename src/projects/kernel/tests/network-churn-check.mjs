@@ -15,6 +15,7 @@ const deadline = AbortSignal.timeout(duration * 1000);
 const loopback = "127.0.0.1", ip = 0x0a070001, guestIp = 0x0a07002c, serverPort = 9002;
 const mac = Buffer.of(2, 0, 0, 0, 0, 1), empty = Buffer.alloc(0);
 const SYN = 2, ACK = 16, FIN = 1, RST = 4, PSH = 8;
+const fastStart = process.env.KERNEL_TCP_FAST_START === "1";
 const now = () => performance.now(), round = ms => Math.round(ms * 100) / 100;
 const flows = new Map(), missing = "/network-churn-fixture-missing";
 const assets = ["/", "/edit.wasm", "/visual.mjs"];
@@ -52,7 +53,7 @@ function transmit(frame) {
 }
 
 function send(f, flags, bytes = empty) {
-    const data = tcpSegment(ip, guestIp, f.port, serverPort, f.seq, f.ack, flags, 32768, bytes, 1460);
+    const data = tcpSegment(ip, guestIp, f.port, serverPort, f.seq, f.ack, flags, f.window ?? 32768, bytes, 1460);
     f.seq = (f.seq + bytes.length + Number(!!(flags & (SYN | FIN)))) >>> 0;
     transmit(ethernetFrame(guestMac, mac, 0x0800, ipv4Packet(ip, guestIp, 6, data)));
 }
@@ -126,6 +127,7 @@ function receive(frame) {
             if (!f.stallFin && !f.localFin) { closePeer(f); return; }
         }
     }
+    if (f.holdAt && f.data.length >= f.holdAt) f.holdAck = true;
     if (!f.holdAck && !(f.holdFinAck && (flags & FIN))) send(f, ACK);
 }
 
@@ -214,13 +216,17 @@ async function unconfirmedHandshake() {
     return { synReplies: f.synReplies, expired: true, validatedThirdPacketData: true, recoveryMs: recovered.ms };
 }
 
-async function request(f, path, close = false) {
-    if (f.reset) return null;
+function sendRequest(f, path, close) {
     assert(!f.response || !f.remoteFin, "request on a closed stream");
     f.data = empty;
     f.response = null;
-    const start = now();
     send(f, PSH | ACK, Buffer.from(`GET ${path} HTTP/1.1\r\nHost: ${loopback}:${serverPort}\r\nConnection: ${close ? "close" : "keep-alive"}\r\n\r\n`));
+}
+
+async function request(f, path, close = false) {
+    if (f.reset) return null;
+    const start = now();
+    sendRequest(f, path, close);
     await until(() => f.response || f.reset, "HTTP response timeout", 750);
     return f.reset ? null : { ...f.response, ms: f.response.at - start };
 }
@@ -235,6 +241,38 @@ async function finish(f) {
     closePeer(f);
     await until(() => f.remoteFin && f.finAck, "two-way FIN did not complete");
     flows.delete(f.port);
+}
+
+async function firstFlight(window, expected, retry = false) {
+    const f = await open({ unconfirmed: retry });
+    if (retry) await until(() => f.synReplies > 1, "SYN-ACK retry before first flight");
+    f.holdAck = true;
+    f.window = window;
+    sendRequest(f, "/visual.mjs", false);
+    await until(() => f.data.length >= expected || f.reset, "first response flight");
+    await delay(25, undefined, { signal: deadline });
+    assert.equal(f.data.length, expected, "response bytes sent before the first data ACK");
+    f.holdAck = false;
+    delete f.window;
+    send(f, ACK);
+    await until(() => f.response || f.reset, "response completion after releasing ACKs");
+    assert(f.response?.status === 200 && f.response.body.length > expected);
+    await finish(f);
+}
+
+async function loanAcrossCopyRing(expected) {
+    const f = await open(), boundary = 16 * 1460;
+    f.window = 2 * 1460;
+    f.holdAt = boundary;
+    sendRequest(f, "/visual.mjs", false);
+    await until(() => f.data.length > boundary || f.reset, "loan stalled at the copy ring boundary");
+    assert.equal(f.data.length, boundary + 1460, "loan must still respect the advertised window");
+    delete f.holdAt;
+    f.holdAck = false;
+    send(f, ACK);
+    await until(() => f.response || f.reset, "continued loan did not complete");
+    assert.deepEqual(f.response?.body, expected, "loan changed bytes across the copy ring boundary");
+    await finish(f);
 }
 
 async function waitGauges(f, test, ms) {
@@ -507,6 +545,12 @@ try {
     assert.equal(first.buffer_capacity, 8);
     const { close_reserve_bytes: reserveBytes } = (await readJson(probe, "/net-load")).metrics;
     assert(Number.isInteger(reserveBytes) && reserveBytes >= 0);
+    if (fastStart) {
+        await firstFlight(32768, 8 * 1460);
+        await firstFlight(4500, 4500);
+        await firstFlight(32768, 1460, true);
+        console.log("PASS: larger first flight, peer window cap, and SYN-ACK retry fallback");
+    }
     for (const kind of ["finish-both", "ack-fin-only", "delay-data-ack"]) {
         const result = await teardown(probe, kind);
         teardownResults.push(result);
@@ -543,6 +587,7 @@ try {
         expected.set(path, response.body);
         await finish(flow);
     }
+    await loanAcrossCopyRing(expected.get("/visual.mjs"));
     const assetMix = await ramp(rates.at(-1), "asset-mix", expected);
     rampResults.push(assetMix);
     console.log(JSON.stringify({ experiment: "ramp", ...assetMix }));

@@ -440,8 +440,29 @@ static void list_jobs(void) {
     }
 }
 
+#ifdef BOOT_DOCS_BENCH
+static void boot_docs_benchmark(void) {
+    static const BootArgs net = {.count = 6, .word = {
+        "dhcp", "static", "10.203.17.2", "255.255.255.252", "0.0.0.0", "0.0.0.0",
+    }};
+    static const BootArgs docs = {.count = 2, .word = {"docs", "18445"}};
+    BOOT_PRINT("docs benchmark: configuring direct Ethernet\n");
+    for (u32 attempt = 0; attempt < 10; attempt++) {
+        if (!boot_call(BOOT_RUN, (usize)&net, sizeof net)) {
+            if (boot_call(BOOT_START, (usize)&docs, sizeof docs) < 0)
+                BOOT_WARN("docs benchmark: unable to start Docs\n");
+            return;
+        }
+        if (attempt == 9 || boot_call(BOOT_SLEEP, 1000, 0)) break;
+    }
+    BOOT_WARN("docs benchmark: static IPv4 failed; Docs was not started\n");
+}
+#endif
+
 BOOT_MAIN void _start(void) {
-#ifdef BOOT_AUTO_DHCP
+#ifdef BOOT_DOCS_BENCH
+    boot_docs_benchmark();
+#elif defined(BOOT_AUTO_DHCP)
     static const BootArgs dhcp = {.count = 1, .word = {"dhcp"}};
     BOOT_PRINT("network: attempting DHCP\n");
     if (boot_call(BOOT_RUN, (usize)&dhcp, sizeof dhcp))

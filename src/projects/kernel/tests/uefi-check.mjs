@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, rmdir, stat } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { get } from "node:http";
+import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -11,7 +12,8 @@ const duration = Number(seconds);
 assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
 const trace = process.env.KERNEL_BOOT_TRACE === "1";
 const overlap = process.env.KERNEL_FAST_BOOT === "1" && Number(cpus) > 1;
-const bootDhcp = process.env.KERNEL_UEFI_RTL8168_NET === "1";
+const benchProfile = fault === "0" ? process.env.DOCS_BENCH_PROFILE : "";
+const bootDhcp = process.env.KERNEL_UEFI_RTL8168_NET === "1" && !benchProfile;
 const noDhcp = process.env.KERNEL_BOOT_DHCP_NO_SERVER === "1";
 const isolated = process.env.KERNEL_UEFI_AMDVI === "1";
 const smep = process.env.KERNEL_CHECK_SMEP === "1";
@@ -53,6 +55,16 @@ if (iommu) downstream.push("-device", iommu === "isolated" ? "amd-iommu,dma-rema
 if (iommu === "isolated") downstream.push("-trace", "enable=amdvi_page_fault");
 if (bootDhcp) downstream.push("-netdev", `user,id=dhcp,restrict=on${noDhcp ? ",ipv4=off" : ""}`,
     "-device", "virtio-net-pci,netdev=dhcp,disable-modern=on");
+let benchPort;
+if (benchProfile) {
+    const listener = createServer().listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    benchPort = listener.address().port;
+    await new Promise(resolve => listener.close(resolve));
+    downstream.push("-netdev", "user,id=bench,restrict=on,net=10.203.17.0/24,host=10.203.17.1," +
+        `dhcpstart=10.203.17.2,hostfwd=tcp:127.0.0.1:${benchPort}-10.203.17.2:18445`,
+        "-device", "virtio-net-pci,netdev=bench,disable-modern=on");
+}
 if (["active", "isolated"].includes(iommu))
     downstream.push("-qtest", `unix:${qtest},server=on,wait=off`, "-qtest-log", "/dev/null");
 if (iommu === "active") downstream.push("-S");
@@ -327,7 +339,19 @@ async function checkShell(command) {
         "expected dmesg to preserve sub-millisecond timing");
     assert.equal(/kernel: PCI [\da-f]{2}:/.test(log), trace);
     const netinfo = await shell("netinfo");
-    if (bootDhcp) {
+    if (benchProfile) {
+        assert.match(netinfo, /IPv4: static\naddress: 10\.203\.17\.2\nnetmask: 255\.255\.255\.252\n/);
+        await waitFor("http://127.0.0.1:18445\n");
+        const request = get(`http://127.0.0.1:${benchPort}/net-benchmark`, {
+            headers: { Host: "127.0.0.1:18445" }, signal: deadline,
+        });
+        const [response] = await once(request, "response");
+        let body = "";
+        for await (const chunk of response.setEncoding("utf8")) body += chunk;
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(JSON.parse(body), { benchmark: "docs-cable-v1", profile: benchProfile });
+        console.log("PASS: benchmark boot configured static IPv4 and started Docs unattended");
+    } else if (bootDhcp) {
         const startup = output.split("greenfield> ")[0];
         assert.match(startup, /network: attempting DHCP\n/);
         assert.match(netinfo, /^driver: virtio-net$/m);

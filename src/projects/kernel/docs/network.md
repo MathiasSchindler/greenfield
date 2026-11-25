@@ -28,10 +28,9 @@ Greenfield's guest networking already resembles a lightweight userspace dataplan
 
 ### Current RTL8168H Limitations in Software
 
-- **Timer polling only:** [net.c](../net.c) returns `0` from `net_irq()` when
-  RTL8168H is selected, and [rtl8168.c](../drivers/rtl8168.c) masks all device
-  interrupts (`IRQ_MASK = 0`, `IRQ_COALESCE = 0`). Idle waits therefore wake on
-  a 1 ms PIT timer.
+- **Timer polling by default:** RTL8168H uses a 1 ms PIT fallback unless
+  `KERNEL_RTL8168_MSI=1` is set and the device's MSI capability can be
+  enabled. The MSI build still leaves hardware coalescing disabled.
 - **Small rings:** `TX_COUNT = 32`, `RX_COUNT = 64`.
 - **Software checksums and copies:** `CPLUS` explicitly clears `RxChkSum`
   (`0x20`), TX descriptors do not request hardware checksums or segmentation,
@@ -55,9 +54,9 @@ isolate:
 
 | Priority | Change | Scope | Primary gain |
 | ---: | --- | --- | --- |
-| 1 | `TCP_NODELAY` on accepted sockets | Hosted Linux ([io_linux.c](../../../shared/io_linux.c)) | Eliminates 40 ms Linux Nagle + Delayed-ACK stalls |
-| 2 | RTL8168H MSI + `IRQ_COALESCE` | Kernel ([rtl8168.c](../drivers/rtl8168.c), [net.c](../net.c), [entry.S](../entry.S), [scheduler.c](../scheduler.c)) | Sub-millisecond RTT, eliminates 1 kHz idle polling |
-| 3 | Deeper RTL8168H rings (`256`/`256`) | Kernel ([rtl8168.c](../drivers/rtl8168.c), [kernel.ld](../kernel.ld), [amdvi.c](../drivers/amdvi.c)) | Absorbs microbursts without `tx_full` or RX drops |
+| 1 | `TCP_NODELAY` inherited by accepted sockets | Hosted Linux ([io_linux.c](../../../shared/io_linux.c)) | Avoids the observed 40 ms Nagle/delayed-ACK stalls |
+| 2 | RTL8168H MSI and bounded RX draining | Kernel ([rtl8168.c](../drivers/rtl8168.c), [net.c](../net.c), [scheduler.c](../scheduler.c)) | Removes idle polling and reduces stalls under competing ingress |
+| 3 | Measure hardware coalescing and ring depth | Kernel ([rtl8168.c](../drivers/rtl8168.c), [kernel.ld](../kernel.ld), [amdvi.c](../drivers/amdvi.c)) | Absorb bursts only where counters show descriptor pressure |
 | 4 | Hardware RX/TX IPv4+TCP+UDP checksum offload | Kernel + guest TCP ([rtl8168.c](../drivers/rtl8168.c), [tcp_greenfield.c](../../../system/greenfield/tcp_greenfield.c)) | Removes per-byte software checksum loops |
 | 5 | XDP-style early drop in `rx_peek` | Kernel ([net.c](../net.c)) | Drops unwanted frames before endpoint copies |
 | 6 | Scatter-gather TX + TSO/LSOv2 | Kernel + guest TCP | Reduces TX descriptor churn on multi-MSS responses |
@@ -70,38 +69,19 @@ isolate:
 
 ### 3.1 MSI Interrupts and Hardware Interrupt Coalescing
 
-**Goal:** Wake the halted boot CPU from `BOOT_NET_IDLE` on actual RTL8168H
-RX/TX/link events instead of a 1 ms PIT polling timer, while coalescing IRQs
-under sustained traffic.
+`KERNEL_RTL8168_MSI=1` uses the PCI MSI helper shared with xHCI
+([pci.c](../pci.c)) and gives RTL8168H a separate LAPIC vector. The
+[driver](../drivers/rtl8168.c) arms RX and link events before sleeping and
+arms TX completion events only while a writer is blocked. It masks and
+acknowledges events on wake. The [scheduler](../scheduler.c) rechecks RX
+and pending MSI work after arming and retains real deadlines, but no
+longer uses the 1 ms polling fallback while MSI is active.
 
-**Files to modify:**
-- [cpu_offsets.h](../cpu_offsets.h) / [cpu.h](../cpu.h): allocate a dedicated
-  LAPIC vector (e.g., `RTL8168_VECTOR`), alongside `XHCI_VECTOR`.
-- [entry.S](../entry.S) and [kernel.c](../kernel.c): add an IDT gate and entry
-  stub mirroring `xhci_entry` (LAPIC EOI on ring-0 entry, `user_irq` on ring-3
-  entry).
-- [drivers/rtl8168.c](../drivers/rtl8168.c) & [drivers/rtl8168.h](../drivers/rtl8168.h):
-  - Reuse or factor out `msi_program()` from [drivers/xhci.c](../drivers/xhci.c)
-    into [pci.c](../pci.c) so both xHCI and RTL8168H share one verified MSI
-    programming helper.
-  - Note: [rtl8168.c](../drivers/rtl8168.c) currently checks in `supported()`
-    that MSI/MSI-X are disabled at firmware handoff (`!(info->msi && ...)`).
-    Keep that preflight check *before* claiming the NIC, then program MSI during
-    `rtl_start()` and disable MSI in `stop_dma()`.
-  - Implement `rtl8168_arm()` / `rtl8168_disarm()` / `rtl8168_ack()` (mirroring
-    `virtio_net_*`): mask `IRQ_MASK` (`0x3c`) while actively polling/draining a
-    batch, unmask `ROK | TOK | LinkChg` (and error/overflow bits as needed)
-    before `hlt`, and re-check `rtl8168_rx_ready()` / `rtl8168_tx_ready()` after
-    unmasking to prevent lost wakeups.
-  - Program `IRQ_COALESCE` (`0xe2`, `IntrMitigate`) with a conservative value
-    only when under load (or start at `0` for minimum latency, then benchmark
-    non-zero coalescing values).
-- [net.c](../net.c) & [scheduler.c](../scheduler.c):
-  - Distinguish LAPIC MSI NICs from legacy PIC IRQ NICs in `wait_for_interrupt()`
-    so an MSI-capable RTL8168H does **not** arm the 1 ms fallback PIT timer
-    unless a TX timeout or explicit caller deadline exists.
-  - Route `RTL8168_VECTOR` in `scheduler_interrupt()` to acknowledge `IRQ_STATUS`
-    and write `*lapic_reg(LAPIC_EOI) = 0`.
+`KERNEL_RTL8168_RX_BATCH=1` additionally lets the idle scheduler drain up to
+eight frames that cannot wake a waiting program, instead of revisiting all
+waiters after each unrelated frame. It stops on the first delivery to an
+endpoint. Compare the two MSI builds before trying new ring sizes or
+hardware coalescing.
 
 **Invariants & pitfalls:**
 - **Lost-wakeup race:** Always enable `IRQ_MASK`, issue a memory barrier + MMIO
@@ -111,8 +91,9 @@ under sustained traffic.
   range). Verify against the AMD-Vi DTE (`IntTabLen = 0`, unremapped interrupt
   passthrough) and check `amdvi_report_events()` after enabling MSI on physical
   hardware so no IOMMU interrupt-remapping faults occur.
-- **Clean shutdown:** Mask `IRQ_MASK = 0` and disable PCI MSI enable bit in
-  `stop_dma()` before disabling bus mastering.
+- **Driver stop:** Mask `IRQ_MASK` and disable PCI MSI before fencing DMA.
+- **Rollout:** The MSI and batch options are opt-in. The AMD-Vi image builds,
+  but still needs a bare-metal interrupt and DMA validation run.
 
 **How to test & measure:**
 - Unit test ring/mask/reset logic in [rtl8168-check.c](../tests/rtl8168-check.c)
@@ -322,38 +303,31 @@ When running Greenfield applications natively on Linux (such as `docs_server`,
 `gnd-server`, or a future `agris-server`), the biggest wins are in the hosted
 I/O layer rather than kernel drivers:
 
-### 4.1 Immediate Fix: Set `TCP_NODELAY` in `io_linux.c`
+### 4.1 Hosted Linux: `TCP_NODELAY`
 
-**Problem observed in benchmarks on Linux x86-64:**
-- [io_linux.c](../../../shared/io_linux.c) currently does not set `TCP_NODELAY`
-  on accepted sockets (`IO_ACCEPT`).
-- Back-to-back small `send()` calls (multi-editor WebSocket broadcasts, small
-  reconnect replays, and multi-record TLS responses like `HTTPS GET /`) hit
-  Linux's 40 ms Nagle + Delayed-ACK stall (`TCP_DELACK_MIN`), collapsing:
-  - multi-editor WebSocket throughput from ~8,600 edits/s (1 editor) to ~99–269
-    edits/s (~41 ms p50/p95), and
-  - native `HTTPS GET /` keep-alive from thousands of req/s down to ~188 req/s
-    (~41 ms p50).
+Back-to-back small writes (WebSocket broadcasts, reconnect replays, or
+multiple TLS records) can stall for about 40 ms when Nagle's algorithm
+waits for a delayed ACK. [The Linux I/O backend](../../../shared/io_linux.c)
+sets `TCP_NODELAY` once on the IPv4 loopback listener. Accepted sockets
+inherit it, with no extra syscall on accept. Keep using `sendmsg` for a
+plaintext HTTP header and body that are ready together; disabling Nagle
+does not make separate writes free.
 
-**Implementation:**
-- Add `SYS_SETSOCKOPT` to [linux.h](../../../shared/linux.h) (`54` on x86-64,
-  `208` on AArch64).
-- In [io_linux.c](../../../shared/io_linux.c), immediately after `accept4`
-  succeeds in `attempt()`, set `TCP_NODELAY = 1` (`IPPROTO_TCP = 6`,
-  `TCP_NODELAY = 1`).
-- Optionally set `SO_REUSEADDR = 1` on the listening socket in
-  `io_listen_loopback()` (and `SO_REUSEPORT = 1` when scaling across worker
-  threads below).
-- Where a response consists of HTTP headers + body, continue using `sendmsg`
-  with a 2-element `IoVec` (already implemented in `IO_SEND`!) so headers and
-  body go out in a single syscall without Nagle.
+Use `make OS=linux ARCH=x86_64 docs-bench` and repeat with
+`DOCS_BENCH_ARGS="--reuse --adaptive"`. For the multi-record HTTPS/WSS
+case, append `--tls CHAIN.der KEY.der` and point `NODE_EXTRA_CA_CERTS`
+at the benchmark certificate. Compare HTTP request rate, edit ACK and peer
+delivery percentiles, and reconnect latency separately from journal sync.
 
-**How to verify:**
-- Re-run `make OS=linux ARCH=x86_64 docs-bench` (both default and
-  `DOCS_BENCH_ARGS="--reuse --adaptive"`).
-- Verify multi-editor p95 drops from ~41 ms to < 2 ms, reconnect backlog=64
-  drops from ~42 ms to < 2 ms, and native `HTTPS GET /` jumps from ~188 req/s
-  into the thousands.
+On this Lenovo, a Linux x86-64 loopback before/after run used HTTPS/WSS,
+keep-alive, and adaptive group commit. A single HTTPS client went from
+48 to 1,052 mixed HTML/Wasm requests/s and from 41.79 to 1.15 ms p95.
+With four editors, durable ACK p95 dropped from 43.48 to 1.90 ms.
+A 64-record WSS reconnect went from 53.31 to 11.73 ms p95, including
+the full TLS handshake. At eight concurrent HTTPS clients the p99
+remained near 60 ms even with `TCP_NODELAY`; this does not remove every
+tail-latency bottleneck. These are loopback measurements, not cable or
+production results.
 
 ### 4.2 Thread-Per-Core `SO_REUSEPORT` Event Loops (10 GbE Path)
 
@@ -425,6 +399,27 @@ make OS=linux ARCH=x86_64 docs-tls-check
       path/to/baseline.bin path/to/candidate.bin 3
   ```
   Also run with `KERNEL_NETWORK_ADVERSE=1` and `KERNEL_NETWORK_TURNOVER=1`.
+- **Guest TCP first-flight experiment:** Build the baseline as usual,
+  then run `make -C src/projects/kernel KERNEL_TCP_FAST_START=1 kernel`.
+  Its image is `build/kernel/x86_64/tcp-fast-start/kernel.bin`, separate
+  from the two-segment default. On an accepted connection, the experiment
+  permits eight MSS-sized segments (one network batch) before the first
+  data ACK, within the [RFC 6928](https://www.rfc-editor.org/rfc/rfc6928.html#section-2)
+  upper bound for the supported Ethernet MTU. The peer's advertised window
+  still caps the flight. A retransmitted SYN-ACK falls back to one segment;
+  outbound connections retain the default initial window. Use
+  `kernel-churn-check KERNEL_TCP_FAST_START=1` to check those cases on
+  the wire before comparing web latency. Treat the larger burst as
+  experimental until measured on the physical link.
+- **Guest path-MTU recovery:** After learning a smaller path MTU, the
+  stack retransmits the outstanding flight in bounded batches instead of
+  waiting for an ACK after every resized segment. Recovery keeps the same
+  highest sequence sent, respects the peer and congestion windows, and
+  waits for the old flight to be acknowledged before sending new data.
+  `kernel-network-check` withholds the first ACK after an ICMP
+  fragmentation-needed reply to verify that the second resized segment
+  still arrives. The fixture also checks recovery without ICMP and keeps a
+  separate UDP queue full until the HTTP peer confirms receipt.
 - **Hosted Docs latency, throughput & WebSocket sync:**
   ```sh
   make OS=linux ARCH=x86_64 docs-bench
@@ -439,7 +434,226 @@ make OS=linux ARCH=x86_64 docs-tls-check
   with the `KERNEL_UEFI_RTL8168_TEST=1` (`rtl8168 load`) and
   `KERNEL_PROFILE=lenovo-amdvi` (`netbench`, `nettraffic`, `netinfo`) builds.
 
-### 5.3 Metrics to Record Before and After Every Change
+#### Guest A/B result
+
+The final guest candidate (batched MTU recovery plus the optional larger
+first flight) was compared against the original image in five alternating
+QEMU TCG trials per link mode. Values below are medians of each trial's
+reported metrics; no asset requests failed.
+
+| Virtio link | Asset p99, original to candidate | Edit p99, original to candidate | Asset MiB/s, original to candidate |
+| --- | --- | --- | --- |
+| Normal | 4.20 to 4.56 ms | 5.10 to 4.59 ms | 5.22 to 5.43 |
+| 4 ms link buffering | 34.68 to 25.94 ms | 19.97 to 16.13 ms | 0.90 to 0.90 |
+
+The buffered link benefits, but on the normal link asset p99 increased
+and TX deferrals rose from 91 to 109. Leave the larger flight opt-in.
+The next check is a matched physical run at idle, 470 Mb/s, and near the
+highest stable load, with the original two-segment window as the control.
+
+### 5.3 Linux Direct-Cable Reference
+
+The Lenovo's onboard RTL8168H (`eno1`, `10.203.17.2/30`) is connected
+directly to a Linux peer (`10.203.17.1/30`) at 1000BASE-T full duplex.
+The USB NIC remains the Internet uplink. The peer's C UDP reflector
+(`~/greenfield-reflector/udp-reflector`) binds only to the direct-link
+address on port 18444 and echoes only the Lenovo's packets. The tests use
+a single bulk TCP flow in one direction at a time, with or without a
+sender pacing cap.
+
+| TCP pacing target | Lenovo to peer: goodput / UDP p99 | Peer to Lenovo: goodput / UDP p99 |
+| --- | --- | --- |
+| Idle | — / 1.15–1.21 ms RTT overall | — |
+| 470 Mb/s | 469.9 Mb/s / 0.96 ms | 470.0 Mb/s / 0.92 ms |
+| 845 Mb/s | 845.0 Mb/s / 1.02 ms | 844.8 Mb/s / 0.95 ms |
+| 900 Mb/s | 899.6 Mb/s / 0.82 ms | 899.3 Mb/s / 0.98 ms |
+| 925 Mb/s | 924.9 Mb/s / 0.96 ms | 924.8 Mb/s / 1.05 ms |
+| 935 Mb/s | 932.2 Mb/s / 1.64 ms | 934.9 Mb/s / 0.92 ms |
+| Unlimited | 936.6 Mb/s / 2.57 ms | 941.0 Mb/s / 2.56 ms |
+
+The table uses 1472-byte UDP payloads, pooled RTT percentiles, and median
+receiver-confirmed TCP goodput across two or three short trials per rate.
+All 12,600 probes across 56- and 1472-byte payloads were returned byte for
+byte. Neither NIC exposed hardware timestamps or a PTP clock; these are
+end-to-end RTTs, not one-way measurements. These measurements do not cover
+simultaneous bulk traffic in both directions.
+
+Use **925 Mb/s at about 1 ms p99** as the Linux reference for fast bulk
+traffic with bounded latency, not the unpaced throughput alone. Compare
+Greenfield over the same cable at idle, 470 Mb/s, and matched offered
+loads up to the highest stable rate. Keep the virtio guest benchmark as a
+separate regression control; neither it nor a host loopback result is a
+substitute for the physical test.
+
+#### Greenfield Docs over the direct cable
+
+The Linux peer drove a one-vCPU QEMU/KVM guest via userspace virtio-net
+and a MACVTAP on `eno1`. The guest temporarily used `10.203.17.2/30`;
+the host kept the RTL8168H driver and the USB uplink. This measures
+Greenfield TCP and Docs across the cable, **not** the Greenfield Realtek
+driver. At the time, PCI passthrough would have disconnected the active
+keyboard/mouse controller. Moving input to another controller and
+disabling Wi-Fi and Bluetooth made the later native comparison possible
+without disturbing the USB Internet NIC.
+
+On the peer, `python3 ~/greenfield-reflector/docs-load.py <port> --rounds 1
+--requests 600` sends a balanced mix of `/`, `/edit.wasm`, and
+`/visual.mjs` over HTTP. It checks status, body length, and SHA-256, and
+reads `/net-health` and `/net-load`. Each of six fresh boots ran all five
+cases, with image order default/fast/fast/default/default/fast. Both
+images include batched MTU recovery; only the inbound initial flight
+differs. All 18,000 requests passed and the asset hashes matched across
+boots. Values below are medians across the three boots per image;
+goodput counts HTTP body bytes only.
+
+| Connection pattern | req/s, default to fast | Body Mb/s | p50 / p95 / p99 ms, default to fast |
+| --- | ---: | ---: | --- |
+| Keep-alive, 1 client | 406 to 613 | 54.7 to 82.6 | 0.63 / 1.59 / 42.93 to 0.67 / 1.57 / 42.12 |
+| Keep-alive, 4 clients | 1,358 to 1,123 | 182.9 to 151.2 | 1.10 / 2.66 / 42.46 to 1.14 / 2.52 / 42.04 |
+| Keep-alive, 8 clients | 1,946 to 2,208 | 262.1 to 297.4 | 2.08 / 5.66 / 41.79 to 2.02 / 5.86 / 9.20 |
+| Fresh TCP, 1 client | 664 to 647 | 89.4 to 87.1 | 1.27 / 2.38 / 2.46 to 0.99 / 1.82 / 1.87 |
+| Fresh TCP, 4 clients | 1,621 to 1,834 | 218.2 to 247.0 | 2.24 / 3.72 / 4.51 to 1.50 / 2.44 / 2.83 |
+
+Fast start reduced fresh-connection tail latency in all three boots,
+but did not consistently remove the keep-alive tail: eight-client p99
+ranged from 8.56 to 42.13 ms with fast start. Median TX deferrals rose
+from 476 to 789; no guest reported TX resets, endpoint drops, or bad TCP
+checksums. Keep the larger initial flight opt-in. This test does not
+measure TLS, edits, or latency under competing bulk traffic.
+
+A repeat capture put all observed mid-response stalls at byte 23,360 of
+the `/visual.mjs` HTTP response: the end of the TCP copy ring. The guest
+had queued no further data and waited for the last segment's ACK before
+the I/O layer supplied the rest. The peer delayed that ACK about 40 ms.
+Loaned data now queues independently of the copy ring, up to the 64 KiB
+kernel TX-completion validation limit. The congestion and receiver
+windows still bound bytes in flight. `/net-tcp-stalls` reports the guest
+send state when a lone, final outstanding segment is ACKed after 20 ms
+or more, separately from the usual `/net-load` counters.
+
+Six more virtio boots compared the old and new loan limits, with the
+same asset mix and 600 requests per case. All 18,000 responses passed.
+Median one-client keep-alive p99 fell from 42.81 to 1.39 ms, at 560 to
+1,259 req/s; four-client p99 fell from 42.20 to 3.23 ms, at 1,406 to
+2,508 req/s. Eight-client p99 was 8.63 to 8.18 ms. The isolated wire
+check holds the ACK at the old boundary and verifies that the next
+segment arrives without exceeding the advertised window.
+
+#### Native RTL8168H: polling, MSI, and ingress pressure
+
+The one-vCPU KVM guest used the actual RTL8168H via VFIO, with the host
+IOMMU enabled and no guest IOMMU. After each guest shutdown the original
+PCI drivers and direct-link address were restored. The same 3,000-request
+Docs workload passed with polling and with MSI. One-client keep-alive
+p99 was 5.66 ms polling versus 1.96 ms MSI (427 versus 987 req/s).
+Eight-client p99 was 7.53 versus 8.14 ms. Guest-to-peer sample RTT was
+1.29 versus 0.27 ms (one ping each). In separate one-second idle samples,
+polling used about 890 fallback wakes and MSI used zero.
+
+For competing ingress, copy [docs-wire-load.py](../tests/docs-wire-load.py)
+to the Linux peer and run `python3 docs-wire-load.py <port> --requests
+240`. It keeps the 1/4/8-client asset mix while separately pacing
+1472-byte UDP datagrams to an unbound port. `/net-traffic` counts frames
+actually read from the receive ring, including those that match no
+endpoint. Compare actual sent and received rates, not just the pacer's
+target; this is not useful UDP application goodput. The peer paces ICMP
+probes below the guest echo responder's rate limit and needs an iputils
+`ping` that supports `-3` to retain 1 us RTT resolution. The JSON Lines
+output reports HTTP and ICMP percentiles as `p50_us`, `p95_us`, and
+`p99_us`. HTTP durations use the peer's monotonic nanosecond clock; the
+fractional microseconds in that output are clock readings, not a claim of
+nanosecond accuracy on the wire. Both measurements use only the peer's
+clock, so they do not need clock synchronization. Historical tables below
+retain their original millisecond units.
+
+| RX strategy, 8 HTTP clients | UDP target | UDP sent / received, Mb/s | Docs req/s | Docs p99 |
+| --- | ---: | ---: | ---: | ---: |
+| MSI | 0 | 0 / 0 | 2,153 | 8.76 ms |
+| MSI + bounded RX scan | 0 | 0 / 0 | 2,068 | 9.40 ms |
+| MSI | 470 | 212 / 200 | 483 | 237.51 ms |
+| MSI + bounded RX scan | 470 | 394 / 394 | 1,331 | 12.76 ms |
+| MSI | 925 | 731 / 143 | 329 | 232.47 ms |
+| MSI + bounded RX scan | 925 | 393 / 393 | 1,251 | 11.84 ms |
+
+These are short individual runs, not equal achieved loads. The polling
+control stopped responding during a high-rate run (~914 Mb/s submitted)
+and did not return final guest counters. The MSI-only high-target run
+also had HTTP timeouts in the one- and four-client cases. The bounded scan
+completed all 2,160 requests with matching assets and no endpoint drops,
+ring faults, or TX deferrals, but **did not sustain 470 or 925 Mb/s
+ingress**.
+
+A second pair of boots added a 150 Mb/s target (`--rates 0 150 470 925`).
+MSI and MSI + bounded scan actually received 136 and 150 Mb/s there,
+respectively; eight-client Docs p99 was 9.44 and 9.41 ms, and both passed
+all requests at that target. At the 470 Mb/s target, plain MSI received
+182 Mb/s and served 493 req/s at 219.36 ms p99; bounded scan received
+397 Mb/s and served 1,359 req/s at 10.71 ms p99. Idle peer-to-guest ICMP
+median RTT was 0.51 and 0.52 ms (eight replies each).
+
+For a matched control, run `python3 docs-wire-load.py <port> --requests
+600 --rates 0 100`. Four boots (MSI, bounded scan, bounded scan, MSI)
+each submitted and received 100.0 Mb/s in the loaded phase. All 14,400
+HTTP requests across idle and loaded phases passed the status, length,
+and asset hash checks. With eight clients at 100 Mb/s, MSI p99 ranged
+from 7.83 to 8.04 ms and bounded scan from 7.91 to 8.26 ms. This control
+shows no clear latency gain at moderate load; it does not establish
+where the difference seen under heavier ingress begins.
+
+Do not enlarge the rings from this evidence alone. Measure peer wire
+drops and pause frames, and repeat at matched achieved rates before
+promoting either option. For other Greenfield web services, test
+large persistent responses before changing congestion startup, then look
+at time to dispatch a waiting service under shared ingress.
+
+#### Armed bare-metal run
+
+Use a separate UEFI benchmark image, not the workstation's installed EFI
+image. For a polling control:
+
+```sh
+make -C src/projects/kernel KERNEL_PROFILE=lenovo KERNEL_DOCS_BENCH=1 kernel
+```
+
+This produces `build/kernel/x86_64/uefi/lenovo-xhci/rtl8168-net/docs-bench/esp/EFI/BOOT/BOOTX64.EFI`.
+Place it at `EFI/BOOT/BOOTX64.EFI` on a dedicated FAT boot medium. Boot
+it from the one-time UEFI boot menu. Do not overwrite the Linux boot
+loader. The image assigns `10.203.17.2/30` with no gateway or DNS and
+starts HTTP Docs on port `18445`. The normal Lenovo image still uses
+its existing DHCP boot path.
+
+Copy the revised load client to the peer's `~/greenfield-reflector/`.
+Confirm its dedicated interface has `10.203.17.1/30` and its iputils
+supports `ping -3`. On the peer, before rebooting the workstation, arm
+one run:
+
+```sh
+sudo systemd-run --unit=greenfield-docs-bench --collect \
+  --uid="$(id -un)" --property=RuntimeMaxSec=12min \
+  /usr/bin/python3 -B "$HOME/greenfield-reflector/docs-wire-load.py" 18445 \
+  --expect-profile polling --wait 600 --requests 600 --rates 0 100 \
+  --results-dir "$HOME/greenfield-reflector/results"
+```
+
+The system manager keeps the job alive if SSH disconnects; the client
+runs unprivileged. It polls `/net-benchmark` and sends no benchmark load
+unless the profile matches. MSI images use `msi` or `msi-rx-batch`;
+append `-amdvi` for the AMD-Vi build and then `-fast-start` if enabled.
+For example, an AMD-Vi image with MSI and batching uses
+`--expect-profile msi-rx-batch-amdvi`. Arm each run from Linux before
+booting the image; rebooting Greenfield does not schedule another run.
+
+Each run creates a distinct UTC-dated `.jsonl` file on the peer. It
+includes the profile, workload settings, client and response hashes,
+timings, counters, and any errors. A final `complete` row means the
+workload finished, not that all requests passed; check the per-case
+counts and errors. A timeout or profile mismatch is archived as
+`failed`; an interrupted job can leave a partial file. After booting
+back into Linux, bring up the direct-link profile if needed and retrieve
+the files over SSH or SCP. No SSH session or credential is needed while
+Greenfield runs.
+
+### 5.4 Metrics to Record Before and After Every Change
 
 Always capture and compare the full set—never optimize throughput at the
 expense of hidden errors, timer storms, or memory growth:

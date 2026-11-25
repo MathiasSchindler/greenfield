@@ -143,6 +143,13 @@ the separate AMD-Vi and fast-boot test image. These presets retain the
 existing image paths and individual build flags; the default build and
 installed EFI images do not change.
 
+For Ethernet latency experiments, add `KERNEL_RTL8168_MSI=1` to the Lenovo
+profile and optionally `KERNEL_RTL8168_RX_BATCH=1`. These are separate,
+opt-in images. See [the Ethernet benchmark](docs/network.md#native-rtl8168h-polling-msi-and-ingress-pressure)
+for the cable workload and the limits of the VFIO measurements, or
+[arm a bare-metal run](docs/network.md#armed-bare-metal-run) with a
+separate `KERNEL_DOCS_BENCH=1` boot image and automatic peer-side logging.
+
 `KERNEL_FAST_BOOT=1` builds a separate `fast-boot` image. It sends a
 targeted INIT to each prepared secondary CPU, then waits 10 ms after the
 last delivery instead of waiting 10 ms per CPU. INIT deassertion, SIPI,

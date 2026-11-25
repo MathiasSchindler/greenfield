@@ -331,6 +331,9 @@ void uefi_rtl8168_net_init(void) {
             i64 status = rtl8168_start(rtl8168_pci, mmio, &info, clock_ns);
             if (!status) {
                 net_select_rtl8168();
+#ifdef UEFI_RTL8168_MSI
+                rtl8168_enable_msi(*lapic_reg(0x20) >> 24);
+#endif
                 serial_text(net_link() ? "kernel: RTL8168H ready, link up\n" :
                                          "kernel: RTL8168H ready, link down\n");
                 return;

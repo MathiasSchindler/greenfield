@@ -12,6 +12,7 @@ enum { FREE, HANDSHAKE, CONNECTING, WAIT_DATA, ESTABLISHED, DEAD };
 #define HANDSHAKE_NS (2 * NET_SECOND)
 #define ACCEPT_NS (5 * NET_SECOND)
 #define LINGER_NS 3000000000ull
+#define SLOW_ACK_NS (NET_SECOND / 50)
 
 typedef struct Payload {
     bool used;
@@ -33,15 +34,15 @@ typedef struct Conn {
 #endif
     u8 mac[6], ip[4];
     u32 local, remote, window, snd, rcv, state, peer_mss, window_seq, window_ack;
-    u32 max_window, path_mss, mtu_end;
+    u32 max_window, path_mss;
     usize rx_head, rx_len, rx_ahead, tx_head, tx_len, sent, resend, cwnd, ssthresh;
     const u8 *loan;
     usize loan_at, loan_len;
-    u64 retry, linger, accept_deadline, measured_at, srtt, rttvar, rto;
+    u64 retry, linger, accept_deadline, measured_at, last_data_at, srtt, rttvar, rto;
     u32 measured_end, receive_fin, recover_end;
     u8 flight, retries, dup_acks;
     bool accepted, ack, eof, closing, finish, fin_sent, outbound, fin_pending;
-    bool fast_recovery, fast_pending, mtu_pending, mtu_recovery;
+    bool fast_recovery, fast_pending, mtu_recovery;
 } Conn;
 
 static u8 guest_ip[4];
@@ -56,6 +57,8 @@ static u32 connections_used, connections_peak;
 static u64 connection_full;
 static u64 fast_retransmits, timeout_retransmits, reordered_bytes;
 static u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
+static u64 slow_ack_drained, slow_ack_cwnd, slow_ack_window, slow_ack_recovery;
+static u64 slow_ack_tx_busy, slow_ack_runnable;
 static u64 reclaimed_closes;
 static u64 reclaimed_idle, handshake_timeouts, idle_timeouts;
 #ifdef GREENFIELD_TCP_CLOSE_RESERVE
@@ -308,8 +311,8 @@ static void init_sender(Conn *c, u32 mss) {
 
 static void shrink_path(Conn *c, u32 mss) {
     c->path_mss = mss;
-    c->mtu_end = c->snd + (u32)c->sent;
-    c->mtu_pending = c->mtu_recovery = true;
+    c->resend = 0;
+    c->mtu_recovery = true;
     c->fast_pending = c->fast_recovery = false;
     c->dup_acks = 0;
 }
@@ -341,6 +344,15 @@ static void icmp(u8 *frame, usize len) {
 }
 
 static void ack_data(Conn *c, u32 ack, usize progress, u64 now) {
+    if (progress == c->sent && progress <= c->path_mss && c->last_data_at &&
+        now - c->last_data_at >= SLOW_ACK_NS) {
+        if (c->tx_len == c->sent) slow_ack_drained++;
+        else if (c->mtu_recovery || c->retries || c->fast_recovery) slow_ack_recovery++;
+        else if (c->window <= c->sent && c->window <= c->cwnd) slow_ack_window++;
+        else if (c->cwnd <= c->sent) slow_ack_cwnd++;
+        else if (queued) slow_ack_tx_busy++;
+        else slow_ack_runnable++;
+    }
     if (c->measured_at && !seq_before(ack, c->measured_end)) {
         u64 sample = max_size(now - c->measured_at, NET_SECOND / 1000);
         if (!c->srtt) {
@@ -571,9 +583,7 @@ static void incoming(u8 *packet, usize len) {
         u64 now = time_ns();
         if (c->flight == PSH) ack_data(c, ack, progress, now);
         c->dup_acks = 0;
-        if (c->mtu_recovery) {
-            c->mtu_pending = c->mtu_recovery = seq_before(ack, c->mtu_end);
-        }
+        if (progress == c->sent) c->mtu_recovery = false;
         if (c->fast_recovery) {
             if (seq_before(ack, c->recover_end)) {
                 c->cwnd = c->ssthresh + c->peer_mss;
@@ -586,6 +596,10 @@ static void incoming(u8 *packet, usize len) {
         c->sent -= progress;
         c->snd = ack;
         if (c->state == HANDSHAKE) {
+#ifdef GREENFIELD_TCP_FAST_START
+            // Fit the initial flight in one batch; fall back after a SYN-ACK retry.
+            c->cwnd = (c->retries == 1 ? (usize)BOOT_NET_BATCH_MAX : 1) * c->peer_mss;
+#endif
             c->state = WAIT_DATA;
             c->accept_deadline = now + ACCEPT_NS;
         }
@@ -653,18 +667,29 @@ static void send_queued(Conn *c, u64 now) {
             mss = smaller;
         }
     }
-    if (c->mtu_pending && c->sent && c->window) {
-        usize n = min_size(c->sent, min_size(mss, c->window));
-        if (!segment(c, c->snd, PSH | ACK, 0, n)) return;
-        c->measured_at = 0;
-        c->mtu_pending = false;
-        c->retry = now + min_size(c->rto << min_size(c->retries, 4), MAX_RETRY_NS);
-        c->ack = false;
-        return;
+    if (c->mtu_recovery) {
+        // Resegment the old flight without advancing the highest sequence sent.
+        usize limit = min_size(c->sent, min_size(c->window, c->cwnd));
+        if (c->resend < limit) {
+            usize start = c->resend;
+            for (u32 packets = 0; c->resend < limit && packets < BOOT_NET_BATCH_MAX; packets++) {
+                usize n = min_size(limit - c->resend, mss);
+                if (!segment(c, c->snd + (u32)c->resend, PSH | ACK, c->resend, n)) break;
+                c->resend += n;
+            }
+            if (c->resend != start) {
+                c->last_data_at = now;
+                c->measured_at = 0;
+                c->retry = now + min_size(c->rto << min_size(c->retries, 4), MAX_RETRY_NS);
+                c->ack = false;
+            }
+            return;
+        }
     }
     if (c->fast_pending && c->sent && c->window) {
         usize n = min_size(c->sent, min_size(mss, c->window));
         if (!segment(c, c->snd, PSH | ACK, 0, n)) return;
+        c->last_data_at = now;
         c->measured_at = 0;
         c->fast_pending = false;
         c->retry = now + c->rto;
@@ -676,6 +701,7 @@ static void send_queued(Conn *c, u64 now) {
         if (c->retries == MAX_RETRIES) { closed(c); return; }
         usize n = min_size(c->sent, min_size(mss, max_size(1, c->window)));
         if (!segment(c, c->snd, PSH | ACK, 0, n)) return;
+        c->last_data_at = now;
         c->measured_at = 0;
         c->fast_recovery = c->fast_pending = false;
         c->dup_acks = 0;
@@ -693,11 +719,12 @@ static void send_queued(Conn *c, u64 now) {
     usize limit = min_size(c->tx_len, min_size(c->window, c->cwnd));
     if (!c->window && !c->sent) limit = 1;
     // Go back over unacknowledged data after loss without forgetting the high-water ACK bound.
-    bool recovering = c->retries && c->resend < c->sent;
+    bool recovering = c->mtu_recovery || (c->retries && c->resend < c->sent);
     if (recovering) return;
-    for (u32 packets = 0; c->sent < limit && packets < 8; packets++) {
+    for (u32 packets = 0; c->sent < limit && packets < BOOT_NET_BATCH_MAX; packets++) {
         usize n = min_size(limit - c->sent, mss);
         if (!segment(c, c->snd + (u32)c->sent, PSH | ACK, c->sent, n)) break;
+        c->last_data_at = now;
         if (!c->sent) {
             c->retry = now + c->rto;
             if (c->window) {
@@ -873,7 +900,8 @@ i64 tcp_send_loan(u64 handle, const void *buf, usize len) {
     Conn *c = lookup(handle);
     if (c->state == DEAD || c->finish) return TCP_CLOSED;
     if (c->loan || (c->flight && c->flight != PSH)) return TCP_AGAIN;
-    usize n = min_size(TX_SIZE - c->tx_len, len);
+    // The loan lives outside the copy ring, so it need not drain at the ring boundary.
+    usize n = min_size(VM_GRANULE, len);
     if (!n) return TCP_AGAIN;
     c->loan = buf;
     c->loan_at = c->tx_len;
@@ -939,6 +967,9 @@ TcpMetrics tcp_metrics(void) {
         .fast_retransmits = fast_retransmits, .timeout_retransmits = timeout_retransmits,
         .reordered_bytes = reordered_bytes, .bad_checksums = bad_checksums, .backlog_full = backlog_full,
         .payload_full = payload_full, .tx_deferrals = tx_deferrals, .older_acks = older_acks,
+        .slow_ack_drained = slow_ack_drained, .slow_ack_cwnd = slow_ack_cwnd,
+        .slow_ack_window = slow_ack_window, .slow_ack_recovery = slow_ack_recovery,
+        .slow_ack_tx_busy = slow_ack_tx_busy, .slow_ack_runnable = slow_ack_runnable,
         .connection_slots = connections_used, .buffers_used = buffers_used, .reclaimed_closes = reclaimed_closes,
         .connection_capacity = CONNECTIONS, .connection_peak = connections_peak,
         .connection_full = connection_full, .buffer_capacity = BUFFERS,

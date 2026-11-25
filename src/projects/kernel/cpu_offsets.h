@@ -5,6 +5,7 @@
 #define CPU_SELF 8
 #define CPU_WORK_IPIS 16
 #define XHCI_VECTOR 0xf3
+#define RTL8168_VECTOR 0xf5
 #define MB_AP_TRAMPOLINE 0x8000
 #define LAPIC_BASE 0xfee00000
 #define LAPIC_EOI 0xb0

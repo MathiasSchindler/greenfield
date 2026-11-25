@@ -38,6 +38,9 @@ extern void (*const trap_entries[32])(void);
 extern const u64 boot_gdt[5];
 extern void syscall_entry(void);
 extern void pit_entry(void);
+#ifdef UEFI_RTL8168_MSI
+extern void rtl8168_entry(void);
+#endif
 extern void serial_entry(void);
 extern void net_irq_9(void), net_irq_10(void), net_irq_11(void), net_irq_12(void);
 extern void pic_spurious_entry(void);
@@ -473,6 +476,9 @@ static void traps_init(Cpu *cpu) {
 
     for (u32 i = 0; i < 32; i++) cpu->idt[i] = interrupt_gate(trap_entries[i], 1);
     cpu->idt[32] = interrupt_gate(pit_entry, 0);
+#ifdef UEFI_RTL8168_MSI
+    cpu->idt[RTL8168_VECTOR] = interrupt_gate(rtl8168_entry, 0);
+#endif
     cpu->idt[36] = interrupt_gate(serial_entry, 0);
     cpu->idt[39] = interrupt_gate(pic_spurious_entry, 0);
     cpu->idt[41] = interrupt_gate(net_irq_9, 0);

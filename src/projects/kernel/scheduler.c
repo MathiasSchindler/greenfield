@@ -207,7 +207,11 @@ static IdleWait service_waiters(Cpu *cpu, bool idle) {
     }
     bool tx = false, device_ok = true;
     if (wait.network) {
-        net_distribute(idle ? 1 : NET_RX_BUDGET);
+        usize budget = idle ? 1 : NET_RX_BUDGET;
+#ifdef UEFI_RTL8168_RX_BATCH
+        if (idle && net_msi()) budget = NET_RX_BUDGET;
+#endif
+        net_distribute(budget, idle);
         if (idle) net_arm();
         tx = net_tx_ready();
         device_ok = net_service(now);
@@ -243,13 +247,17 @@ static IdleWait service_waiters(Cpu *cpu, bool idle) {
 
 static void wait_for_interrupt(IdleWait wait) {
     u32 irq = wait.network ? net_irq() : 0;
-    bool timer = wait.deadline || (wait.network && !irq);
+    bool polling = wait.network && !irq;
+#ifdef UEFI_RTL8168_MSI
+    polling = polling && !net_msi();
+#endif
+    bool timer = wait.deadline || polling;
     u8 master = 0xff;
     if (wait.console) master &= (u8)~0x10u;
     if (timer) {
         u64 now = clock_ns();
         u64 ns = !wait.deadline ? 1000000 : wait.deadline > now ? wait.deadline - now : 1;
-        ns = min_size(ns, wait.network && !irq ? 1000000 : 50000000);
+        ns = min_size(ns, polling ? 1000000 : 50000000);
         u32 count_ticks = (u32)((ns * PIT_HZ + 999999999) / 1000000000);
         out8(0x43, 0x30);
         out8(0x40, (u8)count_ticks);
@@ -266,7 +274,7 @@ static void wait_for_interrupt(IdleWait wait) {
     out8(0x21, master);
     u64 before = pit_interrupts;
     interrupt_wait();
-    if (wait.network && timer && pit_interrupts != before) net_note_timer_wake(!irq);
+    if (wait.network && timer && pit_interrupts != before) net_note_timer_wake(polling);
     out8(0xa1, 0xff);
     out8(0x21, 0xff);
 }
@@ -302,8 +310,11 @@ static SysFrame *schedule(Cpu *cpu) {
             if (wait.network) net_finish_wait();
             return dispatch(cpu);
         }
-        /* Recheck RX after arming to avoid sleeping through a concurrently posted descriptor. */
+        /* Recheck after arming to avoid sleeping through a concurrently posted descriptor. */
         if (wait.network && net_rx_ready()) continue;
+#ifdef UEFI_RTL8168_MSI
+        if (wait.network && net_msi_pending()) continue;
+#endif
         wait_for_interrupt(wait);
     }
 }
@@ -348,6 +359,9 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
         return dispatch(cpu);
     }
     if (vector >= 41 && vector <= 44) net_interrupt_ack();
+#ifdef UEFI_RTL8168_MSI
+    else if (vector == RTL8168_VECTOR) net_msi_interrupt_ack();
+#endif
     else if (vector == XHCI_VECTOR) *lapic_reg(LAPIC_EOI) = 0;
     else {
         if (vector == 36) console_irq(false);
@@ -571,7 +585,7 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         }
         u64 now = clock_ns();
         if (len == BOOT_NET_IDLE_DRAIN) {
-            net_distribute(NET_RX_BUDGET);
+            net_distribute(NET_RX_BUDGET, false);
             net_note_service(now);
         }
         if (net_owner_ready(current) || net_ready()) {

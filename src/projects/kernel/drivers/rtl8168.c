@@ -1,4 +1,5 @@
 #include "rtl8168.h"
+#include "cpu_offsets.h"
 #ifdef UEFI_RTL8168_NET
 #include "kernel.h"
 #endif
@@ -493,6 +494,14 @@ static u32 generation, rx_head, tx_head, tx_tail, tx_pending;
 static u64 tx_deadlines[TX_COUNT], tx_retry_until, tx_full, tx_resets;
 static u64 tx_completed, rx_accepted, rx_rejected, rx_ring_faults;
 enum { TX_RETRY_NS = 5000000, TX_RETRY_GRACE_NS = 10000000 };
+#ifdef UEFI_RTL8168_MSI
+enum {
+    IRQ_RX = 0x01 | 0x02 | 0x10, IRQ_TX = 0x04 | 0x08,
+    IRQ_EVENTS = IRQ_RX | IRQ_TX | IRQ_LINK_CHANGE,
+};
+static u8 msi_capability;
+static u32 msi_apic = (u32)-1;
+#endif
 
 static i64 rtl_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void),
                      const u8 *known_mac) {
@@ -519,6 +528,13 @@ bool rtl8168_active(void) { return active; }
 bool rtl8168_stop(void) {
     restart_after_tx = false;
     if (active) {
+#ifdef UEFI_RTL8168_MSI
+        if (msi_capability) {
+            rtl8168_disarm();
+            pci_disable_msi(nic.dev, msi_capability);
+            msi_capability = 0;
+        }
+#endif
         stop_dma(&nic, true);
         active = false;
         generation++;
@@ -532,21 +548,74 @@ void rtl8168_retry_stopped_tx(void) {
     BootRtl8168Info info;
     rtl8168_read_pci(nic.dev, &info);
     i64 status = rtl_start(nic.dev, nic.mmio, &info, nic.now, mac_address);
+#ifdef UEFI_RTL8168_MSI
+    if (!status && msi_apic != (u32)-1) rtl8168_enable_msi(msi_apic);
+#endif
     serial_text(status ? "kernel: RTL8168H restart failed after TX stall\n" :
                          "kernel: RTL8168H restarted after TX stall\n");
 }
 
+static void observe_link(bool changed) {
+    u8 link = read_link(nic.mmio[PHY_STATUS]);
+    if (changed || link != phy_link) generation++;
+    phy_link = link;
+}
+
 u32 rtl8168_generation(void) {
     if (active) {
-        u8 link = read_link(nic.mmio[PHY_STATUS]);
         u16 status = *reg16(nic.mmio, IRQ_STATUS);
         bool changed = status != 0xffff && (status & IRQ_LINK_CHANGE);
         if (changed) *reg16(nic.mmio, IRQ_STATUS) = IRQ_LINK_CHANGE;
-        if (changed || link != phy_link) generation++;
-        phy_link = link;
+        observe_link(changed);
     }
     return generation;
 }
+
+#ifdef UEFI_RTL8168_MSI
+void rtl8168_enable_msi(u32 apic_id) {
+    msi_apic = apic_id;
+    msi_capability = pci_enable_msi(nic.dev, apic_id, RTL8168_VECTOR);
+    serial_text(msi_capability ? "kernel: RTL8168H MSI enabled\n" :
+                                 "kernel: RTL8168H MSI unavailable; polling\n");
+}
+
+bool rtl8168_msi(void) { return active && msi_capability; }
+
+void rtl8168_disarm(void) {
+    if (!rtl8168_msi()) return;
+    *reg16(nic.mmio, IRQ_MASK) = 0;
+    (void)*reg16(nic.mmio, IRQ_MASK);
+}
+
+static void clear_irq(void) {
+    u16 status = *reg16(nic.mmio, IRQ_STATUS);
+    if (status == 0xffff || !(status & IRQ_EVENTS)) return;
+    *reg16(nic.mmio, IRQ_STATUS) = status & IRQ_EVENTS;
+    if (status & IRQ_LINK_CHANGE) observe_link(true);
+}
+
+void rtl8168_arm(void) {
+    if (!rtl8168_msi()) return;
+    clear_irq();
+    *reg16(nic.mmio, IRQ_MASK) = IRQ_RX | IRQ_LINK_CHANGE | (tx_wait ? IRQ_TX : 0);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    (void)*reg16(nic.mmio, IRQ_MASK);
+}
+
+bool rtl8168_irq_pending(void) {
+    if (!rtl8168_msi()) return false;
+    u16 status = *reg16(nic.mmio, IRQ_STATUS);
+    return (status != 0xffff && (status & *reg16(nic.mmio, IRQ_MASK))) ||
+           (tx_wait && (tx_pending < TX_COUNT || !(tx_ring[tx_tail].status & DESC_OWN)));
+}
+
+void rtl8168_ack(void) {
+    if (!rtl8168_msi()) return;
+    rtl8168_disarm();
+    clear_irq();
+    (void)*reg16(nic.mmio, IRQ_STATUS);
+}
+#endif
 
 bool rtl8168_link(void) {
     (void)rtl8168_generation();

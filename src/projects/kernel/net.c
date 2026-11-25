@@ -77,8 +77,30 @@ u32 net_irq(void) {
     return virtio_net_irq();
 }
 
-void net_arm(void) { virtio_net_arm(); }
-void net_disarm(void) { virtio_net_disarm(); }
+#ifdef UEFI_RTL8168_MSI
+bool net_msi(void) { return rtl_selected && rtl8168_msi(); }
+bool net_msi_pending(void) { return rtl_selected && rtl8168_irq_pending(); }
+
+void net_msi_interrupt_ack(void) {
+    rtl8168_ack();
+    net_irqs++;
+    *lapic_reg(LAPIC_EOI) = 0;
+}
+#endif
+
+void net_arm(void) {
+#ifdef UEFI_RTL8168_MSI
+    if (rtl_selected) { rtl8168_arm(); return; }
+#endif
+    virtio_net_arm();
+}
+
+void net_disarm(void) {
+#ifdef UEFI_RTL8168_MSI
+    if (rtl_selected) { rtl8168_disarm(); return; }
+#endif
+    virtio_net_disarm();
+}
 
 BootNetInfo net_info(u32 state, u32 driver) {
     BootNetInfo info = {.state = state, .driver = driver};
@@ -269,7 +291,7 @@ bool net_owner_ready(const Space *space) {
     return false;
 }
 
-static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget) {
+static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool stop_on_delivery) {
     if (out) for (usize i = 0; i < NET_ENDPOINTS; i++) {
         if (endpoints[i].owner != space || !endpoints[i].count) continue;
         QueuedFrame *frame = net_queue_slot(i, endpoints[i].head++);
@@ -294,7 +316,7 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget) {
             if (control == NET_ENDPOINTS) control = i;
             if (endpoints[i].listener) { control = i; break; }
         }
-        bool direct = false;
+        bool direct = false, delivered = false;
         for (usize i = 0; key && i < NET_ENDPOINTS; i++) {
             Space *owner = endpoints[i].owner;
             if (!owner || !net_link_current(owner)) continue;
@@ -315,21 +337,23 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget) {
                 QueuedFrame *frame = net_queue_slot(i, endpoints[i].head + endpoints[i].count++);
                 frame->len = (u16)n;
                 net_copy(frame->bytes, p, (usize)n);
+                delivered = true;
             }
         }
         NIC(rx_release);
         if (direct) return n;
+        if (stop_on_delivery && delivered) break;
     }
     return 0;
 }
 
-void net_distribute(usize budget) {
+void net_distribute(usize budget, bool stop_on_delivery) {
     traffic.polls++;
     if (!net_rx_ready()) {
         traffic.empty_polls++;
         return;
     }
-    (void)net_read(0, 0, 0, &budget);
+    (void)net_read(0, 0, 0, &budget, stop_on_delivery);
     if (!budget && net_rx_ready()) traffic.budget_hits++;
     NIC(kick);
 }
@@ -414,7 +438,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
 #endif
         if (read) {
             usize budget = 16;
-            status = net_read(current, (u8 *)arg, len, &budget);
+            status = net_read(current, (u8 *)arg, len, &budget, false);
             NIC(kick);
         } else {
 #ifdef EMU_RTL8153_NET
@@ -459,7 +483,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         i64 result = 0;
         while (done < count) {
             BootNetFrame *p = &packet[done];
-            if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget);
+            if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget, false);
 #ifdef EMU_RTL8153_NET
             else result = rtl8153_net_queue(p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
 #else

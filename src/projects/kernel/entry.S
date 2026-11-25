@@ -332,9 +332,9 @@ pit_entry:
 .Lpit_user:
     user_irq 32
 
-.macro net_irq irq
-.globl net_irq_\irq
-net_irq_\irq:
+.macro network_irq entry, handler, vector
+.globl \entry
+\entry:
     testb $3, 8(%rsp)
     jnz .Lnet_user\@
     push %rax
@@ -350,7 +350,7 @@ net_irq_\irq:
     mov %rsp, %rbp
     and $-16, %rsp
     cld
-    call net_interrupt_ack
+    call \handler
     mov %rbp, %rsp
     pop %rbp
     pop %r11
@@ -364,12 +364,15 @@ net_irq_\irq:
     pop %rax
     iretq
 .Lnet_user\@:
-    user_irq (32 + \irq)
+    user_irq \vector
 .endm
-net_irq 9
-net_irq 10
-net_irq 11
-net_irq 12
+network_irq net_irq_9, net_interrupt_ack, (32+9)
+network_irq net_irq_10, net_interrupt_ack, (32+10)
+network_irq net_irq_11, net_interrupt_ack, (32+11)
+network_irq net_irq_12, net_interrupt_ack, (32+12)
+#ifdef UEFI_RTL8168_MSI
+network_irq rtl8168_entry, net_msi_interrupt_ack, RTL8168_VECTOR
+#endif
 
 .globl serial_entry
 serial_entry:

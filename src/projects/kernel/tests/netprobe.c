@@ -92,18 +92,23 @@ static void reply_arp(u8 *frame, const u8 *mac) {
     }
 }
 
-static u64 ticks(void) {
-    u32 lo, hi;
-    __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
-    return (u64)hi << 32 | lo;
-}
-
 static _Noreturn void hold_endpoint(void) {
     if (boot_call(BOOT_NET_BIND, BOOT_NET_ENDPOINT(BOOT_NET_UDP, 9002), 1)) boot_exit(1);
     i64 drops = boot_call(BOOT_NET_STATS, BOOT_NET_ENDPOINT_DROPS, 0);
+    if (drops < 0) boot_exit(1);
     BOOT_PRINT("netprobe: UDP endpoint stalled\n");
-    u64 until = ticks() + 750000000;
-    while (ticks() < until) cpu_relax();
+    // The fixture overflows the eight-slot queue by four, then sends a fifth drop after HTTP completes.
+    bool released = false;
+    for (u32 i = 0; i < 200; i++) {
+        i64 count = boot_call(BOOT_NET_STATS, BOOT_NET_ENDPOINT_DROPS, 0);
+        if (count < drops) break;
+        if (count - drops == 5) { released = true; break; }
+        if (boot_call(BOOT_SLEEP, 10, 0)) break;
+    }
+    if (!released) {
+        BOOT_WARN("netprobe: did not observe the UDP release marker\n");
+        boot_exit(1);
+    }
     u8 packet[BOOT_NET_FRAME_MAX];
     for (u32 i = 0; i < 8; i++) {
         i64 n = boot_call(BOOT_NET_READ, (usize)packet, sizeof packet);

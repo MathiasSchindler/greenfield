@@ -3,6 +3,7 @@
 
 enum {
     AF_INET = 2, SOCK_STREAM = 1, NONBLOCK = 0x800, CLOEXEC = 0x80000,
+    IPPROTO_TCP = 6, TCP_NODELAY = 1,
     NOFOLLOW = 0x20000, RDWR = 2, LOCK_EX_NB = 6, MSG_NOSIGNAL = 0x4000,
     EP_ADD = 1, EP_DEL = 2, EP_MOD = 3, EP_IN = 1, EP_OUT = 4, EP_ERR = 8, EP_HUP = 16,
     ERR_INTR = 4, ERR_AGAIN = 11, ERR_ACCESS = 13, ERR_PIPE = 32, ERR_NOSPC = 28,
@@ -46,7 +47,10 @@ i64 io_listen_loopback(u16 *port) {
     i64 fd = sys6(SYS_SOCKET, AF_INET, SOCK_STREAM | NONBLOCK | CLOEXEC, 0, 0, 0, 0);
     if (fd < 0) return fd;
     u64 s = (u64)fd;
-    i64 r = sys6(SYS_BIND, s, (usize)&addr, size, 0, 0, 0);
+    i32 enabled = 1;
+    // Linux inherits TCP_NODELAY on accepted sockets.
+    i64 r = sys6(SYS_SETSOCKOPT, s, IPPROTO_TCP, TCP_NODELAY, (usize)&enabled, sizeof enabled, 0);
+    if (r >= 0) r = sys6(SYS_BIND, s, (usize)&addr, size, 0, 0, 0);
     if (r >= 0) r = sys6(SYS_LISTEN, s, 8, 0, 0, 0, 0);
     if (r >= 0) r = sys6(SYS_GETSOCKNAME, s, (usize)&addr, (usize)&size, 0, 0, 0);
     if (r < 0) { close_fd(s); return r; }

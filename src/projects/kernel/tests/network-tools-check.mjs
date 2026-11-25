@@ -307,6 +307,8 @@ function docsTcp(to, ip, tcp) {
         return;
     }
     if (seq !== flow.ack) {
+        assert(!flow.explicit || flow.data.length !== max - 40,
+            "path-MTU recovery must send the second resized segment without a data ACK");
         docsReply(flow, 0x10);
         return;
     }
@@ -327,9 +329,10 @@ function docsTcp(to, ip, tcp) {
         const next = flows[1];
         if (flow.explicit) {
             overlappedHold = !output.includes("netprobe: UDP queue isolated");
+            udp(guestMac, target, address, 7000, 9002, Buffer.of(12));
             docsReply(next, 2);
         }
-    } else docsReply(flow, 0x10);
+    } else if (!flow.explicit || flow.data.length !== max - 40) docsReply(flow, 0x10);
 }
 
 function reply(to, flags, seq, window, payload, port = 9000, dest = sourcePort,

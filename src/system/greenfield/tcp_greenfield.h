@@ -7,6 +7,8 @@ enum { TCP_AGAIN = -2, TCP_CLOSED = -3 };
 typedef struct TcpMetrics {
     u64 pool_bytes, pool_peak, fast_retransmits, timeout_retransmits, reordered_bytes;
     u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
+    u64 slow_ack_drained, slow_ack_cwnd, slow_ack_window, slow_ack_recovery;
+    u64 slow_ack_tx_busy, slow_ack_runnable;
     u64 connection_slots, buffers_used, reclaimed_closes;
     u64 connection_capacity, connection_peak, connection_full, buffer_capacity;
     u64 close_reserve_bytes, retained_closes, retained_in_use;

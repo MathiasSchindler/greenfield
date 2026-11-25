@@ -21,5 +21,7 @@ u32 pci_read32(const PciDevice *dev, usize offset);
 void pci_write16(const PciDevice *dev, usize offset, u16 value);
 void pci_write32(const PciDevice *dev, usize offset, u32 value);
 bool pci_assigned_memory_bar0(const PciDevice *dev, u64 *address);
+u8 pci_enable_msi(const PciDevice *dev, u32 apic_id, u8 vector);
+void pci_disable_msi(const PciDevice *dev, u8 capability);
 
 #endif
