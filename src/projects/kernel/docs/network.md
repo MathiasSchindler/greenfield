@@ -608,17 +608,18 @@ at time to dispatch a waiting service under shared ingress.
 
 #### Armed bare-metal run
 
-Use a separate UEFI benchmark image, not the workstation's installed EFI
-image. For a polling control:
+Use a separate UEFI benchmark image without replacing the Linux or
+normal Greenfield EFI executable. For a matched polling/MSI pair:
 
 ```sh
 make -C src/projects/kernel KERNEL_PROFILE=lenovo KERNEL_DOCS_BENCH=1 kernel
+make -C src/projects/kernel KERNEL_PROFILE=lenovo KERNEL_DOCS_BENCH=1 KERNEL_RTL8168_MSI=1 kernel
 ```
 
-This produces `build/kernel/x86_64/uefi/lenovo-xhci/rtl8168-net/docs-bench/esp/EFI/BOOT/BOOTX64.EFI`.
-Place it at `EFI/BOOT/BOOTX64.EFI` on a dedicated FAT boot medium. Boot
-it from the one-time UEFI boot menu. Do not overwrite the Linux boot
-loader. The image assigns `10.203.17.2/30` with no gateway or DNS and
+The MSI build adds `rtl8168-msi/` before `docs-bench/` in the output
+path. Chainload the images from separate EFI paths in GRUB, or put one at
+`EFI/BOOT/BOOTX64.EFI` on a dedicated FAT boot medium and use the one-time
+UEFI boot menu. The image assigns `10.203.17.2/30` with no gateway or DNS and
 starts HTTP Docs on port `18445`. The normal Lenovo image still uses
 its existing DHCP boot path.
 
@@ -631,7 +632,7 @@ one run:
 sudo systemd-run --unit=greenfield-docs-bench --collect \
   --uid="$(id -un)" --property=RuntimeMaxSec=12min \
   /usr/bin/python3 -B "$HOME/greenfield-reflector/docs-wire-load.py" 18445 \
-  --expect-profile polling --wait 600 --requests 600 --rates 0 100 \
+  --expect-profile polling --wait 600 --requests 600 --rates 0 100 --health \
   --results-dir "$HOME/greenfield-reflector/results"
 ```
 
@@ -643,6 +644,20 @@ For example, an AMD-Vi image with MSI and batching uses
 `--expect-profile msi-rx-batch-amdvi`. Arm each run from Linux before
 booting the image; rebooting Greenfield does not schedule another run.
 
+For a matched polling/MSI series, run the same workload on each boot
+and alternate profiles. The peer can queue one-shot jobs sequentially
+with `--expect-profile` set to `polling`, `msi`, `polling`, then `msi`.
+A different profile at each step keeps the previous boot from starting
+the next run. Wait for the current archive to finish before rebooting.
+The benchmark console shows the selected profile and explains when to
+type `reboot` and choose the next GRUB entry. Its 45-second allowance for
+the standard run is an estimate, not confirmation from the peer; look
+for `complete` in the current archive when the peer is accessible.
+Keep batching, AMD-Vi and TCP options identical for both images.
+`--health` adds a separate one-client small-response case after the
+asset cases; `under_1000_us` counts successful requests strictly below
+one millisecond. Compare it against both `passed` and `offered`.
+
 Each run creates a distinct UTC-dated `.jsonl` file on the peer. It
 includes the profile, workload settings, client and response hashes,
 timings, counters, and any errors. A final `complete` row means the
@@ -652,6 +667,40 @@ counts and errors. A timeout or profile mismatch is archived as
 back into Linux, bring up the direct-link profile if needed and retrieve
 the files over SSH or SCP. No SSH session or credential is needed while
 Greenfield runs.
+
+#### Bare-metal polling vs. MSI
+
+On 2026-11-25 the Lenovo booted polling, MSI, polling, and MSI in that
+order. The two images differed in the MSI option; RX batching and the
+experimental AMD-Vi profile were off in both. All **19,200 HTTP
+requests** passed. Each loaded phase received 99.99–100.00 Mb/s of UDP
+payload at the RX ring and counted every frame submitted by the peer.
+There were no endpoint drops or RX ring faults.
+
+| Workload | UDP ingress | Polling p99, µs | MSI p99, µs | Polling req/s | MSI req/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `/health`, 1 client | 0 Mb/s | 1,443–1,494 | 501–503 | 896–896 | 3,512–3,862 |
+| `/health`, 1 client | 100 Mb/s | 1,752–1,755 | 589–1,072 | 850–859 | 3,201–3,684 |
+| Asset mix, 1 client | 0 Mb/s | 4,381–4,427 | 917–1,043 | 446–447 | 2,238–2,409 |
+| Asset mix, 1 client | 100 Mb/s | 4,850–4,956 | 990–1,023 | 481–487 | 2,266–2,438 |
+| Asset mix, 8 clients | 100 Mb/s | 4,886–5,045 | 4,970–5,963 | 3,083–3,145 | 3,588–4,414 |
+
+The table gives the range across two boots per mode, not pooled
+percentiles. With competing ingress, MSI served **1,192/1,200**
+`/health` responses below 1 ms versus **11/1,200** with polling. One
+loaded MSI boot still missed a 1 ms p99. Idle ICMP median RTT went
+from 419–494 to 152–153 µs (eight samples per boot). MSI recorded zero
+polling wakes and 47–68 TX deferrals per loaded phase versus 1,082–1,163
+with polling. Those counts indicate less backpressure but do not measure
+how long a sender waited.
+
+MSI is the stronger baseline for this Lenovo. At eight clients, the
+loaded body throughput rose from 415–423 to 483–594 Mb/s, but p99 was
+not better. Next, measure request dispatch and TX-deferral durations
+under longer sustained load, then compare bounded RX scanning against
+MSI alone at matched rates. This run did not validate MSI with the
+experimental AMD-Vi profile or establish a reason to change defaults
+for other hardware.
 
 ### 5.4 Metrics to Record Before and After Every Change
 

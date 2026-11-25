@@ -79,7 +79,7 @@ def percentiles(samples_ns):
             if samples_ns else None for p in (50, 95, 99)}
 
 
-def docs(port, count, clients, digests):
+def docs(port, count, clients, digests, health=False):
     gate = threading.Barrier(clients + 1, timeout=5)
 
     def requests(index, deadline):
@@ -90,12 +90,16 @@ def docs(port, count, clients, digests):
             for i in range(index, count, clients):
                 if time.perf_counter() >= deadline:
                     break
-                path = PATHS[i % len(PATHS)]
+                path = "/health" if health else PATHS[i % len(PATHS)]
                 start = time.perf_counter_ns()
                 try:
                     body = read(conn, path)
                     end = time.perf_counter_ns()
-                    if hashlib.sha256(body).hexdigest() != digests[path]:
+                    if health:
+                        status = json.loads(body)
+                        if not isinstance(status, dict) or status.get("writable") is not True:
+                            raise ValueError("/health: Docs is not writable")
+                    elif hashlib.sha256(body).hexdigest() != digests[path]:
                         raise ValueError(f"{path}: body differs from the reference")
                 except (OSError, ValueError, http.client.HTTPException) as error:
                     errors[f"{type(error).__name__}: {error}"] += 1
@@ -117,7 +121,8 @@ def docs(port, count, clients, digests):
     errors = Counter()
     for _, failed, _ in rows:
         errors.update(failed)
-    return dict(clients=clients, offered=count, passed=len(samples),
+    return dict(workload="health" if health else "assets", clients=clients, offered=count, passed=len(samples),
+                under_1000_us=sum(sample < 1_000_000 for sample in samples),
                 skipped=count - len(samples) - sum(errors.values()), errors=dict(errors),
                 req_s=round(len(samples) / seconds, 1),
                 body_mbps=round(sum(n for _, _, n in rows) * 8 / seconds / 1e6, 2),
@@ -169,7 +174,7 @@ def probe():
     return dict(offered=int(summary[1]), passed=len(samples_ns), **percentiles(samples_ns))
 
 
-def measure(port, count, digests, rate):
+def measure(port, count, digests, rate, health):
     def counters():
         return {key: value for path in ("/net-traffic", "/net-load")
                 for key, value in json.loads(fetch(port, path, timeout=3)).items()}
@@ -184,6 +189,8 @@ def measure(port, count, digests, rate):
         emit(target_mbps=rate, icmp=probe())
         for clients in (1, 4, 8):
             emit(target_mbps=rate, **docs(port, count, clients, digests))
+        if health:
+            emit(target_mbps=rate, **docs(port, count, 1, digests, health=True))
     finally:
         if load:
             early = load.poll() is not None
@@ -216,7 +223,7 @@ def run(args):
     digests = {path: hashlib.sha256(fetch(args.port, path)).hexdigest() for path in PATHS}
     emit(state="ready", sha256=digests)
     for rate in args.rates:
-        measure(args.port, args.requests, digests, rate)
+        measure(args.port, args.requests, digests, rate, args.health)
     emit(state="complete")
 
 
@@ -229,7 +236,7 @@ def archive(args):
         print(f"Armed Docs benchmark: {output.name}", flush=True)
         with redirect_stdout(output):
             emit(state="armed", utc=now.isoformat(), port=args.port, profile=args.expect_profile,
-                 rates=args.rates, requests=args.requests, wait_seconds=args.wait,
+                 rates=args.rates, requests=args.requests, health=args.health, wait_seconds=args.wait,
                  client_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
             try:
                 run(args)
@@ -242,6 +249,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", type=int, nargs="?")
     parser.add_argument("--requests", type=int, default=600)
+    parser.add_argument("--health", action="store_true", help="also measure a separate one-client /health case")
     parser.add_argument("--rates", type=int, choices=(0, *RATES), nargs="+", default=(0, 470, 925))
     parser.add_argument("--wait", type=int, default=55, metavar="SECONDS",
                         help="readiness timeout (1 to 600 seconds; default: 55)")

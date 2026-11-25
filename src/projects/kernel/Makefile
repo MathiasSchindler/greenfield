@@ -292,7 +292,8 @@ DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-th
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
 ifeq ($(KERNEL_DOCS_BENCH),1)
 DOCS_BENCH_PROFILE := $(if $(filter 1,$(KERNEL_RTL8168_MSI)),msi,polling)$(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),-rx-batch)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-amdvi)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),-fast-start)
-$(BUILD)/guest/runtime/docs_start.o: DOCS_FLAGS += -DGREENFIELD_DOCS_BENCH_PROFILE='"$(DOCS_BENCH_PROFILE)"'
+DOCS_BENCH_DEFINE := -DGREENFIELD_DOCS_BENCH_PROFILE='"$(DOCS_BENCH_PROFILE)"'
+$(BUILD)/guest/runtime/docs_start.o: DOCS_FLAGS += $(DOCS_BENCH_DEFINE)
 endif
 $(BUILD)/guest/runtime/os_greenfield.o: DOCS_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
@@ -531,7 +532,7 @@ $(BUILD)/init.user.o: $(ROOT)/src/system/init/init.c $(ROOT)/src/shared/base.h $
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/userland/commands.h $(ROOT)/src/userland/shell_args.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) boot_image.h programs.inc Makefile | $(BUILD)
-	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_GND)),-Oz -DGREENFIELD_GND) $(if $(filter 1,$(KERNEL_DOCS_BENCH)),-DBOOT_DOCS_BENCH,$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DBOOT_AUTO_DHCP)) $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH) -c $< -o $@
+	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_GND)),-Oz -DGREENFIELD_GND) $(if $(DOCS_BENCH_DEFINE),$(DOCS_BENCH_DEFINE),$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DBOOT_AUTO_DHCP)) $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH) -c $< -o $@
 
 $(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@

@@ -341,6 +341,11 @@ async function checkShell(command) {
     const netinfo = await shell("netinfo");
     if (benchProfile) {
         assert.match(netinfo, /IPv4: static\naddress: 10\.203\.17\.2\nnetmask: 255\.255\.255\.252\n/);
+        assert(output.includes(`docs benchmark (${benchProfile}): wait for the peer to finish.\n` +
+            "Allow about 45 seconds for the standard 0/100 Mb/s run.\n" +
+            "Then type reboot and select the next queued image in GRUB,\n" +
+            "following polling -> MSI -> polling -> MSI for the comparison,\n" +
+            "or select Linux after the last run.\n"));
         await waitFor("http://127.0.0.1:18445\n");
         const request = get(`http://127.0.0.1:${benchPort}/net-benchmark`, {
             headers: { Host: "127.0.0.1:18445" }, signal: deadline,

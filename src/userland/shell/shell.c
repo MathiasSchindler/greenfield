@@ -440,7 +440,7 @@ static void list_jobs(void) {
     }
 }
 
-#ifdef BOOT_DOCS_BENCH
+#ifdef GREENFIELD_DOCS_BENCH_PROFILE
 static void boot_docs_benchmark(void) {
     static const BootArgs net = {.count = 6, .word = {
         "dhcp", "static", "10.203.17.2", "255.255.255.252", "0.0.0.0", "0.0.0.0",
@@ -449,8 +449,15 @@ static void boot_docs_benchmark(void) {
     BOOT_PRINT("docs benchmark: configuring direct Ethernet\n");
     for (u32 attempt = 0; attempt < 10; attempt++) {
         if (!boot_call(BOOT_RUN, (usize)&net, sizeof net)) {
-            if (boot_call(BOOT_START, (usize)&docs, sizeof docs) < 0)
+            if (boot_call(BOOT_START, (usize)&docs, sizeof docs) < 0) {
                 BOOT_WARN("docs benchmark: unable to start Docs\n");
+                return;
+            }
+            BOOT_PRINT("docs benchmark (" GREENFIELD_DOCS_BENCH_PROFILE "): wait for the peer to finish.\n");
+            BOOT_PRINT("Allow about 45 seconds for the standard 0/100 Mb/s run.\n");
+            BOOT_PRINT("Then type reboot and select the next queued image in GRUB,\n");
+            BOOT_PRINT("following polling -> MSI -> polling -> MSI for the comparison,\n");
+            BOOT_PRINT("or select Linux after the last run.\n");
             return;
         }
         if (attempt == 9 || boot_call(BOOT_SLEEP, 1000, 0)) break;
@@ -460,7 +467,7 @@ static void boot_docs_benchmark(void) {
 #endif
 
 BOOT_MAIN void _start(void) {
-#ifdef BOOT_DOCS_BENCH
+#ifdef GREENFIELD_DOCS_BENCH_PROFILE
     boot_docs_benchmark();
 #elif defined(BOOT_AUTO_DHCP)
     static const BootArgs dhcp = {.count = 1, .word = {"dhcp"}};
