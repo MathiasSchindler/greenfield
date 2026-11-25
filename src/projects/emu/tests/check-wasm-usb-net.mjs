@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createEmulator, state } from '../wasm/host.mjs';
 import { usbTransfer } from '../wasm/usb-realtek.mjs';
-import { checksum, ethernetFrame, ipv4Packet } from '../../kernel/tests/network-wire.mjs';
+import { checksum, ethernetFrame, ipv4Packet, tcpSegment } from '../../kernel/tests/network-wire.mjs';
 
 const [wasm, image] = await Promise.all(['build/wasm64/emu/emu.wasm',
     'build/kernel/x86_64/emu-rtl8153-net/kernel.bin'].map(path => readFile(path)));
 const mac = Buffer.from([2, 1, 2, 3, 4, 5]), peer = Buffer.from([2, 5, 4, 3, 2, 1]);
 const host = Buffer.from([192, 0, 2, 2]), lease = Buffer.from([192, 0, 2, 8]);
 const broadcast = Buffer.alloc(6, 255), broadcastIp = Buffer.alloc(4, 255);
+const clientPort = 49152, idlePort = 49153, httpPort = 8080;
+const SYN = 2, ACK = 16, FIN = 1, PSH = 8;
+const requestParts = ['GET / HTTP/1.1\r\nHost: ', '192.0.2.8\r\nConnection: close\r\n', '\r\n'];
+let guestSeq, clientSeq = 123456, httpResponse = '', httpArp = false, httpClosed = false, startedHttp = false;
+let idleConnected = false;
 const descriptors = new Map([
     [0x100, Buffer.from('1201000300000009da0b5381003001020602', 'hex')],
     [0x200, Buffer.from('09023900010100a0200904000003ffff0000070581020004000630030000000705020200040006300300000007058303020008063000000200', 'hex')],
@@ -35,9 +40,29 @@ function sendPending() {
     waiting = null;
 }
 
+function clientPacket(port, seq, ack, flags, data) {
+    const source = host.readUInt32BE(), dest = lease.readUInt32BE();
+    enqueue(ethernetFrame(mac, peer, 0x800, ipv4Packet(source, dest, 6,
+        tcpSegment(source, dest, port, httpPort, seq, ack, flags, 4096, data, 1460))));
+}
+
+function httpPacket(flags, text = '') {
+    const data = Buffer.from(text);
+    clientPacket(clientPort, clientSeq, guestSeq ?? 0, flags, data);
+    clientSeq += data.length + Number(!!(flags & (SYN | FIN)));
+}
+
 function answer(frame) {
     const type = frame.readUInt16BE(12);
     if (type === 0x806) {
+        if (frame.readUInt16BE(20) === 2) {
+            assert(frame.subarray(28, 32).equals(lease));
+            assert(frame.subarray(38, 42).equals(host));
+            httpArp = true;
+            clientPacket(idlePort, 234567, 0, SYN, Buffer.alloc(0));
+            httpPacket(SYN);
+            return;
+        }
         if (!frame.subarray(38, 42).equals(host)) return; // Ignore the client's own address probe.
         const reply = Buffer.from(frame.subarray(14, 42));
         reply.writeUInt16BE(2, 6);
@@ -68,6 +93,33 @@ function answer(frame) {
         udp.writeUInt16BE(67); udp.writeUInt16BE(68, 2); udp.writeUInt16BE(udp.length, 4);
         dhcp.copy(udp, 8);
         enqueue(ethernetFrame(broadcast, peer, type, ipv4Packet(host.readUInt32BE(), broadcastIp.readUInt32BE(), 17, udp)));
+    } else if (frame[23] === 6) {
+        const tcp = frame.subarray(34, 14 + frame.readUInt16BE(16));
+        assert.equal(tcp.readUInt16BE(0), httpPort);
+        const flags = tcp[13], seq = tcp.readUInt32BE(4);
+        if (tcp.readUInt16BE(2) === idlePort) {
+            assert.equal(flags & (SYN | ACK), SYN | ACK);
+            clientPacket(idlePort, 234568, (seq + 1) >>> 0, ACK, Buffer.alloc(0));
+            idleConnected = true;
+            return;
+        }
+        assert.equal(tcp.readUInt16BE(2), clientPort);
+        if ((flags & (SYN | ACK)) === (SYN | ACK)) {
+            assert.equal(tcp.readUInt32BE(8), clientSeq);
+            guestSeq = (seq + 1) >>> 0;
+            httpPacket(ACK);
+            for (const part of requestParts) httpPacket(PSH | ACK, part);
+            return;
+        }
+        const data = tcp.subarray((tcp[12] >> 4) * 4);
+        if (data.length || (flags & FIN)) {
+            assert.equal(seq, guestSeq);
+            httpResponse += data.toString();
+            guestSeq = (guestSeq + data.length + Number(!!(flags & FIN))) >>> 0;
+            if (flags & FIN) httpClosed = true;
+            // A browser can acknowledge the server FIN without immediately sending its own.
+            httpPacket(ACK);
+        }
     } else {
         assert.equal(frame[23], 1);
         const reply = Buffer.from(frame.subarray(34, 14 + frame.readUInt16BE(16)));
@@ -116,6 +168,12 @@ async function untilStop() {
         try { step = guest.step(); }
         catch (error) { throw new Error(`${error.message}\n${serial}${error.output ?? ''}`, { cause: error }); }
         serial += step.output;
+        if (!startedHttp && serial.includes('httpcheck: listening on port 8080 for one request')) {
+            startedHttp = true;
+            const request = Buffer.from([0, 1, 8, 0, 6, 4, 0, 1,
+                ...peer, ...host, ...Buffer.alloc(6), ...lease]);
+            enqueue(ethernetFrame(broadcast, peer, 0x806, request));
+        }
         if (step.status === state.usb) {
             const request = guest.usbRequest();
             const transfer = usbTransfer(adapter, request).then(completion => guest.usbComplete({ ...completion, lane: request.lane }));
@@ -137,9 +195,16 @@ guest.send('ping 192.0.2.2\n');
 assert.equal(await untilStop(), state.input);
 assert.match(serial, /reply from 192\.0\.2\.2 seq=1/);
 assert.deepEqual([offer, ack, arp, echoes], [1, 1, 1, 1]);
+guest.send('httpcheck\n');
+assert.equal(await untilStop(), state.input);
+assert.match(serial, /httpcheck: response sent/);
+assert(httpArp && httpClosed && idleConnected, 'expected an acknowledged HTTP close alongside an idle connection');
+assert.doesNotMatch(serial, /fatal: httpcheck|exit status 1/);
+assert.equal(httpResponse, 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n' +
+    'Content-Length: 17\r\nConnection: close\r\n\r\ngreenfield guest\n');
 if (backgroundError) throw backgroundError;
 assert(pending, 'expected a persistent bulk IN');
 guest.send('exit\n');
 assert.equal(await untilStop(), state.exit);
 assert.match(serial, /all allocated pages reclaimed/);
-console.log('PASS: RTL8153 SuperSpeed guest acquired a DHCP lease and pinged the simulated peer');
+console.log('PASS: RTL8153 guest DHCP and ping, and inbound ARP/TCP/HTTP from a simulated LAN client');

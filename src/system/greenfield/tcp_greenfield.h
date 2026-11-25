@@ -30,6 +30,8 @@ i64 tcp_send_loan(u64 handle, const void *buf, usize len);
 i64 tcp_loan_done(u64 handle);
 void tcp_abort_loan(u64 handle);
 void tcp_finish(u64 handle);
+/* After tcp_finish: zero once the peer acknowledges the data and FIN. */
+i64 tcp_finish_status(u64 handle);
 void tcp_close(u64 handle);
 
 #endif

@@ -24,6 +24,7 @@ function runSlice() {
         } else if (status === state.idle) {
             if (pendingOutput) flush();
             slices = network ? 2000 : 240;
+            if (network) deadline = performance.now() + 30000;
             schedule(1);
         } else if (status === state.usb) {
             flush();

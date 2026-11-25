@@ -96,10 +96,25 @@ address reported by DHCP. The browser keeps the USB handle open until the
 guest exits or the page is closed. Windows does not use this adapter while
 it is bound to WinUSB. Use only a network you are authorized to connect to.
 
+To test incoming connections, run `httpcheck` after DHCP. On another
+device on the same LAN, open `http://GUEST_IP:8080/` (use the **guest's**
+DHCP address, not `127.0.0.1` or the Windows host address), or run:
+
+```sh
+curl --max-time 10 http://GUEST_IP:8080/
+```
+
+The guest replies with `greenfield guest` and exits after the client
+acknowledges the response and the server's TCP FIN. It does not wait
+for the client's own FIN or for unrelated connections to close.
+No browser proxy or host port forwarding is needed. Client isolation or
+network filtering can still prevent access; use plain HTTP, not HTTPS.
+
 The test script runs the real guest's DHCP and ICMP commands against a
-simulated USB 3 adapter and peer. Physical PHY bring-up, link negotiation,
-and traffic on a real switch are separate checks. There is no hotplug or
-automatic recovery after a failed USB transfer.
+simulated USB 3 adapter and peer, then connects from the peer to the
+guest HTTP server. Physical link and traffic on a real switch are
+separate checks. There is no hotplug or automatic recovery after a failed
+USB transfer.
 
 ### Native Windows ARM64
 

@@ -895,6 +895,12 @@ void tcp_finish(u64 handle) {
     lookup(handle)->finish = true;
 }
 
+i64 tcp_finish_status(u64 handle) {
+    Conn *c = lookup(handle);
+    if (c->state == DEAD) return TCP_CLOSED;
+    return c->finish && c->fin_sent && !c->flight ? 0 : TCP_AGAIN;
+}
+
 u64 tcp_deadline(void) {
     u64 deadline = lease_end == (u64)-1 ? 0 : lease_end;
     /* A deferred batch already waits for TX space via BOOT_NET_IDLE. */
