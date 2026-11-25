@@ -482,6 +482,10 @@ endif
 kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-churn-check kernel-boot-bench kernel-docs-check kernel-memory-check kernel-rtl8168-check:
 	$(MAKE) -C src/projects/kernel $@
 
+.PHONY: kernel-rtl815x-check
+kernel-rtl815x-check:
+	$(MAKE) -C src/projects/kernel $@
+
 .PHONY: kernel-gnd-check kernel-gnd-run
 .PHONY: kernel-docs-tls-check kernel-docs-https-bench
 kernel-docs-tls-check kernel-docs-https-bench:

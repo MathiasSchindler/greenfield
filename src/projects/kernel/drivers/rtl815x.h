@@ -1,0 +1,28 @@
+#ifndef GREENFIELD_KERNEL_RTL815X_H
+#define GREENFIELD_KERNEL_RTL815X_H
+
+#include "base.h"
+
+enum {
+    RTL815X_VENDOR = 0x0bda, RTL8152_PRODUCT = 0x8152, RTL8153_PRODUCT = 0x8153,
+    RTL815X_PLA = 0x100, RTL815X_USB = 0,
+    RTL815X_BULK_BYTES = 16 * 1024,
+    RTL815X_CR = 0xe813, RTL815X_RCR = 0xc010, RTL815X_RX_GATE = 0xe85a,
+    RTL815X_RX_FIFO0 = 0xc0a0, RTL815X_RX_FIFO1 = 0xc0a4, RTL815X_RX_FIFO2 = 0xc0a8,
+    RTL815X_TX_FIFO = 0xe618, RTL815X_RX_MAX = 0xc016, RTL815X_TX_CTRL = 0xe610,
+    RTL815X_USB_CTRL = 0xd406,
+};
+
+const char *rtl8152_start(u32 slot, u16 xid);
+const char *rtl8153_start(u32 slot, u16 xid);
+const char *rtl815x_packet_test(u32 slot, u16 product);
+
+bool rtl815x_read(u32 slot, u16 bank, u16 reg, u32 width, u32 *value);
+bool rtl815x_write(u32 slot, u16 bank, u16 reg, u32 width, u32 value);
+bool rtl815x_change(u32 slot, u16 bank, u16 reg, u32 width, u32 clear, u32 set);
+bool rtl815x_wait(u32 slot, u16 bank, u16 reg, u32 width, u32 mask, u32 expected, u64 timeout);
+bool rtl815x_phy_change(u32 slot, u16 reg, u32 clear, u32 set);
+bool rtl815x_reset(u32 slot);
+bool rtl815x_leave_oob(u32 slot);
+
+#endif

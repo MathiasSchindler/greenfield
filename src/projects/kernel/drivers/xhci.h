@@ -12,4 +12,10 @@ int xhci_keyboard_read(void);
 bool xhci_keyboard_info(BootUsbInfo *out);
 void xhci_keyboard_stop(void);
 
+#ifdef UEFI_RTL815X_TEST
+bool xhci_rtl815x_control(u32 slot, u8 type, u8 request, u16 value, u16 index, void *data, u32 length);
+int xhci_rtl815x_send(u32 slot, const void *data, u32 length, u64 timeout);
+int xhci_rtl815x_receive(u32 slot, const u8 **data, u64 timeout);
+#endif
+
 #endif

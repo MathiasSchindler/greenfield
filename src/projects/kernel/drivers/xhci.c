@@ -1,5 +1,8 @@
 #include "xhci.h"
 #include "kernel.h"
+#ifdef UEFI_RTL815X_TEST
+#include "rtl815x.h"
+#endif
 
 enum {
     RING_SIZE = 64, MAX_SLOTS = 8, MAX_DESCRIPTOR = 512, MAX_HUB_DEPTH = 5, MAX_PROBES = 64,
@@ -7,10 +10,10 @@ enum {
     NORMAL = 1, SETUP = 2, DATA = 3, STATUS = 4, LINK = 6,
     ENABLE_SLOT = 9, DISABLE_SLOT = 10, ADDRESS_DEVICE = 11, CONFIGURE_EP = 12, EVALUATE_CONTEXT = 13,
     TRANSFER_EVENT = 32, COMMAND_EVENT = 33,
-    TRB_CYCLE = 1, IOC = 1 << 5, IDT = 1 << 6, DIR_IN = 1 << 16,
+    TRB_CYCLE = 1, ISP = 1 << 2, IOC = 1 << 5, IDT = 1 << 6, DIR_IN = 1 << 16,
     PORT_CHANGE = 0xfe0000, PORT_POWER = 1 << 9,
     IMAN = 0, ERSTSZ = 8, ERSTBA = 16, ERDP = 24,
-    USB_FULL = 1, USB_LOW = 2, USB_HIGH = 3, USB_HUB = 9,
+    USB_FULL = 1, USB_LOW = 2, USB_HIGH = 3, USB_SUPER = 4, USB_HUB = 9,
     HUB_PORT_CONNECTION = 1, HUB_PORT_ENABLED = 1 << 1, HUB_PORT_RESETTING = 1 << 4,
     HUB_RESET = 4, HUB_PORT_POWER = 8, HUB_C_PORT_CONNECTION = 16, HUB_C_PORT_RESET = 20,
     HUB_PORT_LOW_SPEED = 1 << 9, HUB_PORT_HIGH_SPEED = 1 << 10,
@@ -53,6 +56,16 @@ static u64 pending_report;
 static bool ready, caps_lock;
 static u8 previous[6], keys[32];
 static u32 read_at, write_at;
+
+#ifdef UEFI_RTL815X_TEST
+static USB_DMA _Alignas(4096) Trb bulk_trbs[2][RING_SIZE];
+static USB_DMA _Alignas(RTL815X_BULK_BYTES) u8 bulk_buffer[RTL815X_BULK_BYTES];
+static Ring bulk_rings[2];
+static u32 rtl_slot, bulk_ep[2];
+static u16 rtl_product;
+static bool bulk_failed, rtl_control_failed;
+static u8 usb3_speed_id[256];
+#endif
 
 static bool dma_buffer(const void *buffer, usize size, usize align) {
     extern const u8 __bss_start[], __bss_end[];
@@ -157,6 +170,23 @@ static bool discover_usb2(u32 offset, u32 ports) {
             }
             found = true;
         }
+#ifdef UEFI_RTL815X_TEST
+        if ((value & 255) == 2 && value >> 24 == 3) {
+            if (offset > aperture - 16 || get(cap, offset + 4) != 0x20425355u) return false;
+            u32 desc = get(cap, offset + 8);
+            u32 first = desc & 255, count = desc >> 8 & 255, speeds = desc >> 28;
+            if (!first || !count || first + count - 1 > ports ||
+                offset + 16 + speeds * 4 > aperture) return false;
+            u8 id = speeds ? 0 : USB_SUPER;
+            for (u32 i = 0; i < speeds; i++) {
+                u32 psi = get(cap, offset + 16 + i * 4);
+                u64 rate = psi >> 16;
+                for (u32 exp = (psi >> 4) & 3; exp; exp--) rate *= 1000;
+                if (rate == 5000000000ull && !(psi & 0xc0)) id = (u8)(psi & 15);
+            }
+            for (u32 port = first; port < first + count; port++) usb3_speed_id[port] = id;
+        }
+#endif
         u32 next = value >> 8 & 255;
         offset = next ? offset + next * 4 : 0;
     }
@@ -196,7 +226,7 @@ static void acknowledge_events(bool enabled) {
     put64(intr, ERDP, (usize)&events[event_at] | 8);
 }
 
-static bool wait_event(u32 type, const Trb *target, Trb *event) {
+static bool wait_event_for(u32 type, const Trb *target, Trb *event, u64 budget) {
     u64 start = clock_ns();
     do {
         if (next_event(event)) {
@@ -204,8 +234,12 @@ static bool wait_event(u32 type, const Trb *target, Trb *event) {
             if ((event->control >> 10 & 63) == type && event->ptr == (usize)target)
                 return true;
         } else cpu_relax();
-    } while (clock_ns() - start < 1000000000);
+    } while (clock_ns() - start < budget);
     return false;
+}
+
+static bool wait_event(u32 type, const Trb *target, Trb *event) {
+    return wait_event_for(type, target, event, 1000000000);
 }
 
 static u32 command_slot(u32 kind, u64 address, u32 id) {
@@ -236,7 +270,7 @@ static void endpoint_context(u32 *ctx, Ring *ring, u32 type, u32 packet, u32 int
     ctx[1] = 3u << 1 | type << 3 | packet << 16;
     ctx[2] = (u32)(usize)ring->trb | 1;
     ctx[3] = 0;
-    ctx[4] = type == 4 ? 8 : packet | packet << 16;
+    ctx[4] = type == 4 ? 8 : type == 2 || type == 6 ? packet : packet | packet << 16;
 }
 
 static BootUsbInfo keyboard_info;
@@ -306,7 +340,138 @@ static void clear_context(void *p, usize size) {
     __asm__ volatile("rep stosb" : "+D"(p), "+c"(size) : "a"(0u) : "memory");
 }
 
+#ifdef UEFI_RTL815X_TEST
+bool xhci_rtl815x_control(u32 id, u8 type, u8 request, u16 value, u16 index, void *data, u32 length) {
+    if (!rtl_slot || id != rtl_slot || rtl_control_failed || !length || length > MAX_DESCRIPTOR)
+        return false;
+    bool in = (type & 0x80) != 0;
+    if (!in) memcpy(descriptors, data, length);
+    u64 packet = type | (u64)request << 8 | (u64)value << 16 |
+                 (u64)index << 32 | (u64)length << 48;
+    Ring *ep0 = &control_rings[id - 1];
+    Trb *setup = push(ep0, packet, 8, SETUP << 10 | IDT | (in ? 3u : 2u) << 16);
+    Trb *payload = push(ep0, (usize)descriptors, length, DATA << 10 | ISP | (in ? DIR_IN : 0));
+    Trb *status = push(ep0, 0, 0, STATUS << 10 | IOC | (in ? 0 : DIR_IN));
+    put(bells, id * 4, 1);
+    u64 start = clock_ns();
+    bool exact = true;
+    do {
+        Trb event;
+        if (!next_event(&event)) { cpu_relax(); continue; }
+        acknowledge_events(false);
+        if ((event.control >> 10 & 63) != TRANSFER_EVENT ||
+            (event.control >> 24) != id || (event.control >> 16 & 31) != 1) continue;
+        u32 code = event.status >> 24;
+        if (event.ptr == (usize)status) {
+            if (code != 1 || !exact) break;
+            if (in) memcpy(data, descriptors, length);
+            return true;
+        }
+        if (event.ptr == (usize)payload && code == 13) exact = false;
+        else if (event.ptr == (usize)setup || event.ptr == (usize)payload) break;
+    } while (clock_ns() - start < 1000000000);
+    rtl_control_failed = true;
+    return false;
+}
+
+static int realtek_bulk(u32 id, bool in, const void *data, u32 length, u64 timeout) {
+    if (!rtl_slot || id != rtl_slot || bulk_failed || !length || length > sizeof bulk_buffer)
+        return -1;
+    if (!in) memcpy(bulk_buffer, data, length);
+    Trb *trb = push(&bulk_rings[in], (usize)bulk_buffer, length, NORMAL << 10 | IOC | ISP), event;
+    put(bells, id * 4, bulk_ep[in]);
+    if (wait_event_for(TRANSFER_EVENT, trb, &event, timeout) &&
+        (event.control >> 24) == id && (event.control >> 16 & 31) == bulk_ep[in]) {
+        u32 code = event.status >> 24, remaining = event.status & 0xffffffu;
+        if ((code == 1 || (in && code == 13)) && remaining <= length)
+            return (int)(length - remaining);
+    }
+    // On failure or timeout do not reuse the buffer before disabling the slot.
+    bulk_failed = true;
+    return -1;
+}
+
+int xhci_rtl815x_send(u32 id, const void *data, u32 length, u64 timeout) {
+    return realtek_bulk(id, false, data, length, timeout);
+}
+
+int xhci_rtl815x_receive(u32 id, const u8 **data, u64 timeout) {
+    int bytes = realtek_bulk(id, true, 0, sizeof bulk_buffer, timeout);
+    if (bytes >= 0) *data = bulk_buffer;
+    return bytes;
+}
+
+static bool configure_realtek(u32 id, u32 speed, u32 len) {
+    if (!control(id, 0x80, 6, 0x200, 0, len) && descriptors[0] == 9 && descriptors[1] == 2 &&
+        (descriptors[2] | (u32)descriptors[3] << 8) == len && descriptors[5] == 1) {
+        u32 ep[2] = {0}, packet[2] = {0}, burst[2] = {0};
+        bool vendor = false;
+        for (u32 pos = 9; pos < len;) {
+            const u8 *p = descriptors + pos;
+            if (len - pos < 2 || p[0] < 2 || p[0] > len - pos) return false;
+            if (p[1] == 4)
+                vendor = p[0] >= 9 && !p[2] && !p[3] && p[5] == 0xff && p[6] == 0xff;
+            if (vendor && p[1] == 5 && p[0] == 7 && (p[3] & 3) == 2) {
+                u32 in = p[2] >> 7, number = p[2] & 15u;
+                if (!number || (p[2] & 0x70) || ep[in]) return false;
+                packet[in] = p[4] | (u32)p[5] << 8;
+                if (packet[in] != (speed == USB_SUPER ? 1024u : 512u)) return false;
+                ep[in] = number * 2 + in;
+                if (speed == USB_SUPER) {
+                    if (len - pos < 13 || p[7] != 6 || p[8] != 0x30 || p[9] > 15) return false;
+                    burst[in] = p[9];
+                }
+            }
+            pos += p[0];
+        }
+        if (!ep[0] || !ep[1]) return false;
+        clear_context(input, sizeof input);
+        input[1] = 1u | 1u << ep[0] | 1u << ep[1];
+        copy_slot_context(id);
+        input[context_words] = (input[context_words] & 0x07ffffffu) |
+                               (u32)max_size(ep[0], ep[1]) << 27;
+        for (u32 i = 0; i < 2; i++) {
+            bulk_rings[i] = (Ring){.trb = bulk_trbs[i], .cycle = 1};
+            bulk_ep[i] = ep[i];
+            u32 *ctx = input + (ep[i] + 1) * context_words;
+            endpoint_context(ctx, &bulk_rings[i], i ? 6 : 2, packet[i], 0);
+            ctx[1] |= burst[i] << 8;
+        }
+        return command(CONFIGURE_EP, (usize)input, id) && !control(id, 0, 9, 1, 0, 0);
+    }
+    return false;
+}
+
+static bool realtek_product(BootUsbInfo info) {
+    return info.vendor == RTL815X_VENDOR &&
+           (info.product == RTL8152_PRODUCT || info.product == RTL8153_PRODUCT);
+}
+
+static bool run_realtek_test(void) {
+    if (!rtl_slot) {
+        serial_text("kernel: USB Realtek cable test: adapter not found\n");
+        return true;
+    }
+    const char *failure = rtl815x_packet_test(rtl_slot, rtl_product);
+    const bool disabled = command(DISABLE_SLOT, 0, rtl_slot);
+    if (disabled) dcbaa[rtl_slot] = 0;
+    rtl_slot = 0;
+    serial_text("kernel: USB Realtek cable test: ");
+    serial_text(failure ? failure : disabled ? "matched Ethernet reply" : "could not disable USB slot");
+    console_byte('\n');
+    return disabled;
+}
+#endif
+
 static const char *probe_device(UsbPath path, u32 slots);
+
+static bool scan_complete(void) {
+#ifdef UEFI_RTL815X_TEST
+    return keyboard_slot && rtl_slot;
+#else
+    return keyboard_slot != 0;
+#endif
+}
 
 static void usb_delay(u64 ns) {
     u64 start = clock_ns();
@@ -371,13 +536,18 @@ static const char *scan_hub(u32 id, UsbPath path, u32 slots, u32 config, u32 pro
             child.tt_port = port;
         }
         const char *failure = probe_device(child, slots);
-        if (failure || keyboard_slot) return failure;
+        if (failure || scan_complete()) return failure;
     }
     return 0;
 }
 
 static const char *probe_device(UsbPath path, u32 slots) {
-    u32 speed_id = usb2_speed_ids[path.root][path.speed];
+    u32 speed_id = 0;
+#ifdef UEFI_RTL815X_TEST
+    if (path.speed == USB_SUPER) speed_id = usb3_speed_id[path.root];
+    else
+#endif
+    speed_id = usb2_speed_ids[path.root][path.speed];
     if (!speed_id) return "unsupported USB 2 speed in xHCI protocol table";
     if (++probes > MAX_PROBES) return "USB device scan limit exceeded";
     u32 id = command_slot(ENABLE_SLOT, 0, 0);
@@ -391,8 +561,8 @@ static const char *probe_device(UsbPath path, u32 slots) {
     input[context_words] = path.route | speed_id << 20 | 1u << 27;
     input[context_words + 1] = path.root << 16;
     // Low/full-speed descendants use the nearest high-speed hub's translator.
-    if (path.speed != USB_HIGH) input[context_words + 2] = path.tt_slot | path.tt_port << 8;
-    u32 initial = path.speed == USB_HIGH ? 64 : 8;
+    if (path.speed < USB_HIGH) input[context_words + 2] = path.tt_slot | path.tt_port << 8;
+    u32 initial = path.speed == USB_SUPER ? 512 : path.speed == USB_HIGH ? 64 : 8;
     endpoint_context(input + 2 * context_words, ep0, 4, initial, 0);
     if (!command(ADDRESS_DEVICE, (usize)input, id)) return "USB address device failed";
     if (control(id, 0x80, 6, 0x100, 0, 18) || descriptors[0] != 18 || descriptors[1] != 1)
@@ -403,7 +573,11 @@ static const char *probe_device(UsbPath path, u32 slots) {
         .vendor = (u16)(descriptors[8] | (u16)descriptors[9] << 8),
         .product = (u16)(descriptors[10] | (u16)descriptors[11] << 8),
     };
-    if ((packet != 8 && packet != 16 && packet != 32 && packet != 64) ||
+    if (path.speed == USB_SUPER) {
+        if (packet != 9) return "invalid SuperSpeed control endpoint packet size";
+        packet = 512;
+    }
+    if ((packet != 8 && packet != 16 && packet != 32 && packet != 64 && packet != 512) ||
         (path.speed != USB_FULL && packet != initial)) return "USB control endpoint packet size unsupported";
     if (packet != initial) {
         input[1] = 2;
@@ -412,14 +586,33 @@ static const char *probe_device(UsbPath path, u32 slots) {
     }
     if (control(id, 0x80, 6, 0x200, 0, 9) || descriptors[0] != 9 || descriptors[1] != 2 || !descriptors[5])
         return "USB configuration descriptor failed";
-    if (device_class == USB_HUB) {
+    if (device_class == USB_HUB && path.speed != USB_SUPER) {
+        u32 previous_keyboard = keyboard_slot;
+#ifdef UEFI_RTL815X_TEST
+        u32 previous_rtl = rtl_slot;
+#endif
         const char *failure = scan_hub(id, path, slots, descriptors[5], protocol);
-        if (failure || keyboard_slot) return failure;
+        if (failure || keyboard_slot != previous_keyboard) return failure;
+#ifdef UEFI_RTL815X_TEST
+        if (rtl_slot != previous_rtl) return 0;
+#endif
     } else {
         u32 len = (u32)descriptors[2] | (u32)descriptors[3] << 8;
-        KeyboardProbe result = configure_keyboard(id, info, len);
-        if (result == PROBE_READY) return 0;
-        if (result == PROBE_ERROR) return "USB keyboard descriptor or setup failed";
+#ifdef UEFI_RTL815X_TEST
+        if (!rtl_slot && path.speed >= USB_HIGH && realtek_product(info)) {
+            if (len >= 9 && len <= MAX_DESCRIPTOR && configure_realtek(id, path.speed, len)) {
+                rtl_slot = id;
+                rtl_product = info.product;
+                return 0;
+            }
+            serial_text("kernel: USB Realtek: vendor configuration or bulk endpoints unavailable\n");
+        } else
+#endif
+        if (!keyboard_slot && path.speed != USB_SUPER) {
+            KeyboardProbe result = configure_keyboard(id, info, len);
+            if (result == PROBE_READY) return 0;
+            if (result == PROBE_ERROR) return "USB keyboard descriptor or setup failed";
+        }
     }
     if (!command(DISABLE_SLOT, 0, id)) return "disable unused USB slot failed";
     // Nothing may reuse the slot's DMA buffers until Disable Slot completes.
@@ -444,9 +637,20 @@ static const char *scan_keyboards(u32 ports, u32 slots) {
         usb_delay(10000000);
         boot_uefi_add(BOOT_USB_ROOT_RESET_TICKS, started);
         const char *failure = probe_device((UsbPath){.root = port, .speed = speed}, slots);
-        if (failure || keyboard_slot) return failure;
+        if (failure || scan_complete()) return failure;
     }
-    return "no USB 2 boot keyboard found";
+#ifdef UEFI_RTL815X_TEST
+    for (u32 port = 1; !rtl_slot && port <= ports; port++) {
+        if (!usb3_speed_id[port]) continue;
+        usize reg = 0x400 + (port - 1) * 16;
+        u32 state = get(op, reg);
+        if (!(state & 1) || (state >> 10 & 15) != usb3_speed_id[port]) continue;
+        if (!wait_bits(op, reg, 3, 3, 1000000000)) return "SuperSpeed USB port did not enable";
+        const char *failure = probe_device((UsbPath){.root = port, .speed = USB_SUPER}, slots);
+        if (failure) return failure;
+    }
+#endif
+    return keyboard_slot ? 0 : "no USB 2 boot keyboard found";
 }
 
 static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owned, u32 apic_id, u8 vector) {
@@ -481,6 +685,11 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
         !dma_buffer(dcbaa, sizeof dcbaa, 64) || !dma_buffer(input, sizeof input, 64) ||
         !dma_buffer(descriptors, sizeof descriptors, 64) || !dma_buffer(report, sizeof report, 64))
         return "invalid DMA buffer layout";
+#ifdef UEFI_RTL815X_TEST
+    if (!dma_buffer(bulk_trbs, sizeof bulk_trbs, 64) ||
+        !dma_buffer(bulk_buffer, sizeof bulk_buffer, RTL815X_BULK_BYTES))
+        return "invalid USB bulk DMA buffer layout";
+#endif
     for (u32 i = 0; i < slots; i++)
         if (!dma_buffer(devices[i].control, sizeof devices[i].control, 64) ||
             !dma_buffer(devices[i].context, sizeof devices[i].context, 64))
@@ -509,7 +718,11 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     bool powered = false;
     for (u32 port = 1; port <= ports; port++) {
         usize reg = 0x400 + (port - 1) * 16;
-        if (usb2_speed_ids[port][0] && !(get(op, reg) & PORT_POWER)) {
+        bool supported = usb2_speed_ids[port][0] != 0;
+#ifdef UEFI_RTL815X_TEST
+        supported |= usb3_speed_id[port] != 0;
+#endif
+        if (supported && !(get(op, reg) & PORT_POWER)) {
             put(op, reg, PORT_POWER);
             powered = true;
         }
@@ -519,6 +732,10 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     boot_uefi_mark(BOOT_USB_CONTROLLER_READY);
     const char *failure = scan_keyboards(ports, slots);
     if (failure) return failure;
+#ifdef UEFI_RTL815X_TEST
+    // Finish the polled USB cable test before posting the first keyboard transfer.
+    if (!run_realtek_test()) return "could not disable Realtek USB slot";
+#endif
     ready = true;
     acknowledge_events(true);
     put(op, 0, 5);

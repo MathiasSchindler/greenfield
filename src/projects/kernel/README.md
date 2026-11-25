@@ -563,6 +563,42 @@ KERNEL_UEFI_RTL8168_NET=1` checks the startup DHCP path using QEMU virtio-net.
 Set `KERNEL_BOOT_DHCP_NO_SERVER=1` in the environment to test the timeout.
 These checks do not replace a physical RTL8168H test.
 
+### Experimental RTL8152 and RTL8153 USB cable test
+
+`make kernel KERNEL_BOOT=uefi KERNEL_UEFI_RTL815X_TEST=1` builds a separate
+QEMU UEFI image under `build/kernel/x86_64/uefi/rtl815x-test/esp`.
+Add the following to the [QEMU UEFI launch](Makefile), keeping its existing
+`qemu-xhci` and `usb-kbd` devices:
+
+```text
+-device usb-host,bus=xhci.0,vendorid=0x0bda,productid=0x8152
+```
+
+Use `productid=0x8153` to test the other adapter. Attach only the adapter
+under test before guest boot. Keep the second adapter on the host as the
+isolated cable peer, and start the peer before booting Greenfield. On a
+Linux host, `sudo python3 src/projects/kernel/tests/rtl8168-peer.py IFACE`
+replies to the same raw test frame. On Windows, the QEMU build must support
+`usb-host` and be able to claim the selected adapter, typically using
+WinUSB instead of its normal Windows network driver. WinUSB cannot reset
+the physical device; if QEMU disconnects it on reset or rejects configuration
+1, use a Linux QEMU host instead. The other NIC must keep its normal driver
+and needs a raw Ethernet echo peer, not an IP ping.
+
+The [RTL8152](drivers/rtl8152.c) and [RTL8153](drivers/rtl8153.c) paths
+select Realtek's vendor configuration 1, check the silicon XID, and set
+up their MAC and FIFOs separately. The test tries one 60-byte Ethernet
+exchange before arming the boot keyboard, logs why it failed or `matched
+Ethernet reply`, and disables the xHCI slot. It does not configure IPv4,
+support hotplug or USB 3 hubs, or load PHY firmware. If SuperSpeed
+passthrough is unavailable, connect the RTL8153 through a USB 2.0 port
+or hub to make it enumerate at USB High Speed. The vendor register and
+packet formats can be cross-checked against the
+[Linux r8152 driver](https://github.com/torvalds/linux/blob/master/drivers/net/usb/r8152.c).
+`make kernel-rtl815x-check`
+tests the register and frame formats with a software fixture, not real
+hardware or QEMU USB passthrough.
+
 ### Experimental AMD-Vi isolation
 
 Append `KERNEL_UEFI_AMDVI=1` to the Lenovo network build to put the RTL8168H

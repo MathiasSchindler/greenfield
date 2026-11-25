@@ -38,8 +38,14 @@ KERNEL_GND_PORT ?= 18084
 KERNEL_GND_RAM ?= 2G
 KERNEL_UEFI_LENOVO_XHCI ?= 0
 KERNEL_UEFI_RTL8168_TEST ?= 0
+KERNEL_UEFI_RTL815X_TEST ?= 0
 KERNEL_UEFI_RTL8168_NET ?= 0
 KERNEL_UEFI_AMDVI ?= 0
+ifneq ($(KERNEL_UEFI_RTL815X_TEST),0)
+ifneq ($(KERNEL_BOOT):$(KERNEL_UEFI_LENOVO_XHCI):$(KERNEL_UEFI_RTL815X_TEST),uefi:0:1)
+$(error KERNEL_UEFI_RTL815X_TEST=1 requires the QEMU UEFI profile)
+endif
+endif
 ifneq ($(KERNEL_UEFI_AMDVI),0)
 ifneq ($(KERNEL_UEFI_AMDVI):$(KERNEL_UEFI_RTL8168_NET),1:1)
 $(error KERNEL_UEFI_AMDVI=1 requires the Lenovo UEFI RTL8168 network profile)
@@ -141,6 +147,7 @@ ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),/rtl8168-test)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),/rtl815x-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),/rtl8168-net)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),/amdvi)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
@@ -159,11 +166,13 @@ ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
 OBJECTS += $(addprefix $(BUILD)/,acpi.o framebuffer.o xhci.o uefi_platform.o)
+OBJECTS += $(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),$(addprefix $(BUILD)/,rtl8152.o rtl8153.o rtl815x.o))
 OBJECTS += $(if $(filter 1,$(KERNEL_UEFI_AMDVI)),$(BUILD)/amdvi.o)
 KERNEL_FLAGS := -DGREENFIELD_UEFI $(if $(filter 1,$(KERNEL_UEFI_FAULT)),-DUEFI_FAULT_TEST)
 KERNEL_FLAGS += $(if $(filter trap,$(KERNEL_UEFI_FAULT)),-DUEFI_TRAP_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),-DUEFI_LENOVO_XHCI)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),-DUEFI_RTL8168_TEST)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),-DUEFI_RTL815X_TEST)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DUEFI_RTL8168_NET)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-DUEFI_AMDVI)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_BOOT_TRACE)),-DUEFI_BOOT_TRACE)
@@ -417,8 +426,20 @@ $(BUILD)/uefi-memory-check: tests/uefi-memory-check.c vm.c acpi.c acpi.h $(KERNE
 $(BUILD)/pci.o: pci.c pci.h port.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h drivers/rtl815x.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(addprefix $(BUILD)/,rtl8152.o rtl8153.o rtl815x.o): $(BUILD)/%.o: drivers/%.c drivers/rtl815x.h drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+.PHONY: kernel-rtl815x-check
+kernel-rtl815x-check: $(BUILD)/rtl815x-check
+	$(BUILD)/rtl815x-check
+
+RTL815X_SOURCES := drivers/rtl8152.c drivers/rtl8153.c drivers/rtl815x.c
+$(BUILD)/rtl815x-check: tests/rtl815x-check.c $(RTL815X_SOURCES) drivers/rtl815x.h drivers/xhci.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL815X_TEST -I. -I$(SHARED) \
+		tests/rtl815x-check.c $(RTL815X_SOURCES) -o $@
 
 $(BUILD)/uefi_platform.o: uefi_platform.c uefi_platform.h $(KERNEL_PRIVATE_HEADERS) pci.h acpi.h drivers/amdvi.h drivers/rtl8168.h drivers/xhci.h $(SHARED)/rtl8168_info.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
