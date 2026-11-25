@@ -116,6 +116,28 @@ guest HTTP server. Physical link and traffic on a real switch are
 separate checks. There is no hotplug or automatic recovery after a failed
 USB transfer.
 
+The RTL8153 profile keeps two bulk IN reads in flight where possible.
+Receive completions raise a virtual interrupt, so the guest does not need
+a 1 ms polling wakeup. TCP and carrier timers still use the guest PIT.
+The driver packs up to eight TX frames from a network batch into one
+bulk OUT transfer and flushes at submission; a lone frame is not held
+for coalescing. TX still waits for the aggregate to complete.
+
+`netinfo` reports negotiated Ethernet speed, link changes, RX/TX frame
+counts, USB transfer counts and interrupts. The driver rechecks carrier
+while networking is active and when opening the NIC or running `netinfo`.
+It advertises 1000BASE-T full duplex as well as 10/100 fallbacks. If the
+Ethernet link stays at 100 Mb/s, use the local and peer gigabit advertisements
+in `netinfo` to narrow down negotiation. If both advertise gigabit, check
+the switch's port settings and try a known-good four-pair cable and port.
+The WebUSB attachment message reports USB speed separately.
+After a cable pull and reconnect, rerun `dhcp`: the previous lease is no
+longer valid. After a fatal USB transfer failure, reboot the browser guest.
+For physical before/after measurements, compare idle browser CPU with
+a server waiting for traffic, peer-measured RTT and TCP throughput, and
+the change in USB transfers per transmitted frame. `httpcheck` tests
+connectivity, not throughput.
+
 ### Native Windows ARM64
 
 On Windows 11 ARM64, run from PowerShell with Clang and LLVM tools on

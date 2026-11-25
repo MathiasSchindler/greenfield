@@ -7,6 +7,8 @@
 #include "drivers/rtl8168.h"
 #ifdef EMU_RTL8153_NET
 #include "drivers/rtl815x.h"
+#include "drivers/xhci.h"
+#include "emu_xhci.h"
 #endif
 #ifdef UEFI_AMDVI
 #include "drivers/amdvi.h"
@@ -67,7 +69,7 @@ bool net_ready(void) {
 
 u32 net_irq(void) {
 #ifdef EMU_RTL8153_NET
-    return 0;
+    return rtl8153_net_generation() ? EMU_XHCI_IRQ : 0;
 #endif
 #ifdef UEFI_RTL8168_NET
     if (rtl_selected) return 0;
@@ -333,7 +335,11 @@ void net_distribute(usize budget) {
 }
 
 void net_interrupt_ack(void) {
+#ifdef EMU_RTL8153_NET
+    xhci_rtl8153_ack();
+#else
     virtio_net_ack();
+#endif
     net_irqs++;
     out8(0xa0, 0x20);
     out8(0x20, 0x20);
@@ -403,6 +409,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             !user_range(&current->vm, arg, len, read)) break;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
+#ifdef EMU_RTL8153_NET
+        if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
+#endif
         if (read) {
             usize budget = 16;
             status = net_read(current, (u8 *)arg, len, &budget);
@@ -442,6 +451,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         }
         if (!valid) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
+#ifdef EMU_RTL8153_NET
+        if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
+#endif
         usize done = 0;
         usize budget = 16;
         i64 result = 0;
@@ -449,13 +461,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             BootNetFrame *p = &packet[done];
             if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget);
 #ifdef EMU_RTL8153_NET
-            else if (!p->tail_len) result = rtl8153_net_write(p->bytes, p->len);
-            else {
-                u8 joined[NET_FRAME_MAX];
-                net_copy(joined, p->bytes, p->len - p->tail_len);
-                net_copy(joined + p->len - p->tail_len, p->tail, p->tail_len);
-                result = rtl8153_net_write(joined, p->len);
-            }
+            else result = rtl8153_net_queue(p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
 #else
 #if defined(UEFI_RTL8168_NET)
             else if (rtl_selected)
@@ -481,6 +487,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             else traffic_record(traffic.tx, p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
             done++;
         }
+#ifdef EMU_RTL8153_NET
+        if (!read && !rtl8153_net_flush()) return BOOT_NOT_FOUND;
+#endif
         NIC(kick);
         return result < 0 && result != BOOT_NO_SPACE ? result : (i64)done;
     }
@@ -506,6 +515,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     }
     case BOOT_NET_STATS:
         if (!current->may_net || arg >= BOOT_NET_STAT_COUNT || len) break;
+#ifdef EMU_RTL8153_NET
+        if (arg == BOOT_NET_GIGABIT) return rtl8153_net_gigabit();
+#endif
         if (arg == BOOT_NET_TIMER_ARMS) return (i64)net_timer_arms;
         if (arg == BOOT_NET_IRQ_WAITS) return (i64)net_irq_waits;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;

@@ -20,16 +20,17 @@ export async function createEmulator(wasm, image, usb = false) {
     let status = state.more;
 
     return {
-        step(budget = 50000) {
+        step(budget = 50000, idleNs = 0xffffffff) {
             if (status !== state.more && status !== state.idle) throw new Error('Guest is not running');
-            try { status = core.step(budget); }
+            try { status = core.step(budget, idleNs); }
             catch (err) {
                 if (!diagnostic) throw err;
                 throw new Error(diagnostic, { cause: err });
             }
             if (status === state.error) throw Object.assign(new Error(diagnostic), { output });
             if (status === state.exit) output += serialDecoder.decode();
-            const result = { status, output, retired: core.retired() };
+            const result = { status, output, retired: core.retired(),
+                idleNs: status === state.idle ? core.idle_delay_ns() : 0 };
             output = '';
             return result;
         },
@@ -51,7 +52,7 @@ export async function createEmulator(wasm, image, usb = false) {
                 data: input ? null : view(core.usb_buffer(lane), size).slice() };
         },
         usbComplete({ lane = 0, result, size, data }) {
-            if ((lane !== 0 && lane !== 1) || (!lane && status !== state.usb) ||
+            if (!Number.isInteger(lane) || lane < 0 || lane > 2 || (!lane && status !== state.usb) ||
                 !Number.isInteger(size) || size < 0 || size > core.usb_size(lane) ||
                 ((core.usb_pipe(lane) & 0x80) ? (data?.byteLength ?? 0) !== size : !!data))
                 throw new Error('Invalid USB completion');

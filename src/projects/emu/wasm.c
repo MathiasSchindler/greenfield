@@ -7,6 +7,7 @@ static u8 ram[RAM_BYTES], image[IMAGE_BYTES], input[INPUT_BYTES];
 static X86 cpu;
 static Pc pc;
 static bool started, stopped, network;
+static u64 idle_until;
 
 __attribute__((import_module("host"), import_name("output")))
 void host_output(u32 offset, u32 size);
@@ -66,6 +67,9 @@ EXPORT(image_capacity) u32 image_capacity(void) { return IMAGE_BYTES; }
 EXPORT(input_offset) u32 input_offset(void) { return (u32)(usize)input; }
 EXPORT(input_capacity) u32 input_capacity(void) { return INPUT_BYTES; }
 EXPORT(retired) u64 retired(void) { return cpu.retired; }
+EXPORT(idle_delay_ns) u32 idle_delay_ns(void) {
+    return idle_until > cpu.ticks ? (u32)min_size(idle_until - cpu.ticks, 0xffffffffu) : 0;
+}
 
 EXPORT(boot) bool boot(u32 size, u32 usb) {
     if (started || !size || size > sizeof image) {
@@ -101,13 +105,18 @@ EXPORT(serial_input) bool serial_input(u32 size) {
     return true;
 }
 
-EXPORT(step) u32 step(u32 budget) {
+EXPORT(step) u32 step(u32 budget, u32 idle_ns) {
     if (!started || stopped || !budget || budget > MAX_SLICE) {
         report("invalid emulator state or slice budget");
         return WASM_ERROR;
     }
     u64 left = budget;
     if (usb_xhci_pending()) return WASM_USB;
+    if (idle_until) {
+        u64 advance = min_size(idle_ns, idle_delay_ns());
+        pc_advance(&pc, cpu.ticks + advance);
+        idle_until = 0;
+    }
     while (left) {
         u64 before = cpu.ticks;
         X86Stop state = x86_run(&cpu, left, 0);
@@ -125,7 +134,7 @@ EXPORT(step) u32 step(u32 budget) {
         } else if (state == X86_HALTED) {
             u64 wake = pc_irq_unmasked(&pc, IRQ_PIT) ? cpu.bus_deadline : USIZE_MAX;
             if (network && wake != USIZE_MAX && x86_irq_ready(&cpu)) {
-                if (wake > cpu.ticks) pc_advance(&pc, wake);
+                idle_until = wake;
                 return WASM_IDLE;
             }
             if (awaiting_input()) return WASM_INPUT;

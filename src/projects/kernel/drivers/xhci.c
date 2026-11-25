@@ -74,18 +74,24 @@ static bool bulk_failed;
 static u8 usb3_speed_id[256];
 #endif
 #ifdef EMU_RTL8153_NET
-static _Alignas(RTL815X_BULK_BYTES) u8 rx_buffer[RTL815X_BULK_BYTES];
-static u64 pending_rx;
-static int rx_size;
+enum { RX_COUNT = 2 };
+static _Alignas(RTL815X_BULK_BYTES) u8 rx_buffer[RX_COUNT][RTL815X_BULK_BYTES];
+static struct { u64 trb; int size; } receive[RX_COUNT];
+static u32 rx_head;
+static bool rx_interrupts;
 
 static bool consume_rx(Trb event) {
-    if (!pending_rx || (event.control >> 10 & 63) != TRANSFER_EVENT ||
-        (event.control >> 24) != rtl[1].slot || (event.control >> 16 & 31) != rtl[1].endpoint[1] ||
-        event.ptr != pending_rx) return false;
+    if ((event.control >> 10 & 63) != TRANSFER_EVENT ||
+        (event.control >> 24) != rtl[1].slot || (event.control >> 16 & 31) != rtl[1].endpoint[1]) return false;
     u32 code = event.status >> 24, rest = event.status & 0xffffffu;
-    rx_size = (code == 1 || code == 13) && rest <= sizeof rx_buffer ? (int)(sizeof rx_buffer - rest) : -1;
-    pending_rx = 0;
-    return true;
+    for (u32 i = 0; i < RX_COUNT; i++) {
+        if (!receive[i].trb || event.ptr != receive[i].trb) continue;
+        receive[i].size = (code == 1 || code == 13) && rest <= RTL815X_BULK_BYTES ?
+            (int)(RTL815X_BULK_BYTES - rest) : -1;
+        receive[i].trb = 0;
+        return true;
+    }
+    return false;
 }
 #endif
 
@@ -243,6 +249,9 @@ static bool next_event(Trb *event) {
 }
 
 static void acknowledge_events(bool enabled) {
+#ifdef EMU_RTL8153_NET
+    enabled |= rx_interrupts;
+#endif
     put(op, 4, 1 << 3);
     put(intr, IMAN, enabled ? 3 : 1);
     put64(intr, ERDP, (usize)&events[event_at] | 8);
@@ -392,6 +401,9 @@ bool xhci_rtl815x_control(u32 id, u8 type, u8 request, u16 value, u16 index, voi
         Trb event;
         if (!next_event(&event)) { cpu_relax(); continue; }
         acknowledge_events(false);
+#ifdef EMU_RTL8153_NET
+        if (consume_rx(event)) continue;
+#endif
         if ((event.control >> 10 & 63) != TRANSFER_EVENT ||
             (event.control >> 24) != id || (event.control >> 16 & 31) != 1) continue;
         u32 code = event.status >> 24;
@@ -436,23 +448,41 @@ int xhci_rtl815x_receive(u32 id, const u8 **data, u64 timeout) {
 }
 
 #ifdef EMU_RTL8153_NET
-bool xhci_rtl8153_rx_start(u32 id) {
-    if (!id || id != rtl[1].slot || pending_rx) return false;
-    rx_size = 0;
-    pending_rx = (usize)push(&rtl[1].rings[1], (usize)rx_buffer, sizeof rx_buffer, NORMAL << 10 | IOC | ISP);
+static void arm_rx(u32 id, u32 index) {
+    receive[index].trb = (usize)push(&rtl[1].rings[1], (usize)rx_buffer[index],
+                                    RTL815X_BULK_BYTES, NORMAL << 10 | IOC | ISP);
     put(bells, id * 4, rtl[1].endpoint[1]);
+}
+
+bool xhci_rtl8153_rx_start(u32 id) {
+    if (!id || id != rtl[1].slot || rx_interrupts) return false;
+    rx_interrupts = true;
+    acknowledge_events(true);
+    put(op, 0, 5);
+    for (u32 i = 0; i < RX_COUNT; i++) arm_rx(id, i);
     return true;
 }
 
 int xhci_rtl8153_rx_poll(const u8 **buffer) {
     Trb event;
-    while (pending_rx && next_event(&event)) {
+    for (u32 n = 0; n < RING_SIZE && next_event(&event); n++) {
         acknowledge_events(false);
         (void)consume_rx(event);
     }
-    if (pending_rx) return -2;
-    *buffer = rx_buffer;
-    return rx_size;
+    if (receive[rx_head].trb) return -2;
+    *buffer = rx_buffer[rx_head];
+    return receive[rx_head].size;
+}
+
+bool xhci_rtl8153_rx_release(u32 id) {
+    if (!id || id != rtl[1].slot || !rx_interrupts || receive[rx_head].trb) return false;
+    arm_rx(id, rx_head);
+    rx_head = (rx_head + 1) % RX_COUNT;
+    return true;
+}
+
+void xhci_rtl8153_ack(void) {
+    if (rx_interrupts) put(intr, IMAN, 3);
 }
 #endif
 
@@ -779,7 +809,8 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
             return "invalid Realtek USB ring or control DMA buffer layout";
 #endif
 #ifdef EMU_RTL8153_NET
-    if (!dma_buffer(rx_buffer, sizeof rx_buffer, RTL815X_BULK_BYTES)) return "invalid RTL8153 RX DMA buffer";
+    for (u32 i = 0; i < RX_COUNT; i++)
+        if (!dma_buffer(rx_buffer[i], sizeof rx_buffer[i], RTL815X_BULK_BYTES)) return "invalid RTL8153 RX DMA buffer";
 #endif
     for (u32 i = 0; i < slots; i++)
         if (!dma_buffer(devices[i].control, sizeof devices[i].control, 64) ||
@@ -845,12 +876,15 @@ static const char *start(const PciDevice *info, volatile void *bar, usize size,
     aperture = size;
     u16 original = (u16)pci_read32(info, 4);
     u16 command = (u16)((original & ~4u) | 0x402u);
+#ifdef EMU_RTL8153_NET
+    command &= (u16)~0x400u;
+#endif
     bool owned = false;
     if (!(original & 2)) pci_write16(info, 4, (u16)(original | 2u));
     const char *failure = start_keyboard(info, command, &owned, apic_id, vector, serial_only);
     if (owned) {
         controller = info;
-        stopped_command = command;
+        stopped_command = (u16)(command | 0x400u);
         if (failure
 #ifndef EMU_RTL8153_NET
             || serial_only
@@ -874,6 +908,9 @@ const char *xhci_emu_test(const PciDevice *info, volatile void *bar, usize size)
 void xhci_keyboard_stop(void) {
     if (!controller) return;
     ready = false;
+#ifdef EMU_RTL8153_NET
+    rx_interrupts = false;
+#endif
     put(op, 0, 0);
     put(intr, IMAN, 1);
     pci_write16(controller, 4, stopped_command);

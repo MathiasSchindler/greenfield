@@ -43,14 +43,29 @@ BOOT_MAIN void _start(const BootArgs *args) {
         {BOOT_NET_TX_FULL, "TX queue full: "}, {BOOT_NET_TX_RESETS, "TX resets: "},
         {BOOT_NET_TX_COMPLETED, "TX completions: "}, {BOOT_NET_RX_ACCEPTED, "RX frames: "},
         {BOOT_NET_RX_REJECTED, "RX rejected descriptors: "}, {BOOT_NET_RX_RING_FAULTS, "RX ring faults: "},
+        {BOOT_NET_USB_TX_TRANSFERS, "USB TX transfers: "}, {BOOT_NET_USB_RX_TRANSFERS, "USB RX transfers: "},
+        {BOOT_NET_LINK_MBPS, "link speed (Mb/s): "}, {BOOT_NET_LINK_CHANGES, "link changes: "},
     };
-    usize count = info.driver == BOOT_PCI_RTL8168 ? sizeof counters / sizeof *counters : 4;
+    usize count = info.driver == BOOT_PCI_RTL8153 ? sizeof counters / sizeof *counters :
+        info.driver == BOOT_PCI_RTL8168 ? 8 : 4;
     for (usize i = 0; i < count; i++) {
         i64 value = boot_call(BOOT_NET_STATS, counters[i].key, 0);
         if (value < 0) { BOOT_WARN("netinfo: cannot read network counters\n"); boot_exit(1); }
         command_write(counters[i].label, command_length(counters[i].label));
         command_decimal((u64)value);
         COMMAND_TEXT("\n");
+    }
+    if (info.driver == BOOT_PCI_RTL8153 && info.state != BOOT_NET_INACTIVE) {
+        i64 gigabit = boot_call(BOOT_NET_STATS, BOOT_NET_GIGABIT, 0);
+        if (gigabit < 0) { BOOT_WARN("netinfo: cannot read gigabit negotiation status\n"); boot_exit(1); }
+        COMMAND_TEXT("gigabit full duplex advertised locally: ");
+        if (gigabit & BOOT_NET_GIGABIT_LOCAL) COMMAND_TEXT("yes\n");
+        else COMMAND_TEXT("no\n");
+        COMMAND_TEXT("gigabit full duplex advertised by peer: ");
+        if (!(gigabit & BOOT_NET_GIGABIT_PEER_VALID)) COMMAND_TEXT("unknown (negotiation incomplete or link down)\n");
+        else if (gigabit & BOOT_NET_GIGABIT_PEER) COMMAND_TEXT("yes\n");
+        else COMMAND_TEXT("no\n");
+        if (gigabit & BOOT_NET_GIGABIT_FAULT) COMMAND_TEXT("gigabit master/slave configuration fault\n");
     }
     boot_exit(0);
 }

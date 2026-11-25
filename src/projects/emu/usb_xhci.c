@@ -1,5 +1,6 @@
 #include "usb_xhci.h"
 #include "emu_xhci.h"
+#include "pc.h"
 
 enum {
     OP = 0x20, PORT = OP + 0x400, RT = 0x800, DB = 0x1000,
@@ -8,7 +9,7 @@ enum {
     ENABLE_SLOT = 9, DISABLE_SLOT = 10, ADDRESS_DEVICE = 11, CONFIGURE_EP = 12,
     TRANSFER = 32, COMMAND = 33,
     SUCCESS = 1, USB_ERROR = 4, TRB_ERROR = 5, STALL = 6, SHORT = 13,
-    CONTROL = 1, BULK = 2, MAX_TRANSFER = 16 * KiB,
+    CONTROL = 1, BULK = 2, MAX_TRANSFER = 16 * KiB, LANES = 3, IMAN = RT + 0x20,
 };
 
 typedef struct Ring { u64 next; bool cycle; } Ring;
@@ -17,13 +18,20 @@ typedef struct Request { u64 setup, addr, event; u32 endpoint, size, kind; bool 
 static struct {
     X86 *cpu;
     Ring commands, ep[32];
-    Request request[2];
+    Request request[LANES];
     u32 regs[DB / 4], event_count, event_next;
     u64 events;
     u16 pci_command;
-    bool slot, port_enabled, event_cycle, superspeed, background_rx;
-    u8 payload[2][MAX_TRANSFER];
+    bool slot, port_enabled, event_cycle, superspeed, background_rx, irq_pending;
+    u8 payload[LANES][MAX_TRANSFER];
 } xhci;
+
+static void irq_update(void) {
+    if (xhci.background_rx)
+        pc_irq_line(xhci.cpu->bus, EMU_XHCI_IRQ,
+                    xhci.irq_pending && !(xhci.pci_command & 0x400) &&
+                    (xhci.regs[IMAN / 4] & 2) && (xhci.regs[OP / 4] & 4));
+}
 
 static const u8 *dma(u64 addr, usize size) {
     X86 *x = xhci.cpu;
@@ -153,7 +161,9 @@ static bool transfer(u32 ep) {
         request.addr = trb.ptr;
     }
     const u8 *buffer = dma(request.addr, request.size);
-    u32 lane = xhci.background_rx && request.kind == BULK && request.in;
+    u32 lane = 0;
+    if (xhci.background_rx && request.kind == BULK && request.in)
+        lane = xhci.request[1].kind ? 2 : 1;
     if (xhci.request[lane].kind || request.size > MAX_TRANSFER || !buffer) return false;
     if (!request.in && request.size) memcpy(xhci.payload[lane], buffer, request.size);
     xhci.request[lane] = request;
@@ -171,6 +181,8 @@ static void reset(void) {
     xhci.event_cycle = true;
     xhci.slot = false;
     xhci.port_enabled = xhci.superspeed;
+    xhci.irq_pending = false;
+    irq_update();
 }
 
 static bool mmio(void *bus, u32 offset, u32 width, bool write, u64 *value) {
@@ -186,11 +198,18 @@ static bool mmio(void *bus, u32 offset, u32 width, bool write, u64 *value) {
     if (write) {
         if (offset < OP) return false;
         if (offset == OP && (*value & 2)) { reset(); return true; }
+        if (offset == IMAN) {
+            if (*value & 1) xhci.irq_pending = false;
+            xhci.regs[IMAN / 4] = (u32)*value & 2;
+            irq_update();
+            return true;
+        }
         if (offset == (xhci.superspeed ? PORT + 16 : PORT)) {
             if (*value & 16) xhci.port_enabled = true;
             return true;
         }
         xhci.regs[offset / 4] = (u32)*value;
+        if (offset == OP) irq_update();
         if (offset == CRCR + 4) {
             u64 crcr = reg64(CRCR);
             xhci.commands = (Ring){crcr & ~63ull, (crcr & 1) != 0};
@@ -211,6 +230,7 @@ static bool mmio(void *bus, u32 offset, u32 width, bool write, u64 *value) {
     case 0x58: *value = 0x102; break;
     case OP + 4: *value = !(xhci.regs[OP / 4] & 1); break;
     case OP + 8: *value = 1; break;
+    case IMAN: *value = xhci.regs[IMAN / 4] | xhci.irq_pending; break;
     case PORT: *value = 1u << 9 | (xhci.superspeed ? 0 : 1u | 3u << 10 | (xhci.port_enabled ? 2u : 0u)); break;
     case PORT + 16: *value = xhci.superspeed ? 3u | 1u << 9 | 4u << 10 : 0; break;
     default: *value = xhci.regs[offset / 4]; break;
@@ -237,11 +257,15 @@ bool usb_xhci_pci(u32 addr, u32 byte, u32 width, bool write, u32 *value) {
     switch (addr & 0xfc) {
     case 0: data = EMU_XHCI_PCI_ID; break;
     case 4:
-        if (write) xhci.pci_command = (u16)((xhci.pci_command & ~(mask << shift)) | ((*value & mask) << shift));
+        if (write) {
+            xhci.pci_command = (u16)((xhci.pci_command & ~(mask << shift)) | ((*value & mask) << shift));
+            irq_update();
+        }
         data = xhci.pci_command;
         break;
     case 8: data = 0x0c033000; break;
     case 0x10: data = EMU_XHCI_BAR; break;
+    case 0x3c: data = xhci.background_rx ? 0x100 | EMU_XHCI_IRQ : 0; break;
     default: break;
     }
     if (!write) *value = (data >> shift) & mask;
@@ -249,25 +273,34 @@ bool usb_xhci_pci(u32 addr, u32 byte, u32 width, bool write, u32 *value) {
 }
 
 bool usb_xhci_pending(void) {
-    return xhci.request[0].kind || (xhci.request[1].kind && !xhci.request[1].posted);
+    if (xhci.request[0].kind) return true;
+    for (u32 lane = 1; lane < LANES; lane++)
+        if (xhci.request[lane].kind && !xhci.request[lane].posted) return true;
+    return false;
 }
 
 #define EXPORT(name) __attribute__((export_name(#name)))
-EXPORT(usb_lane) u32 usb_lane(void) { return xhci.request[0].kind ? 0 : 1; }
-EXPORT(usb_kind) u32 usb_kind(u32 lane) { return xhci.request[lane].kind; }
-EXPORT(usb_setup) u64 usb_setup(u32 lane) { return xhci.request[lane].setup; }
-EXPORT(usb_pipe) u32 usb_pipe(u32 lane) { return xhci.request[lane].endpoint >> 1 | (xhci.request[lane].in ? 0x80u : 0); }
-EXPORT(usb_size) u32 usb_size(u32 lane) { return xhci.request[lane].size; }
-EXPORT(usb_buffer) u32 usb_buffer(u32 lane) { return (u32)(usize)xhci.payload[lane]; }
+EXPORT(usb_lane) u32 usb_lane(void) {
+    for (u32 lane = 0; lane < LANES; lane++)
+        if (xhci.request[lane].kind && !xhci.request[lane].posted) return lane;
+    return LANES;
+}
+EXPORT(usb_kind) u32 usb_kind(u32 lane) { return lane < LANES ? xhci.request[lane].kind : 0; }
+EXPORT(usb_setup) u64 usb_setup(u32 lane) { return lane < LANES ? xhci.request[lane].setup : 0; }
+EXPORT(usb_pipe) u32 usb_pipe(u32 lane) {
+    return lane < LANES ? xhci.request[lane].endpoint >> 1 | (xhci.request[lane].in ? 0x80u : 0) : 0;
+}
+EXPORT(usb_size) u32 usb_size(u32 lane) { return lane < LANES ? xhci.request[lane].size : 0; }
+EXPORT(usb_buffer) u32 usb_buffer(u32 lane) { return lane < LANES ? (u32)(usize)xhci.payload[lane] : 0; }
 EXPORT(usb_posted) bool usb_posted(u32 lane) {
-    if (lane > 1 || !xhci.request[lane].kind || xhci.request[lane].posted) return false;
+    if (lane >= LANES || !xhci.request[lane].kind || xhci.request[lane].posted) return false;
     xhci.request[lane].posted = true;
-    if (lane) x86_set_bus_deadline(xhci.cpu, xhci.cpu->bus_deadline);
+    if (lane && !usb_xhci_pending()) x86_set_bus_deadline(xhci.cpu, xhci.cpu->bus_deadline);
     return true;
 }
 
 EXPORT(usb_complete) bool usb_complete(u32 lane, u32 result, u32 size) {
-    if (lane > 1) return false;
+    if (lane >= LANES) return false;
     Request request = xhci.request[lane];
     if (!request.kind || !request.posted || result > 2 || size > request.size || (result && size)) return false;
     u32 code = result == 1 ? STALL : result == 2 ? USB_ERROR : SUCCESS;
@@ -276,6 +309,10 @@ EXPORT(usb_complete) bool usb_complete(u32 lane, u32 result, u32 size) {
     if (xhci.regs[OP / 4] & 1) {
         if (!result && request.in && size && !x86_dma_write(xhci.cpu, request.addr, xhci.payload[lane], size)) return false;
         if (!event(request.event, code, request.size - size, TRANSFER, request.endpoint, 1)) return false;
+        if (lane) {
+            xhci.irq_pending = true;
+            irq_update();
+        }
     }
     xhci.request[lane] = (Request){0};
     if (!usb_xhci_pending()) x86_set_bus_deadline(xhci.cpu, xhci.cpu->bus_deadline);

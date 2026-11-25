@@ -1,5 +1,12 @@
 #include "rtl815x.h"
 
+enum {
+    MII_BMCR = 0xa400, MII_ADVERTISE = 0xa408, MII_CTRL1000 = 0xa412,
+    BMCR_LOOPBACK = 0x4000, BMCR_AUTONEG = 0x1000, BMCR_POWERDOWN = 0x0800,
+    BMCR_ISOLATE = 0x0400, BMCR_RESTART = 0x0200,
+    ADVERTISE_10_100 = 0x01e1, ADVERTISE_1000_HALF = 0x0100, ADVERTISE_1000_FULL = 0x0200,
+};
+
 const char *rtl8153_start(u32 slot, u16 xid) {
     enum {
         PLA_BOOT = 0xe004, USB_U2P3 = 0xb460, USB_POWER = 0xd80a, USB_STATUS = 0xd81a,
@@ -40,5 +47,10 @@ const char *rtl8153_start(u32 slot, u16 xid) {
                        (RTL815X_BULK_BYTES - 1518 - 24) / (b ? 8u : 4u)) ||
         (b && !rtl815x_write(slot, RTL815X_USB, USB_RX_AGG_TIMER, 2, 250000 / 8)))
         return "RTL8153 FIFO setup failed";
+    if (!rtl815x_phy_change(slot, MII_ADVERTISE, 0x001f, ADVERTISE_10_100) ||
+        !rtl815x_phy_change(slot, MII_CTRL1000, ADVERTISE_1000_HALF, ADVERTISE_1000_FULL) ||
+        !rtl815x_phy_change(slot, MII_BMCR, BMCR_LOOPBACK | BMCR_POWERDOWN | BMCR_ISOLATE,
+                            BMCR_AUTONEG | BMCR_RESTART))
+        return "RTL8153 could not advertise gigabit and restart autonegotiation";
     return 0;
 }

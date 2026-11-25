@@ -6,6 +6,7 @@ let pendingOutput = '';
 let timer;
 let network;
 let deadline;
+let idleSince;
 
 function schedule(delay = 0) {
     if (timer !== undefined) return;
@@ -16,7 +17,10 @@ function runSlice() {
     try {
         if (network && performance.now() >= deadline) throw new Error('Guest command or boot exceeded 30 seconds');
         if (!slices--) throw new Error('Guest exceeded its instruction budget without pausing');
-        const { status, output } = machine.step();
+        const now = performance.now();
+        const elapsed = idleSince === undefined ? 0 : Math.min(0xffffffff, Math.floor((now - idleSince) * 1e6));
+        idleSince = undefined;
+        const { status, output, idleNs } = machine.step(50000, elapsed);
         pendingOutput += output;
         if (status === state.more) {
             if (pendingOutput.length >= 1024) flush();
@@ -25,7 +29,8 @@ function runSlice() {
             if (pendingOutput) flush();
             slices = network ? 2000 : 240;
             if (network) deadline = performance.now() + 30000;
-            schedule(1);
+            idleSince = performance.now();
+            schedule(Math.ceil(idleNs / 1e6));
         } else if (status === state.usb) {
             flush();
             const request = machine.usbRequest();
@@ -67,6 +72,10 @@ self.onmessage = async ({ data }) => {
             machine.usbComplete(data.usbComplete);
             if (!data.usbComplete.lane) {
                 if (network) slices = 2000;
+                schedule();
+            } else if (idleSince !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
                 schedule();
             }
             return;

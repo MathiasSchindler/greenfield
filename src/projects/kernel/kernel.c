@@ -1086,7 +1086,9 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         u32 state = BOOT_NET_ABSENT, driver = BOOT_PCI_UNCLAIMED;
 #ifdef EMU_RTL8153_NET
         if (rtl8153_net_generation()) {
-            *(BootNetInfo *)arg = net_info(net_link() ? BOOT_NET_UP : BOOT_NET_INACTIVE, BOOT_PCI_RTL8153);
+            bool active = rtl8153_net_refresh();
+            *(BootNetInfo *)arg = net_info(!active ? BOOT_NET_INACTIVE : net_link() ? BOOT_NET_UP : BOOT_NET_DOWN,
+                                          BOOT_PCI_RTL8153);
             frame->rax = 0;
             return frame;
         }

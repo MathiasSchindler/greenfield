@@ -21,6 +21,8 @@ const char *rtl815x_pair_test(u32 slot_8152, u32 slot_8153);
 const char *rtl8153_net_start(u32 slot);
 bool rtl8153_net_open(u8 *mac);
 bool rtl8153_net_link(void);
+bool rtl8153_net_refresh(void);
+i64 rtl8153_net_gigabit(void);
 bool rtl8153_net_service(u64 now);
 bool rtl8153_net_rx_ready(void);
 bool rtl8153_net_tx_ready(void);
@@ -31,6 +33,8 @@ i64 rtl8153_net_rx_peek(u8 **frame);
 void rtl8153_net_rx_release(void);
 void rtl8153_net_kick(void);
 i64 rtl8153_net_write(const u8 *frame, usize size);
+i64 rtl8153_net_queue(const u8 *head, usize size, const u8 *tail, usize tail_size);
+bool rtl8153_net_flush(void);
 #endif
 
 bool rtl815x_read(u32 slot, u16 bank, u16 reg, u32 width, u32 *value);
@@ -38,6 +42,7 @@ bool rtl815x_write(u32 slot, u16 bank, u16 reg, u32 width, u32 value);
 bool rtl815x_change(u32 slot, u16 bank, u16 reg, u32 width, u32 clear, u32 set);
 bool rtl815x_wait(u32 slot, u16 bank, u16 reg, u32 width, u32 mask, u32 expected, u64 timeout);
 bool rtl815x_phy_change(u32 slot, u16 reg, u32 clear, u32 set);
+bool rtl815x_phy_read(u32 slot, u16 reg, u32 *value);
 bool rtl815x_reset(u32 slot);
 bool rtl815x_leave_oob(u32 slot);
 

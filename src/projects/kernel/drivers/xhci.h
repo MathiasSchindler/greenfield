@@ -18,6 +18,8 @@ const char *xhci_emu_test(const PciDevice *dev, volatile void *bar, usize size);
 #ifdef EMU_RTL8153_NET
 bool xhci_rtl8153_rx_start(u32 slot);
 int xhci_rtl8153_rx_poll(const u8 **buffer);
+bool xhci_rtl8153_rx_release(u32 slot);
+void xhci_rtl8153_ack(void);
 #endif
 
 #ifdef UEFI_RTL815X_TEST

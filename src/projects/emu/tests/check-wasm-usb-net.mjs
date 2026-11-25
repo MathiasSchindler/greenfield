@@ -21,9 +21,14 @@ const descriptors = new Map([
 const registers = [Buffer.alloc(65536), Buffer.alloc(65536)];
 registers[1].set(mac, 0xc000);
 registers[1].writeUInt16LE(0x5c20, 0xe612);
-for (const offset of [0xe004, 0xe84f, 0xe908]) registers[1][offset] = 2;
+for (const offset of [0xe004, 0xe84f]) registers[1][offset] = 2;
+registers[1][0xe908] = 0x0b; // Boot with a 100 Mb/s link and gigabit advertising off.
+registers[1].writeUInt16LE(0x0c00, 0xb400);
+registers[1].writeUInt16LE(0x0100, 0xb412);
 const received = bytes => ({ status: 'ok', data: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
-let waiting = null, offer = 0, ack = 0, arp = 0, echoes = 0;
+const waiting = [];
+let offer = 0, ack = 0, arp = 0, echoes = 0, maxReads = 0, maxFrames = 0, irqWake = false;
+let negotiations = 0;
 const queue = [];
 function enqueue(frame) {
     frame = frame.subarray(4); // network-wire returns a QEMU length prefix.
@@ -35,9 +40,7 @@ function enqueue(frame) {
     sendPending();
 }
 function sendPending() {
-    if (!waiting || !queue.length) return;
-    waiting(received(queue.shift()));
-    waiting = null;
+    while (waiting.length && queue.length) waiting.shift()(received(queue.shift()));
 }
 
 function clientPacket(port, seq, ack, flags, data) {
@@ -144,36 +147,55 @@ const adapter = {
             const reg = registers[setup.index >> 8];
             for (let i = 0; i < 4; i++) if (setup.index & (1 << i)) reg[setup.value + i] = data[i];
             if (setup.value === 0xe810) reg[0xe813] &= ~0x10;
+            if (setup.index >> 8 === 1 && setup.value === 0xb400 && (reg.readUInt16LE(0xb400) & 0x0200)) {
+                assert.equal(reg.readUInt16LE(0xb412) & 0x0300, 0x0200);
+                assert.equal(reg.readUInt16LE(0xb408) & 0x01ff, 0x01e1);
+                assert.equal(reg.readUInt16LE(0xb400) & 0x5e00, 0x1200);
+                reg.writeUInt16LE(0x1000, 0xb400);
+                reg.writeUInt16LE(0x0024, 0xb402);
+                reg.writeUInt16LE(0x0800, 0xb414);
+                reg[0xe908] = 0x13;
+                negotiations++;
+            }
             return { status: 'ok', bytesWritten: data.length };
         },
         async transferOut(endpoint, data) {
             assert.equal(endpoint, 2);
             assert.equal(registers[1][0xe813] & 12, 12);
-            answer(Buffer.from(data.subarray(8)));
+            let frames = 0;
+            for (let offset = 0; offset < data.length;) {
+                const bytes = data[offset] | data[offset + 1] << 8;
+                assert(bytes >= 60 && bytes <= 1514 && offset + 8 + bytes <= data.length);
+                assert.equal(data[offset + 3], 0xc0);
+                answer(Buffer.from(data.subarray(offset + 8, offset + 8 + bytes)));
+                offset = (offset + 8 + bytes + 3) & ~3;
+                frames++;
+            }
+            maxFrames = Math.max(maxFrames, frames);
             return { status: 'ok', bytesWritten: data.length };
         },
         async transferIn(endpoint) {
             assert.equal(endpoint, 1);
-            assert.equal(waiting, null);
-            return new Promise(resolve => { waiting = resolve; sendPending(); });
+            return new Promise(resolve => {
+                waiting.push(resolve);
+                maxReads = Math.max(maxReads, waiting.length);
+                assert(waiting.length <= 2);
+                sendPending();
+            });
         },
     },
 };
 const guest = await createEmulator(wasm, image, 3);
 let serial = '', pending, backgroundError;
 async function untilStop() {
+    let advance;
     for (let i = 0; i < 5000; i++) {
         if (backgroundError) throw backgroundError;
         let step;
-        try { step = guest.step(); }
+        try { step = guest.step(50000, advance); }
         catch (error) { throw new Error(`${error.message}\n${serial}${error.output ?? ''}`, { cause: error }); }
         serial += step.output;
-        if (!startedHttp && serial.includes('httpcheck: listening on port 8080 for one request')) {
-            startedHttp = true;
-            const request = Buffer.from([0, 1, 8, 0, 6, 4, 0, 1,
-                ...peer, ...host, ...Buffer.alloc(6), ...lease]);
-            enqueue(ethernetFrame(broadcast, peer, 0x806, request));
-        }
+        advance = undefined;
         if (step.status === state.usb) {
             const request = guest.usbRequest();
             const transfer = usbTransfer(adapter, request).then(completion => guest.usbComplete({ ...completion, lane: request.lane }));
@@ -181,6 +203,15 @@ async function untilStop() {
             else await transfer;
             await Promise.resolve();
         } else if (step.status === state.idle) {
+            if (!startedHttp && serial.includes('httpcheck: listening on port 8080 for one request')) {
+                startedHttp = true;
+                assert(step.idleNs > 1000000, 'idle wait should not be a 1 ms polling tick');
+                const request = Buffer.from([0, 1, 8, 0, 6, 4, 0, 1,
+                    ...peer, ...host, ...Buffer.alloc(6), ...lease]);
+                enqueue(ethernetFrame(broadcast, peer, 0x806, request));
+                advance = 0; // Wake from USB, before any guest timer has fired.
+                irqWake = true;
+            }
             await new Promise(resolve => setImmediate(resolve));
         } else if (step.status !== state.more) return step.status;
     }
@@ -188,6 +219,7 @@ async function untilStop() {
 }
 assert.equal(await untilStop(), state.input);
 assert.match(serial, /USB RTL8153 ready; run dhcp/);
+assert.equal(negotiations, 1, 'expected explicit gigabit advertisement and one restart despite existing carrier');
 guest.send('dhcp\n');
 assert.equal(await untilStop(), state.input);
 assert.match(serial, /address 192\.0\.2\.8 mask 255\.255\.255\.0 gateway 192\.0\.2\.2/);
@@ -202,9 +234,31 @@ assert(httpArp && httpClosed && idleConnected, 'expected an acknowledged HTTP cl
 assert.doesNotMatch(serial, /fatal: httpcheck|exit status 1/);
 assert.equal(httpResponse, 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n' +
     'Content-Length: 17\r\nConnection: close\r\n\r\ngreenfield guest\n');
+guest.send('netinfo\n');
+assert.equal(await untilStop(), state.input);
+assert.match(serial, /link speed \(Mb\/s\): 1000/);
+assert.match(serial, /gigabit full duplex advertised locally: yes\r?\ngigabit full duplex advertised by peer: yes/);
+assert.match(serial, /interrupts: [1-9][0-9]*/);
+assert(irqWake && maxReads === 2, 'expected completion-driven RX and two pending reads');
+assert(maxFrames > 1, 'expected multiple frames packed into one USB bulk OUT');
+const txTransfers = Number(/USB TX transfers: (\d+)/.exec(serial)?.[1]);
+const txFrames = Number(/TX completions: (\d+)/.exec(serial)?.[1]);
+assert(txTransfers < txFrames);
+registers[1][0xe908] = 0;
+guest.send('netinfo\n');
+assert.equal(await untilStop(), state.input);
+assert.match(serial, /link: down[\s\S]*IPv4: not configured[\s\S]*link changes: 1/);
+assert.match(serial, /gigabit full duplex advertised by peer: unknown/);
+registers[1][0xe908] = 0x0b;
+registers[1].writeUInt16LE(0, 0xb414);
+guest.send('netinfo\n');
+assert.equal(await untilStop(), state.input);
+assert.match(serial, /link: up[\s\S]*IPv4: not configured[\s\S]*link speed \(Mb\/s\): 100[\s\S]*link changes: 2/);
+assert.match(serial, /gigabit full duplex advertised by peer: no/);
 if (backgroundError) throw backgroundError;
 assert(pending, 'expected a persistent bulk IN');
 guest.send('exit\n');
 assert.equal(await untilStop(), state.exit);
 assert.match(serial, /all allocated pages reclaimed/);
 console.log('PASS: RTL8153 guest DHCP and ping, and inbound ARP/TCP/HTTP from a simulated LAN client');
+console.log(`PASS: early USB interrupt wake, two pending reads, ${txFrames} frames in ${txTransfers} USB writes, and link down/up`);

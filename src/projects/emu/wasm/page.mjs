@@ -159,7 +159,7 @@ async function attach(product) {
     usbStatus.textContent = `Select the RTL${product.toString(16)} for Greenfield.`;
     try {
         attached = await openRealtek(navigator.usb, product);
-        usbStatus.textContent = `${attached.model} attached. See the serial output for the result.`;
+        usbStatus.textContent = `${attached.model} attached (USB ${attached.superspeed ? 'SuperSpeed' : 'High Speed'}). See the serial output for the result.`;
         startBoot(attached);
     } catch (error) {
         usbStatus.textContent = `Could not attach adapter: ${error.message}`;
