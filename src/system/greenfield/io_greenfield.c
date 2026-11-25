@@ -8,6 +8,10 @@ typedef struct Pending {
     IoOp *op;
     bool ready, cancelled;
     u64 loaned, prefix_sent;
+#ifdef GREENFIELD_TCP_DIRECT_RX
+    usize direct_rx;
+    bool read_posted;
+#endif
 } Pending;
 
 struct Io {
@@ -246,7 +250,28 @@ u32 io_wait_until(Io *io, IoOp **done, u32 max, u64 deadline) {
     if (!max) return 0;
     u32 count = 0, slots = io->depth + 1;
     for (;;) {
+#ifdef GREENFIELD_TCP_DIRECT_RX
+        for (u32 i = 0; i < io->depth; i++) {
+            Pending *p = &io->slots[i];
+            if (p->op && !p->ready && p->op->kind == IO_RECV)
+                p->read_posted = tcp_post_read(p->op->handle, p->op->buf, p->op->len, &p->direct_rx);
+        }
+#endif
         tcp_pump();
+#ifdef GREENFIELD_TCP_DIRECT_RX
+        for (u32 i = 0; i < io->depth; i++) {
+            Pending *p = &io->slots[i];
+            if (!p->read_posted) continue;
+            tcp_end_read(p->op->handle);
+            p->read_posted = false;
+            if (!p->direct_rx) continue;
+            p->op->result = p->direct_rx;
+            p->ready = true;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+            p->op->os[0] = time_ns();
+#endif
+        }
+#endif
         for (u32 n = 0; n < slots && count < max; n++) {
             u32 i = (io->cursor + n) % slots;
             Pending *p = &io->slots[i];

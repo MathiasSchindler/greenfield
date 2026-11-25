@@ -52,6 +52,7 @@ void docs_platform_probe_header(Out *out, u64 handle, u32 id, u64 received_at, u
     u64 delivered, readable;
     if (!tcp_probe_rx(handle, &delivered, &readable) || readable > received_at ||
         received_at > dispatched_at) return;
+    tcp_probe_tx(handle);
     out_text(out, "X-Greenfield-Timing: ");
     out_u64(out, id);
     const u64 elapsed[] = {readable - delivered, received_at - readable,
@@ -89,6 +90,8 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         latency_bins(out, &dispatch_latency);
         out_text(out, "],\"tx_deferral_to_progress\":[");
         latency_bins(out, &tcp_tx_wait_latency);
+        out_text(out, "],\"probe_rx_to_tx_enqueue\":[");
+        latency_bins(out, &tcp_probe_device_latency);
         out_text(out, "]}\n");
         return true;
     }
@@ -122,6 +125,7 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         METRIC(queue_frames, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_QUEUE_FRAMES, 0));
         METRIC(rx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_RX_KICKS, 0));
         METRIC(tx_kicks, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_TX_KICKS, 0));
+        METRIC(tx_loan_bytes, tcp.tx_loan_bytes);
     } else if (load) {
         out_text(out, "{\"bad_checksums\":");
         out_u64(out, tcp.bad_checksums);
@@ -129,6 +133,7 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         METRIC(connection_full, tcp.connection_full);
         METRIC(payload_full, tcp.payload_full);
         METRIC(tx_deferrals, tcp.tx_deferrals);
+        METRIC(direct_rx_bytes, tcp.direct_rx_bytes);
         METRIC(older_acks, tcp.older_acks);
         METRIC(reclaimed_closes, tcp.reclaimed_closes);
         METRIC(close_reserve_bytes, tcp.close_reserve_bytes);

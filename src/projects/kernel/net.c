@@ -23,7 +23,7 @@ typedef struct QueuedFrame {
     u8 loan;
 #endif
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-    u64 delivered_ns;
+    u64 delivered_ns, observed_ns;
 #endif
     u8 bytes[NET_FRAME_MAX];
 } QueuedFrame;
@@ -312,9 +312,9 @@ bool net_owner_ready(const Space *space) {
 }
 
 static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool stop_on_delivery,
-                    u64 *delivery) {
+                    BootNetFrame *timing) {
 #ifndef GREENFIELD_DOCS_BENCH_TRACE
-    (void)delivery;
+    (void)timing;
 #endif
     if (out) for (usize i = 0; i < NET_ENDPOINTS; i++) {
         if (endpoints[i].owner != space || !endpoints[i].count) continue;
@@ -330,7 +330,10 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
 #endif
         if (frame->len > capacity) continue;
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-        if (delivery) *delivery = frame->delivered_ns;
+        if (timing) {
+            timing->delivered_ns = frame->delivered_ns;
+            timing->device_ns = frame->observed_ns;
+        }
 #endif
         return frame->len;
     }
@@ -344,6 +347,9 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
             return n;
         }
         (*budget)--;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+        u64 observed = clock_ns();
+#endif
         traffic_record(traffic.rx, p, (usize)n, 0, 0);
         u32 key = net_packet_key(p, (usize)n);
         bool arp_request = key == BOOT_NET_ENDPOINT(BOOT_NET_ARP, 0) && net_be16(p + 20) == 1;
@@ -371,7 +377,10 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
             if (owner == space && out && !direct && (usize)n <= capacity) {
                 net_copy(out, p, (usize)n);
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-                if (delivery) *delivery = clock_ns();
+                if (timing) {
+                    timing->delivered_ns = clock_ns();
+                    timing->device_ns = observed;
+                }
 #endif
                 direct = true;
             } else if (endpoints[i].count == ENDPOINT_DEPTH) endpoint_drops++;
@@ -391,6 +400,7 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
                 if (!released) net_copy(frame->bytes, p, (usize)n);
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
                 frame->delivered_ns = clock_ns();
+                frame->observed_ns = observed;
 #endif
                 delivered = true;
             }
@@ -573,6 +583,13 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
                 valid = false;
                 break;
             }
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+            if (packet[i].delivered_ns &&
+                !user_range(&current->vm, (usize)&packet[i].device_ns, sizeof packet[i].device_ns, true)) {
+                valid = false;
+                break;
+            }
+#endif
         }
         if (!valid) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
@@ -584,13 +601,16 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         i64 result = 0;
         while (done < count) {
             BootNetFrame *p = &packet[done];
-            if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget, false, &p->delivered_ns);
+            if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget, false, p);
 #ifdef EMU_RTL8153_NET
             else result = rtl8153_net_queue(p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
 #else
             else result = net_queue_packet(current, p);
 #endif
             if (result <= 0) break;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+            if (!read && p->delivered_ns) p->device_ns = clock_ns();
+#endif
             if (read) packet[done].len = (u32)result;
             else traffic_record(traffic.tx, p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
             done++;

@@ -30,7 +30,8 @@ typedef struct CloseBuffer {
 typedef struct Conn {
     Payload *payload;
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-    u64 probe_delivered, probe_readable;
+    u64 probe_delivered, probe_readable, probe_observed, probe_tx_at;
+    u32 probe_tx_seq;
     bool probe_read_drained;
 #endif
 #ifdef GREENFIELD_TCP_CLOSE_RESERVE
@@ -40,6 +41,10 @@ typedef struct Conn {
     u32 local, remote, window, snd, rcv, state, peer_mss, window_seq, window_ack;
     u32 max_window, path_mss;
     usize rx_head, rx_len, rx_ahead, tx_head, tx_len, sent, resend, cwnd, ssthresh;
+#ifdef GREENFIELD_TCP_DIRECT_RX
+    u8 *read_buf;
+    usize read_cap, *read_done;
+#endif
     const u8 *loan;
     usize loan_at, loan_len;
     u64 retry, linger, accept_deadline, measured_at, last_data_at, srtt, rttvar, rto;
@@ -61,6 +66,17 @@ static u32 connections_used, connections_peak;
 static u64 connection_full;
 static u64 fast_retransmits, timeout_retransmits, reordered_bytes;
 static u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
+static u64 tx_loan_bytes;
+#ifdef GREENFIELD_TCP_DIRECT_RX
+static u64 direct_rx_bytes;
+#endif
+#ifdef GREENFIELD_TCP_FAIR_TX
+enum { TX_TURN = 4 };
+static usize tx_turn;
+static bool tx_more;
+#else
+enum { TX_TURN = BOOT_NET_BATCH_MAX };
+#endif
 static u64 slow_ack_drained, slow_ack_cwnd, slow_ack_window, slow_ack_recovery;
 static u64 slow_ack_tx_busy, slow_ack_runnable;
 static u64 reclaimed_closes;
@@ -200,8 +216,9 @@ static void copy_owned_tx(u8 *dst, const Conn *c, usize offset, usize n) {
 }
 
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-BootNetLatency tcp_tx_wait_latency;
+BootNetLatency tcp_tx_wait_latency, tcp_probe_device_latency;
 static u64 tx_wait_at;
+static u64 probe_rx_at[BOOT_NET_BATCH_MAX];
 #endif
 
 static bool flush_packets(void) {
@@ -212,6 +229,10 @@ static bool flush_packets(void) {
     queued -= (usize)n;
     if (queued) tx_deferrals++;
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
+    for (usize i = 0; i < (usize)n; i++)
+        if (probe_rx_at[i] && outgoing[i].device_ns >= probe_rx_at[i])
+            boot_net_latency_record(&tcp_probe_device_latency, outgoing[i].device_ns - probe_rx_at[i]);
+    if (n && queued) memmove(probe_rx_at, probe_rx_at + (usize)n, queued * sizeof *probe_rx_at);
     if (n && tx_wait_at) {
         boot_net_latency_record(&tcp_tx_wait_latency, time_ns() - tx_wait_at);
         tx_wait_at = 0;
@@ -222,9 +243,18 @@ static bool flush_packets(void) {
     return queued == 0;
 }
 
-static bool segment(const Conn *c, u32 seq, u8 flags, usize offset, usize n) {
+static bool segment(Conn *c, u32 seq, u8 flags, usize offset, usize n) {
     if (queued == BOOT_NET_BATCH_MAX && !flush_packets()) return false;
     BootNetFrame *packet = &outgoing[queued];
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    probe_rx_at[queued] = 0;
+    packet->delivered_ns = 0;
+    if (n && c->probe_tx_at && (u32)(c->probe_tx_seq - seq) < n) {
+        probe_rx_at[queued] = c->probe_tx_at;
+        packet->delivered_ns = 1;
+        c->probe_tx_at = 0;
+    }
+#endif
     u8 *frame = packet->bytes;
     packet->tail_len = 0;
     u8 *ip = frame + ETHER, *tcp = ip + IP;
@@ -451,6 +481,15 @@ static void receive_data(Conn *c, u32 seq, const u8 *data, usize n, bool fin, us
         c->ack = !segment(c, c->snd + (u32)c->sent, ACK, 0, 0);
         return;
     }
+#ifdef GREENFIELD_TCP_DIRECT_RX
+    bool direct = count && c->read_done && !*c->read_done && !c->rx_len &&
+                  !c->rx_ahead && count <= c->read_cap;
+    if (direct) {
+        memcpy(c->read_buf, data, count);
+        *c->read_done = count;
+        direct_rx_bytes += count;
+    } else
+#endif
     if (!c->rx_ahead) {
         usize first = min_size(count, RX_SIZE - tail);
         memcpy(p->rx + tail, data, first);
@@ -472,7 +511,10 @@ static void receive_data(Conn *c, u32 seq, const u8 *data, usize n, bool fin, us
             c->rx_ahead--;
         }
     }
-    c->rx_len += count;
+#ifdef GREENFIELD_TCP_DIRECT_RX
+    if (!direct)
+#endif
+        c->rx_len += count;
     c->rcv += (u32)count;
     if (c->fin_pending && c->rcv == c->receive_fin) {
         c->fin_pending = false;
@@ -481,9 +523,10 @@ static void receive_data(Conn *c, u32 seq, const u8 *data, usize n, bool fin, us
     }
 }
 
-static void incoming(u8 *packet, usize len, u64 delivered) {
+static void incoming(u8 *packet, usize len, u64 delivered, u64 observed) {
 #ifndef GREENFIELD_DOCS_BENCH_TRACE
     (void)delivered;
+    (void)observed;
 #endif
     if (len < ETHER) return;
     u32 type = get16(packet + 12);
@@ -678,11 +721,19 @@ static void incoming(u8 *packet, usize len, u64 delivered) {
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
         usize before = c->rx_len;
         bool reordered = c->rx_ahead != 0;
+#ifdef GREENFIELD_TCP_DIRECT_RX
+        usize direct_before = c->read_done ? *c->read_done : 0;
+#endif
 #endif
         receive_data(c, seq, data, n, flags & FIN, window);
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-        if (c->rx_len > before) {
+        if (c->rx_len > before
+#ifdef GREENFIELD_TCP_DIRECT_RX
+            || (c->read_done && *c->read_done > direct_before)
+#endif
+        ) {
             c->probe_delivered = reordered ? 0 : delivered;
+            c->probe_observed = observed;
             c->probe_readable = time_ns();
         }
 #endif
@@ -703,7 +754,7 @@ static void send_queued(Conn *c, u64 now) {
         usize limit = min_size(c->sent, min_size(c->window, c->cwnd));
         if (c->resend < limit) {
             usize start = c->resend;
-            for (u32 packets = 0; c->resend < limit && packets < BOOT_NET_BATCH_MAX; packets++) {
+            for (u32 packets = 0; c->resend < limit && packets < TX_TURN; packets++) {
                 usize n = min_size(limit - c->resend, mss);
                 if (!segment(c, c->snd + (u32)c->resend, PSH | ACK, c->resend, n)) break;
                 c->resend += n;
@@ -713,6 +764,9 @@ static void send_queued(Conn *c, u64 now) {
                 c->measured_at = 0;
                 c->retry = now + min_size(c->rto << min_size(c->retries, 4), MAX_RETRY_NS);
                 c->ack = false;
+#ifdef GREENFIELD_TCP_FAIR_TX
+                tx_more |= c->resend < limit;
+#endif
             }
             return;
         }
@@ -752,7 +806,7 @@ static void send_queued(Conn *c, u64 now) {
     // Go back over unacknowledged data after loss without forgetting the high-water ACK bound.
     bool recovering = c->mtu_recovery || (c->retries && c->resend < c->sent);
     if (recovering) return;
-    for (u32 packets = 0; c->sent < limit && packets < BOOT_NET_BATCH_MAX; packets++) {
+    for (u32 packets = 0; c->sent < limit && packets < TX_TURN; packets++) {
         usize n = min_size(limit - c->sent, mss);
         if (!segment(c, c->snd + (u32)c->sent, PSH | ACK, c->sent, n)) break;
         c->last_data_at = now;
@@ -766,6 +820,9 @@ static void send_queued(Conn *c, u64 now) {
         c->sent += n;
         c->ack = false;
     }
+#ifdef GREENFIELD_TCP_FAIR_TX
+    tx_more |= c->sent < limit;
+#endif
 }
 
 static bool listen_tcp(unsigned short port, bool on_handshake) {
@@ -840,12 +897,20 @@ void tcp_pump(void) {
         i64 n = boot_call(BOOT_NET_BATCH, (usize)receive, 0x100u | BOOT_NET_BATCH_MAX);
         if (n == BOOT_NET_LINK_CHANGED) die("network: link changed; recheck IPv4 configuration");
         if (n < 0 || n > BOOT_NET_BATCH_MAX) die("guest Ethernet batch receive failed");
-        for (usize i = 0; i < (usize)n; i++) incoming(receive[i].bytes, receive[i].len, receive[i].delivered_ns);
+        for (usize i = 0; i < (usize)n; i++)
+            incoming(receive[i].bytes, receive[i].len, receive[i].delivered_ns, receive[i].device_ns);
         if (n < BOOT_NET_BATCH_MAX) break;
     }
     u64 now = time_ns();
+#ifdef GREENFIELD_TCP_FAIR_TX
+    usize first = tx_turn;
+    tx_turn = (tx_turn + 1) % CONNECTIONS;
+    tx_more = false;
+#else
+    const usize first = 0;
+#endif
     for (usize i = 0; i < CONNECTIONS; i++) {
-        Conn *c = &connections[i];
+        Conn *c = &connections[(first + i) % CONNECTIONS];
         if (c->state == FREE || c->state == DEAD) continue;
         if (expire_unaccepted(c, now)) continue;
         if (!c->flight && (c->closing || c->finish) && !c->fin_sent) {
@@ -904,6 +969,12 @@ bool tcp_probe_rx(u64 handle, u64 *delivered, u64 *readable) {
     *readable = c->probe_readable;
     return c->probe_read_drained && *delivered && *readable >= *delivered;
 }
+
+void tcp_probe_tx(u64 handle) {
+    Conn *c = lookup(handle);
+    c->probe_tx_seq = c->snd + (u32)c->tx_len;
+    c->probe_tx_at = c->probe_observed;
+}
 #endif
 
 i64 tcp_recv(u64 handle, void *buf, usize len) {
@@ -922,6 +993,27 @@ i64 tcp_recv(u64 handle, void *buf, usize len) {
     c->ack = true;
     return (i64)n;
 }
+
+#ifdef GREENFIELD_TCP_DIRECT_RX
+bool tcp_post_read(u64 handle, void *buf, usize len, usize *received) {
+    Conn *c = lookup(handle);
+    if (!len || c->read_done || c->rx_len || c->rx_ahead || c->eof || c->state == DEAD) return false;
+    c->read_buf = buf;
+    c->read_cap = len;
+    c->read_done = received;
+    return true;
+}
+
+void tcp_end_read(u64 handle) {
+    Conn *c = lookup(handle);
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    if (*c->read_done) c->probe_read_drained = !c->rx_len;
+#endif
+    c->read_done = 0;
+    c->read_buf = 0;
+    c->read_cap = 0;
+}
+#endif
 
 i64 tcp_send(u64 handle, const void *buf, usize len) {
     Conn *c = lookup(handle);
@@ -951,6 +1043,7 @@ i64 tcp_send_loan(u64 handle, const void *buf, usize len) {
     c->loan_len = n;
     c->tx_len += n;
     c->flight = PSH;
+    tx_loan_bytes += n;
     return (i64)n;
 }
 
@@ -973,6 +1066,9 @@ i64 tcp_finish_status(u64 handle) {
 }
 
 u64 tcp_deadline(void) {
+#ifdef GREENFIELD_TCP_FAIR_TX
+    if (tx_more && !queued) return 1;
+#endif
     u64 deadline = lease_end == (u64)-1 ? 0 : lease_end;
     /* A deferred batch already waits for TX space via BOOT_NET_IDLE. */
     u64 blocked_at = queued ? time_ns() : 0;
@@ -1010,6 +1106,7 @@ TcpMetrics tcp_metrics(void) {
         .fast_retransmits = fast_retransmits, .timeout_retransmits = timeout_retransmits,
         .reordered_bytes = reordered_bytes, .bad_checksums = bad_checksums, .backlog_full = backlog_full,
         .payload_full = payload_full, .tx_deferrals = tx_deferrals, .older_acks = older_acks,
+        .tx_loan_bytes = tx_loan_bytes,
         .slow_ack_drained = slow_ack_drained, .slow_ack_cwnd = slow_ack_cwnd,
         .slow_ack_window = slow_ack_window, .slow_ack_recovery = slow_ack_recovery,
         .slow_ack_tx_busy = slow_ack_tx_busy, .slow_ack_runnable = slow_ack_runnable,
@@ -1022,6 +1119,9 @@ TcpMetrics tcp_metrics(void) {
     metrics.close_reserve_bytes = sizeof close_pool;
     metrics.retained_closes = retained_closes;
     metrics.retained_in_use = retained_in_use;
+#endif
+#ifdef GREENFIELD_TCP_DIRECT_RX
+    metrics.direct_rx_bytes = direct_rx_bytes;
 #endif
     return metrics;
 }

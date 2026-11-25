@@ -28,6 +28,7 @@ PATHS = ("/", "/edit.wasm", "/visual.mjs")
 PAYLOAD = 1472
 RATES = (100, 150, 470, 925)
 LATENCY_KEYS = ("irq_to_tcp_endpoint", "tcp_read_to_http", "tx_deferral_to_progress")
+PROBE_DEVICE_LATENCY = "probe_rx_to_tx_enqueue"
 LATENCY_BOUNDS_US = (10, 50, 100, 250, 1000)
 HEALTH_INTERVAL_NS = 5_000_000
 PROBE_STAGES = ("launch_late", "send_to_first_byte", "first_byte_to_body",
@@ -231,7 +232,9 @@ def probe():
 
 def latency(port):
     histograms = json.loads(fetch(port, "/net-latency", timeout=3))
-    if not isinstance(histograms, dict) or histograms.keys() != set(LATENCY_KEYS) or any(
+    if not isinstance(histograms, dict) or not set(LATENCY_KEYS) <= histograms.keys() <= {
+        *LATENCY_KEYS, PROBE_DEVICE_LATENCY,
+    } or any(
         not isinstance(bins, list) or len(bins) != len(LATENCY_BOUNDS_US) + 1 or
         any(type(value) is not int or value < 0 for value in bins) for bins in histograms.values()
     ):

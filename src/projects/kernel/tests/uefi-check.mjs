@@ -382,6 +382,22 @@ async function checkShell(command) {
             return JSON.parse(body);
         };
         assert.deepEqual(await metrics("/net-benchmark"), { benchmark: "docs-cable-v1", profile: benchProfile });
+        if (benchProfile.includes("-direct-rx")) {
+            const before = (await metrics("/net-load")).direct_rx_bytes;
+            const socket = createConnection(benchPort, "127.0.0.1");
+            try {
+                await once(socket, "connect", { signal: deadline });
+                socket.write("GET /hea");
+                await delay(75, undefined, { signal: deadline });
+                socket.end("lth HTTP/1.1\r\nHost: 127.0.0.1:18445\r\nConnection: close\r\n\r\n");
+                let response = "";
+                for await (const chunk of socket.setEncoding("utf8")) response += chunk;
+                assert.match(response, /^HTTP\/1\.1 200 /);
+                assert.equal(JSON.parse(response.split("\r\n\r\n")[1]).writable, true);
+            } finally { socket.destroy(); }
+            assert((await metrics("/net-load")).direct_rx_bytes > before);
+            console.log("PASS: split HTTP request completed with direct receive delivery");
+        }
         if (benchProfile.endsWith("-trace")) {
             const before = await metrics("/net-latency");
             await metrics("/health", { "X-Greenfield-Probe": "873" }, headers => {
@@ -391,11 +407,15 @@ async function checkShell(command) {
                 assert.equal(headers["x-greenfield-timing"], undefined);
             });
             const after = await metrics("/net-latency");
-            assert.deepEqual(Object.keys(after), ["irq_to_tcp_endpoint", "tcp_read_to_http", "tx_deferral_to_progress"]);
+            assert.deepEqual(Object.keys(after), [
+                "irq_to_tcp_endpoint", "tcp_read_to_http", "tx_deferral_to_progress", "probe_rx_to_tx_enqueue",
+            ]);
             for (const hist of Object.values(after))
                 assert(hist.length === 6 && hist.every(n => Number.isSafeInteger(n) && n >= 0));
             assert.equal(after.tcp_read_to_http.reduce((a, b) => a + b) -
                 before.tcp_read_to_http.reduce((a, b) => a + b), 3);
+            assert.equal(after.probe_rx_to_tx_enqueue.reduce((a, b) => a + b) -
+                before.probe_rx_to_tx_enqueue.reduce((a, b) => a + b), 1);
             console.log("PASS: probe timing correlates valid IDs and omits malformed IDs");
         }
         console.log("PASS: benchmark boot configured static IPv4 and started Docs unattended");

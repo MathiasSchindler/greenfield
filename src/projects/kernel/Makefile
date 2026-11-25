@@ -37,6 +37,9 @@ KERNEL_FAST_BOOT ?= 0
 KERNEL_BOOT_TRACE ?= 0
 KERNEL_TCP_CLOSE_RESERVE ?= 0
 KERNEL_TCP_FAST_START ?= 0
+KERNEL_TCP_FAIR_TX ?= 0
+KERNEL_TCP_DIRECT_RX ?= 0
+KERNEL_DOCS_TLS_TX_LOAN ?= 0
 KERNEL_GND_PORT ?= 18084
 KERNEL_GND_RAM ?= 2G
 KERNEL_UEFI_LENOVO_XHCI ?= 0
@@ -142,6 +145,21 @@ ifneq ($(KERNEL_DOCS_AES):$(KERNEL_DOCS_TLS),1:1)
 $(error KERNEL_DOCS_AES=1 requires KERNEL_DOCS_TLS=1)
 endif
 endif
+ifneq ($(KERNEL_DOCS_TLS_TX_LOAN),0)
+ifneq ($(KERNEL_DOCS_TLS):$(KERNEL_DOCS_TLS_TX_LOAN),1:1)
+$(error KERNEL_DOCS_TLS_TX_LOAN=1 requires KERNEL_DOCS_TLS=1)
+endif
+endif
+ifneq ($(KERNEL_TCP_FAIR_TX),0)
+ifneq ($(KERNEL_TCP_FAIR_TX),1)
+$(error KERNEL_TCP_FAIR_TX must be 0 or 1)
+endif
+endif
+ifneq ($(KERNEL_TCP_DIRECT_RX),0)
+ifneq ($(KERNEL_TCP_DIRECT_RX),1)
+$(error KERNEL_TCP_DIRECT_RX must be 0 or 1)
+endif
+endif
 ifeq ($(KERNEL_BOOT),uefi)
 EFI_DIR ?= $(dir $(shell command -v "$(QEMU)"))../share/qemu
 KERNEL_UEFI_FAULT ?= 0
@@ -214,8 +232,11 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BOOT_TRACE)),/boot-trace)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),/tcp-fast-start)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),/tcp-fair-tx)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),/tcp-direct-rx)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS)),/docs-tls)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_AES)),/aes)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS_TX_LOAN)),/tls-tx-loan)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_BENCH)),/docs-bench)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),/trace)
 ifneq ($(KERNEL_SSH_DIR),)
@@ -316,7 +337,7 @@ DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-th
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
 ifeq ($(KERNEL_DOCS_BENCH),1)
 DOCS_BENCH_PROFILE := $(if $(filter 1,$(KERNEL_RTL8168_MSI)),msi,polling)$(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),-rx-batch)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-amdvi)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),-fast-start)
-DOCS_BENCH_PROFILE := $(DOCS_BENCH_PROFILE)$(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-rx-loan)$(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-tx-sg)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-trace)
+DOCS_BENCH_PROFILE := $(DOCS_BENCH_PROFILE)$(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),-fair-tx)$(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),-direct-rx)$(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-rx-loan)$(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-tx-sg)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-trace)
 DOCS_BENCH_DEFINE := -DGREENFIELD_DOCS_BENCH_PROFILE='"$(DOCS_BENCH_PROFILE)"' $(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-DGREENFIELD_DOCS_BENCH_TRACE)
 $(BUILD)/guest/runtime/docs_start.o: DOCS_FLAGS += $(DOCS_BENCH_DEFINE)
 endif
@@ -326,6 +347,9 @@ endif
 $(BUILD)/guest/runtime/os_greenfield.o: DOCS_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_FAST_START)),-DGREENFIELD_TCP_FAST_START)
+$(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),-DGREENFIELD_TCP_FAIR_TX)
+$(addprefix $(BUILD)/guest/runtime/,tcp_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),-DGREENFIELD_TCP_DIRECT_RX)
+$(BUILD)/guest/server.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS_TX_LOAN)),-DGREENFIELD_DOCS_TLS_TX_LOAN)
 GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode)) $(GUEST_TRANSPORT) $(GUEST_IO)
 GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch runtime/os_greenfield gnd_ap_worker gnd_reader))
 
@@ -401,7 +425,7 @@ endif
 .PHONY: kernel-docs-tls-check kernel-docs-https-bench
 ifeq ($(KERNEL_DOCS_TLS),1)
 kernel-docs-tls-check: $(IMAGE)
-	sh tests/docs-tls-check.sh "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+	KERNEL_DOCS_TLS_TX_LOAN=$(KERNEL_DOCS_TLS_TX_LOAN) sh tests/docs-tls-check.sh "$(TIMEOUT)" "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 kernel-docs-https-bench: $(IMAGE)
 	QEMU="$(QEMU)" KERNEL_LOAD_QEMU_CPU="qemu64,+rdrand$(DOCS_AES_CPU)" \
 		sh tests/docs-tls-check.sh "$(TIMEOUT)" --load "$(IMAGE)"

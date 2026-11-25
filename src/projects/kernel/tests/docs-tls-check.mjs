@@ -88,6 +88,21 @@ await run(boot, drive("on"), async (until, transcript, input) => {
     const response = await fetch(`${origin}/health`, { signal: deadline });
     assert.equal(response.status, 200);
     assert.equal((await response.json()).writable, true);
+    const loanedBytes = async () => {
+        const metrics = await fetch(`${origin}/net-health`, { signal: deadline });
+        assert.equal(metrics.status, 200);
+        return (await metrics.json()).tx_loan_bytes;
+    };
+    const before = await loanedBytes();
+    const large = await fetch(`${origin}/visual.mjs`, { signal: deadline });
+    assert.equal(large.status, 200);
+    const bytes = (await large.arrayBuffer()).byteLength;
+    assert(bytes >= 4096);
+    const borrowed = await loanedBytes() - before;
+    if (process.env.KERNEL_DOCS_TLS_TX_LOAN === "1") {
+        assert(borrowed >= 4096 && borrowed <= bytes + 22 * Math.ceil(bytes / 4096));
+        console.log("PASS: HTTPS asset used a borrowed TLS record");
+    } else assert.equal(borrowed, 0);
     const asset = await fetch(`${origin}/edit.wasm`, { signal: deadline });
     assert.equal(asset.status, 200);
     assert.deepEqual(Buffer.from(await asset.arrayBuffer()).subarray(0, 4), Buffer.of(0, 97, 115, 109));

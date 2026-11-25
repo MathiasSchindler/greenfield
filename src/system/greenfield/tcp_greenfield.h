@@ -7,6 +7,8 @@ enum { TCP_AGAIN = -2, TCP_CLOSED = -3 };
 typedef struct TcpMetrics {
     u64 pool_bytes, pool_peak, fast_retransmits, timeout_retransmits, reordered_bytes;
     u64 bad_checksums, backlog_full, payload_full, tx_deferrals, older_acks;
+    u64 tx_loan_bytes;
+    u64 direct_rx_bytes;
     u64 slow_ack_drained, slow_ack_cwnd, slow_ack_window, slow_ack_recovery;
     u64 slow_ack_tx_busy, slow_ack_runnable;
     u64 connection_slots, buffers_used, reclaimed_closes;
@@ -16,8 +18,9 @@ typedef struct TcpMetrics {
 } TcpMetrics;
 TcpMetrics tcp_metrics(void);
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-extern BootNetLatency tcp_tx_wait_latency;
+extern BootNetLatency tcp_tx_wait_latency, tcp_probe_device_latency;
 bool tcp_probe_rx(u64 handle, u64 *delivered, u64 *readable);
+void tcp_probe_tx(u64 handle);
 #endif
 
 /* For client-first protocols: accept only after receiving request data. */
@@ -31,6 +34,10 @@ void tcp_pump(void);
 u64 tcp_deadline(void);
 i64 tcp_accept(void);
 i64 tcp_recv(u64 handle, void *buf, usize len);
+#ifdef GREENFIELD_TCP_DIRECT_RX
+bool tcp_post_read(u64 handle, void *buf, usize len, usize *received);
+void tcp_end_read(u64 handle);
+#endif
 i64 tcp_send(u64 handle, const void *buf, usize len);
 i64 tcp_send_loan(u64 handle, const void *buf, usize len);
 i64 tcp_loan_done(u64 handle);

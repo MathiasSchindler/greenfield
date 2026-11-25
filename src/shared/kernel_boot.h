@@ -227,7 +227,8 @@ typedef struct BootNetFrame {
     u32 tail_len;
     const u8 *tail;
     u8 bytes[BOOT_NET_FRAME_MAX];
-    u64 delivered_ns; /* Trace builds: set by the kernel on receive. */
+    u64 delivered_ns; /* Trace builds: kernel delivery on RX; TX timing requested if nonzero. */
+    u64 device_ns;    /* Trace builds: kernel RX observation or successful TX enqueue. */
 } BootNetFrame;
 
 enum {

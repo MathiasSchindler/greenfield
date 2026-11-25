@@ -760,6 +760,9 @@ static u64 pump(Server *s) {
                 op.buf = (q ? q->tx : c->tx) + sent;
                 op.send_tail = c->tail;
                 op.send_tail_len = q ? 0 : c->tail_len;
+#ifdef GREENFIELD_DOCS_TLS_TX_LOAN
+                op.send_loan = q != 0;
+#endif
             } else {
                 op.buf = (void *)(c->tail + sent - prefix);
                 op.send_loan = true;

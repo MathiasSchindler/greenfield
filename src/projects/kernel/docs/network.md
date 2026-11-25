@@ -894,6 +894,54 @@ the last request descriptor observed and the first response submitted,
 and compare steady state with a capped asset load before tuning more
 NIC registers.
 
+##### QEMU copy and scheduling comparison
+
+`KERNEL_TCP_FAIR_TX=1` rotates the first TCP connection each pump and
+limits each connection's data turn to four segments. `KERNEL_TCP_DIRECT_RX=1`
+copies an in-order payload directly from the user packet batch into an
+already posted read when no bytes are buffered. Otherwise TCP uses its
+existing reassembly buffer. This eliminates one user-space copy, not
+the kernel-to-user copy, and does not expose DMA buffers.
+
+The trace's `probe_rx_to_tx_enqueue` histogram counts the latest request
+frame observed by the kernel through the successful enqueue of the first
+response segment, for recognized, in-order `/health` probes. It does not
+include PHY arrival before software observes the descriptor, the time to
+complete TX on the wire, or peer time. Histogram bins use the same bounds
+as the other guest latency histograms.
+
+QEMU/KVM with one vCPU and virtio-net (not RTL8168H DMA), six asset
+clients plus one paced `/health` client, two eight-second runs per
+profile, in control/fair/direct/direct/fair/control order:
+
+| Profile | Asset Mb/s | Health p99 (µs) | Health <1 ms / 1,600 | Asset errors per run | QEMU CPU (ms/MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `msi-trace` | 925–935 | 1,898–1,993 | 1,195–1,221 | 1, 1 | 10.97–11.10 |
+| `msi-fair-tx-trace` | 874–908 | 1,742–1,743 | 1,168–1,253 | 0, 0 | 11.34–11.83 |
+| `msi-direct-rx-trace` | 935–938 | 2,125–2,155 | 1,111–1,202 | 1, 0 | 10.99–11.04 |
+
+All 1,600 health requests per run passed, with no skips and matching
+asset hashes across builds. Direct RX delivered 4.84–4.90 MB per run
+without using the reassembly buffer. Fair TX cut virtual TX deferrals
+from 159–171k to 101–112k, but traded throughput and CPU per delivered
+MiB for the p99 improvement. It did not reach the 20% tail improvement
+target. Keep both flags off by default. For a physical comparison, use
+only `msi-trace` and `msi-fair-tx-trace` with the same base flags and
+the normal 30-second phases at 0 and 100 Mb/s. Use six asset clients and
+count skipped health probes against the sub-1 ms target.
+
+`KERNEL_DOCS_TLS_TX_LOAN=1` is separate and currently applies only to
+the Multiboot TLS build. The immutable asset is encrypted into the
+existing bounded per-connection record buffer; TCP borrows qualifying
+ciphertext records instead of copying them into its send ring. The
+test observed nonzero borrowed bytes only in the loan build. In
+QEMU/TCG with AES, four warm connections and two repetitions, the
+loan build borrowed 10.62–10.65 MB cumulatively through the 175 req/s
+stage, with no corrupt bodies and no consistent p99 improvement.
+At 100 req/s, both builds returned 197/200 asset requests per trial;
+control asset p99 was 31.75–31.95 ms versus 31.94–33.15 ms with loans.
+This does not bypass the device copy or justify a bare-metal TLS profile.
+
 ### 5.4 Metrics to Record Before and After Every Change
 
 Always capture and compare the full set—never optimize throughput at the
