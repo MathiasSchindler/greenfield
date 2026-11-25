@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Greenfield wasm64 emulator</title>
+  <link rel="stylesheet" href="terminal.css">
+  <script type="module" src="page.mjs"></script>
+</head>
+<body>
+  <main>
+    <h1>Greenfield <small>wasm64</small></h1>
+    <div class="controls">
+      <button id="boot">Boot</button>
+      <span id="selected-image">Image: <code>kernel.bin</code> (default)</span>
+      <label>Custom image <input id="image" type="file"></label>
+      <button id="reset-image" hidden>Use default</button>
+    </div>
+    <section class="console" aria-label="Greenfield serial terminal">
+      <header><span>COM1 / Greenfield</span><span id="status" role="status">Ready to boot.</span></header>
+      <div id="terminal" class="terminal"><span id="serial" aria-label="Guest serial output"></span><input id="command" type="text" size="1" aria-label="Guest command" autocomplete="off" autocapitalize="off" spellcheck="false" disabled hidden></div>
+    </section>
+  </main>
+</body>
+</html>

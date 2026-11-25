@@ -19,7 +19,7 @@ typedef _Bool bool;
 #define USIZE_MAX ((usize)-1)
 #define WORKERS_MAX 256u
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__wasm64__)
 #define CACHE_LINE 64
 #elif defined(__aarch64__)
 #define CACHE_LINE 128
@@ -38,8 +38,10 @@ typedef _Bool bool;
                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
 
 _Static_assert(sizeof(usize) == 8 && sizeof(u64) == 8, "64-bit targets only");
+#if !defined(__wasm64__)
 _Static_assert(__atomic_always_lock_free(4, 0), "inline word atomics required");
 _Static_assert(__atomic_always_lock_free(8, 0), "inline pointer atomics required");
+#endif
 
 typedef struct Arena Arena;
 typedef struct Ctx {
@@ -50,7 +52,7 @@ typedef struct Ctx {
 static inline void cpu_relax(void) {
 #if defined(__x86_64__)
     __asm__ volatile("pause");
-#else
+#elif defined(__aarch64__)
     __asm__ volatile("isb");
 #endif
 }

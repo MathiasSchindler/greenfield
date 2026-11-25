@@ -2020,6 +2020,10 @@ static i32 fp_order(u64 a, u64 b, bool single) {
 }
 
 static u64 scalar_arithmetic(u64 left, u64 right, u8 op, bool single, u32 guest, u32 *status) {
+#if defined(__wasm64__)
+    (void)left; (void)right; (void)op; (void)single; (void)guest; (void)status;
+    die("emu: SSE floating-point arithmetic is not implemented on wasm64");
+#else
     u64 sign = fp_sign(single), infinity = fp_infinity(single), quiet = fp_quiet(single);
     u64 a_mag = left & (sign - 1), b_mag = right & (sign - 1);
     bool unary = op == 0x5a || op == 0x51, a_nan = !unary && a_mag > infinity, b_nan = b_mag > infinity;
@@ -2103,6 +2107,7 @@ static u64 scalar_arithmetic(u64 left, u64 right, u8 op, bool single, u32 guest,
         return result & fp_sign(out_single);
     }
     return result;
+#endif
 }
 
 static bool fp_predicate(u64 a, u64 b, bool single, u32 guest, u8 predicate, u32 *status) {

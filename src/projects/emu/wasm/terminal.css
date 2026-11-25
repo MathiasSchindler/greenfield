@@ -1,0 +1,80 @@
+:root {
+    color-scheme: dark;
+    background: #10161a;
+    color: #e2ebea;
+    font: 1rem system-ui, sans-serif;
+}
+
+body { margin: 0; }
+
+main {
+    max-width: 68rem;
+    margin: 2rem auto;
+    padding: 0 1rem;
+}
+
+h1 { margin: 0 0 1rem; font-size: 1.65rem; }
+h1 small { font-size: .85rem; color: #a7bbb9; }
+
+.controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .75rem 1rem;
+    align-items: center;
+    margin-bottom: 1rem;
+}
+
+.controls label { font-size: .9rem; }
+.controls input { max-width: 100%; font: inherit; }
+
+button {
+    border: 1px solid #577770;
+    border-radius: .35rem;
+    padding: .35rem .7rem;
+    background: #243f37;
+    font: inherit;
+    cursor: pointer;
+}
+
+.console {
+    border: 1px solid #40534f;
+    border-radius: .5rem;
+    overflow: hidden;
+}
+
+.console header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: .25rem 1rem;
+    background: #1b2b2c;
+    color: #c3d6d3;
+    padding: .55rem .85rem;
+    font-size: .85rem;
+}
+
+.terminal {
+    box-sizing: border-box;
+    height: clamp(14rem, 61vh, 36rem);
+    overflow: auto;
+    padding: .85rem;
+    background: #0a1112;
+    color: #c6f4ce;
+    font: .95rem / 1.5 ui-monospace, Consolas, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+#command {
+    field-sizing: content;
+    min-width: 1ch;
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    caret-color: #e0ffe5;
+    font: inherit;
+}
+
+#command:focus-visible { outline: 1px solid #577770; }

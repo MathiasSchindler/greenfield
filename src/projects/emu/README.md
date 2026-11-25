@@ -8,6 +8,38 @@ as a Multiboot loader would. The guest builds its temporary page tables,
 switches into 64-bit mode, installs permanent page tables, and enters
 ring 3 to run the embedded `init` and `shell` images.
 
+### Browser wasm64 build
+
+The browser build targets **Memory64** only. Use Clang with a wasm64
+backend and `wasm-ld` (set `WASM_CC` if your default Clang lacks it), plus
+Node.js 24 or newer for the build and smoke test:
+
+```sh
+node src/projects/emu/build-wasm.mjs
+node src/projects/emu/tests/check-wasm.mjs
+```
+
+The smoke test expects the normal `build/kernel/x86_64/kernel.bin`
+(`make kernel KERNEL_BOOT=multiboot`). It boots the unchanged image, sends
+`echo wasm-ok` after the prompt, then sends `exit` and checks clean shutdown.
+The module imports two JavaScript output callbacks and no libc or WASI.
+
+To try it in a browser, serve the repository root over local HTTP (for
+example, `python -m http.server 8000 --bind 127.0.0.1`) and open
+`http://127.0.0.1:8000/src/projects/emu/wasm/` in a Memory64 browser.
+Choose **Boot** to load the default `build/kernel/x86_64/kernel.bin`, or
+select a custom Multiboot image first. Type at the serial prompt inside
+the terminal and press **Enter**. The guest runs in a Web Worker; custom
+images stay local.
+Keep the HTTP server running while using the page: the worker and WASM
+module are loaded when you choose **Boot**, not when the page first opens.
+
+This initial port supports one vCPU, 64 MiB of guest RAM and a flat
+Multiboot 1 image up to 8 MiB. SSE floating-point arithmetic stops with
+an explicit diagnostic rather than approximating the guest's rounding
+or exception flags. UEFI, WebUSB, and guest networking are not exposed
+by the browser build.
+
 ### Native Windows ARM64
 
 On Windows 11 ARM64, run from PowerShell with Clang and LLVM tools on
