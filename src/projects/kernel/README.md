@@ -567,37 +567,54 @@ These checks do not replace a physical RTL8168H test.
 
 `make kernel KERNEL_BOOT=uefi KERNEL_UEFI_RTL815X_TEST=1` builds a separate
 QEMU UEFI image under `build/kernel/x86_64/uefi/rtl815x-test/esp`.
-Add the following to the [QEMU UEFI launch](Makefile), keeping its existing
-`qemu-xhci` and `usb-kbd` devices:
+Connect the two adapters directly with an Ethernet cable and pass **both**
+into one guest. From the repository root, with `EFI_DIR` pointing at the
+OVMF firmware directory:
 
-```text
--device usb-host,bus=xhci.0,vendorid=0x0bda,productid=0x8152
+```sh
+sh src/projects/kernel/uefi-qemu.sh "$EFI_DIR" \
+    build/kernel/x86_64/uefi/rtl815x-test/esp qemu-system-x86_64 \
+    -machine q35,accel=tcg -cpu qemu64 -m 128M -nodefaults -nic none \
+    -display none -serial stdio -monitor none -no-reboot -device VGA \
+    -device isa-debug-exit,iobase=0xf4,iosize=4 \
+    -device qemu-xhci,id=xhci,msi=on,msix=off \
+    -device usb-kbd,bus=xhci.0,port=2 \
+    -device usb-host,bus=xhci.0,vendorid=0x0bda,productid=0x8152 \
+    -device usb-host,bus=xhci.0,vendorid=0x0bda,productid=0x8153
 ```
 
-Use `productid=0x8153` to test the other adapter. Attach only the adapter
-under test before guest boot. Keep the second adapter on the host as the
-isolated cable peer, and start the peer before booting Greenfield. On a
-Linux host, `sudo python3 src/projects/kernel/tests/rtl8168-peer.py IFACE`
-replies to the same raw test frame. On Windows, the QEMU build must support
-`usb-host` and be able to claim the selected adapter, typically using
-WinUSB instead of its normal Windows network driver. WinUSB cannot reset
-the physical device; if QEMU disconnects it on reset or rejects configuration
-1, use a Linux QEMU host instead. The other NIC must keep its normal driver
-and needs a raw Ethernet echo peer, not an IP ping.
+Both adapters must be attached at boot. No host echo program, bridge,
+DHCP, or IP addresses are needed. Do not assign an adapter the host depends
+on for networking. On Windows, the QEMU build must support `usb-host` and
+be able to claim each adapter. WinUSB cannot reset the physical device; if
+QEMU disconnects it on reset or rejects configuration 1, use a Linux QEMU
+host instead. If SuperSpeed passthrough is unavailable, connect the RTL8153
+through a USB 2.0 port or hub to make it enumerate at USB High Speed.
 
 The [RTL8152](drivers/rtl8152.c) and [RTL8153](drivers/rtl8153.c) paths
 select Realtek's vendor configuration 1, check the silicon XID, and set
-up their MAC and FIFOs separately. The test tries one 60-byte Ethernet
-exchange before arming the boot keyboard, logs why it failed or `matched
-Ethernet reply`, and disables the xHCI slot. It does not configure IPv4,
-support hotplug or USB 3 hubs, or load PHY firmware. If SuperSpeed
-passthrough is unavailable, connect the RTL8153 through a USB 2.0 port
-or hub to make it enumerate at USB High Speed. The vendor register and
-packet formats can be cross-checked against the
-[Linux r8152 driver](https://github.com/torvalds/linux/blob/master/drivers/net/usb/r8152.c).
-`make kernel-rtl815x-check`
-tests the register and frame formats with a software fixture, not real
-hardware or QEMU USB passthrough.
+up their MAC and FIFOs separately. Greenfield sends 256 frames in each
+direction separately, then 256 more per direction in paired batches (both
+transmit before either receives). Each USB burst holds four Ethernet frames,
+with 16 sizes from 60 through 1514 bytes. Receivers verify the session nonce,
+sequence, addresses, length, and every payload byte. Success reports
+**512 frames and 294688 Ethernet bytes per direction** (excluding FCS) and
+`bidirectional traffic verified`. A failure reports the direction, the
+number of validated frames, and the reason. The traffic phase is bounded
+to 45 seconds. This is a cable integrity test, not a full-duplex throughput
+benchmark. Both xHCI slots are disabled before the boot keyboard is armed.
+
+With only one adapter attached, the existing 60-byte echo test still runs
+instead. Leave the other adapter on the host and run
+`sudo python3 src/projects/kernel/tests/rtl8168-peer.py IFACE` on Linux
+before booting Greenfield. The success message is `matched Ethernet reply`.
+Neither test supports IPv4, hotplug, USB 3 hubs, or loading PHY firmware.
+
+`make kernel-rtl815x-check` exercises single- and dual-NIC traffic, including
+split RX aggregates and corrupted, duplicate, reordered, and lost frames,
+with a software fixture. It does not verify physical QEMU USB passthrough.
+The [Linux r8152 driver](https://github.com/torvalds/linux/blob/master/drivers/net/usb/r8152.c)
+is a reference for the vendor register and packet formats.
 
 ### Experimental AMD-Vi isolation
 

@@ -16,6 +16,7 @@ enum {
 const char *rtl8152_start(u32 slot, u16 xid);
 const char *rtl8153_start(u32 slot, u16 xid);
 const char *rtl815x_packet_test(u32 slot, u16 product);
+const char *rtl815x_pair_test(u32 slot_8152, u32 slot_8153);
 
 bool rtl815x_read(u32 slot, u16 bank, u16 reg, u32 width, u32 *value);
 bool rtl815x_write(u32 slot, u16 bank, u16 reg, u32 width, u32 value);

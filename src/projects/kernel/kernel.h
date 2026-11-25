@@ -23,6 +23,7 @@ _Noreturn void panic(const char *message);
 void console_byte(u8 byte);
 void console_output(u8 byte);
 void console_hex(u64 value, u32 width);
+void console_decimal(u32 value);
 void serial_text(const char *text);
 int console_read_ready(void);
 bool console_take_interrupt(void);

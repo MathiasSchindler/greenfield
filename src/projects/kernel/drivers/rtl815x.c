@@ -130,31 +130,34 @@ static const char *exchange(u32 slot, const u8 *mac) {
     return "no matching Realtek cable reply";
 }
 
-const char *rtl815x_packet_test(u32 slot, u16 product) {
+static const char *prepare_adapter(u32 slot, u16 product, u8 mac[8], u16 *xid) {
     if (product != RTL8152_PRODUCT && product != RTL8153_PRODUCT) return "unsupported Realtek USB product";
     u32 version;
     if (!rtl815x_read(slot, RTL815X_PLA, TCR1, 2, &version)) return "could not read Realtek XID";
-    u16 xid = (u16)(version & 0x7cf0);
+    *xid = (u16)(version & 0x7cf0);
     serial_text("kernel: USB Realtek 0bda:");
     console_hex(product, 4);
     serial_text(" XID=0x");
-    console_hex(xid, 4);
+    console_hex(*xid, 4);
     console_byte('\n');
 
-    const char *failure;
-    u8 id[8];
-    if (!xhci_rtl815x_control(slot, 0xc0, VENDOR_REG, 0xc000, RTL815X_PLA, id, sizeof id) ||
-        !unicast(id))
+    if (!xhci_rtl815x_control(slot, 0xc0, VENDOR_REG, 0xc000, RTL815X_PLA, mac, 8) ||
+        !unicast(mac))
         return "invalid Realtek MAC address";
-    failure = product == RTL8152_PRODUCT ? rtl8152_start(slot, xid) : rtl8153_start(slot, xid);
+    const char *failure = product == RTL8152_PRODUCT ? rtl8152_start(slot, *xid) : rtl8153_start(slot, *xid);
     if (failure) return failure;
     u32 phy;
     if (!rtl815x_read(slot, RTL815X_PLA, PHY_STATUS, 1, &phy) ||
-        (!(phy & 2) && (!rtl815x_phy_change(slot, 0xa400, 0x0c00, 0x1200) ||
-                       !rtl815x_wait(slot, RTL815X_PLA, PHY_STATUS, 1, 2, 2, 5000000000ull))))
-        return "Realtek PHY did not establish carrier";
-    failure = start_mac(slot, xid);
-    if (!failure) failure = exchange(slot, id);
+        (!(phy & 2) && !rtl815x_phy_change(slot, 0xa400, 0x0c00, 0x1200)))
+        return "Realtek PHY autonegotiation setup failed";
+    return 0;
+}
+
+static bool carrier(u32 slot) {
+    return rtl815x_wait(slot, RTL815X_PLA, PHY_STATUS, 1, 2, 2, 5000000000ull);
+}
+
+static const char *stop_mac(u32 slot, const char *failure) {
     if (!rtl815x_change(slot, RTL815X_PLA, RTL815X_CR, 1, TX_RX_ENABLE, 0)) {
         if (failure) {
             serial_text("kernel: USB Realtek: ");
@@ -164,4 +167,169 @@ const char *rtl815x_packet_test(u32 slot, u16 product) {
         return "could not disable Realtek MAC";
     }
     return failure;
+}
+
+const char *rtl815x_packet_test(u32 slot, u16 product) {
+    u8 mac[8];
+    u16 xid;
+    const char *failure = prepare_adapter(slot, product, mac, &xid);
+    if (failure) return failure;
+    if (!carrier(slot)) return "Realtek PHY did not establish carrier";
+    failure = start_mac(slot, xid);
+    if (!failure) failure = exchange(slot, mac);
+    return stop_mac(slot, failure);
+}
+
+enum { PAIR_BURST = 4, PAIR_BATCHES = 64, MAX_FRAME = 1514, PAIR_HEADER = 32 };
+static const u16 pair_sizes[] = {
+    60, 61, 64, 127, 255, 503, 504, 505, 511, 512, 513, 1015, 1016, 1024, 1025, MAX_FRAME
+};
+static u8 pair_tx[PAIR_BURST * (TX_HEADER + MAX_FRAME + 3)];
+static const u8 pair_tag[] = "\x88\xb5" "GFUSB2";
+_Static_assert(sizeof pair_tx <= RTL815X_BULK_BYTES, "pair test burst fits USB DMA buffer");
+
+typedef struct RtlPairResult {
+    u32 frames, bytes, ignored;
+} RtlPairResult;
+
+static u32 pair_size(u32 sequence) {
+    return pair_sizes[sequence % (sizeof pair_sizes / sizeof pair_sizes[0])];
+}
+
+static u8 pair_payload(u64 nonce, u32 sequence, u32 byte) {
+    u32 mix = (sequence + 1u) * 0x9e3779b9u + byte * 0x85ebca6bu;
+    return (u8)(mix ^ (mix >> 13) ^ (nonce >> (8 * (byte & 7))));
+}
+
+static void pair_frame(u8 *out, const u8 *src, const u8 *dst, u64 nonce, u32 sequence, u32 bytes) {
+    memcpy(out, dst, 6);
+    memcpy(out + 6, src, 6);
+    memcpy(out + 12, pair_tag, sizeof pair_tag - 1);
+    for (u32 i = 0; i < 8; i++) out[20 + i] = (u8)(nonce >> (8 * i));
+    for (u32 i = 0; i < 4; i++) out[28 + i] = (u8)(sequence >> (8 * i));
+    for (u32 i = PAIR_HEADER; i < bytes; i++) out[i] = pair_payload(nonce, sequence, i);
+}
+
+static bool same_bytes(const u8 *a, const u8 *b, u32 size) {
+    for (u32 i = 0; i < size; i++) if (a[i] != b[i]) return false;
+    return true;
+}
+
+static bool pair_send(u32 slot, const u8 *src, const u8 *dst, u64 nonce, u32 sequence, u64 deadline) {
+    u32 end = 0;
+    for (u32 i = 0; i < PAIR_BURST; i++) {
+        u32 offset = (end + 3) & ~3u, size = pair_size(sequence + i);
+        for (u32 j = end; j < offset; j++) pair_tx[j] = 0;
+        u8 *tx = pair_tx + offset;
+        tx[0] = (u8)size;
+        tx[1] = (u8)(size >> 8);
+        tx[2] = 0;
+        tx[3] = 0xc0;
+        for (u32 j = 4; j < TX_HEADER; j++) tx[j] = 0;
+        pair_frame(tx + TX_HEADER, src, dst, nonce, sequence + i, size);
+        end = offset + TX_HEADER + size;
+    }
+    // Keep each burst short-terminated at either USB bulk max packet size.
+    if (!(end % 512)) return false;
+    u64 now = clock_ns();
+    return now < deadline && xhci_rtl815x_send(slot, pair_tx, end, deadline - now) == (int)end;
+}
+
+static const char *pair_receive(u32 slot, const u8 *src, const u8 *dst, u64 nonce,
+                                RtlPairResult *result, u64 deadline) {
+    u32 end = result->frames + PAIR_BURST;
+    while (result->frames < end) {
+        const u8 *rx;
+        u64 now = clock_ns();
+        if (now >= deadline) return "timed out waiting for Ethernet frames";
+        int bytes = xhci_rtl815x_receive(slot, &rx, deadline - now);
+        if (bytes < 0) return "USB RX failed or timed out";
+        if (bytes > RTL815X_BULK_BYTES) return "invalid USB RX size";
+        u32 len = (u32)bytes;
+        for (u32 offset = 0; offset < len;) {
+            if (len - offset < RX_HEADER) return "truncated Realtek RX header";
+            u32 status = le32(rx + offset), wire_len = status & 0x7fff;
+            if (wire_len < 14 + FCS_BYTES || wire_len > len - offset - RX_HEADER)
+                return "invalid Realtek RX length";
+            const u8 *frame = rx + offset + RX_HEADER;
+            u32 size = wire_len - FCS_BYTES;
+            offset = (offset + RX_HEADER + wire_len + 7) & ~7u;
+            if (size < PAIR_HEADER || !same_bytes(frame + 12, pair_tag, sizeof pair_tag - 1) ||
+                le32(frame + 20) != (u32)nonce || le32(frame + 24) != (u32)(nonce >> 32)) {
+                result->ignored++;
+                continue;
+            }
+            if (status & 0x8000) return "Ethernet CRC error";
+            u32 sequence = le32(frame + 28);
+            if (sequence < result->frames) return "duplicate or stale sequence";
+            if (sequence > result->frames || sequence == end) return "unexpected Ethernet sequence";
+            if (size != pair_size(sequence)) return "incorrect Ethernet frame size";
+            if (!same_bytes(frame, dst, 6) || !same_bytes(frame + 6, src, 6))
+                return "incorrect Ethernet addresses";
+            for (u32 i = PAIR_HEADER; i < size; i++)
+                if (frame[i] != pair_payload(nonce, sequence, i)) return "Ethernet payload mismatch";
+            result->frames++;
+            result->bytes += size;
+        }
+    }
+    return 0;
+}
+
+static void pair_report(u32 direction, RtlPairResult result, const char *failure) {
+    serial_text(direction ? "kernel: RTL8153 -> RTL8152: " : "kernel: RTL8152 -> RTL8153: ");
+    console_decimal(result.frames);
+    serial_text(" frames, ");
+    console_decimal(result.bytes);
+    serial_text(" bytes, ");
+    console_decimal(result.ignored);
+    serial_text(" unrelated");
+    if (failure) {
+        serial_text("; ");
+        serial_text(failure);
+    }
+    console_byte('\n');
+}
+
+const char *rtl815x_pair_test(u32 slot_8152, u32 slot_8153) {
+    u32 slot[2] = {slot_8152, slot_8153};
+    u8 mac[2][8];
+    u16 xid[2];
+    const char *failure = prepare_adapter(slot[0], RTL8152_PRODUCT, mac[0], &xid[0]);
+    if (failure) return failure;
+    failure = prepare_adapter(slot[1], RTL8153_PRODUCT, mac[1], &xid[1]);
+    if (failure) return failure;
+    if (same_bytes(mac[0], mac[1], 6)) return "both Realtek adapters have the same MAC address";
+    if (!carrier(slot[0])) return "RTL8152 PHY did not establish carrier";
+    if (!carrier(slot[1])) return "RTL8153 PHY did not establish carrier";
+    failure = start_mac(slot[0], xid[0]);
+    if (failure) return stop_mac(slot[0], failure);
+    failure = start_mac(slot[1], xid[1]);
+    if (failure) return stop_mac(slot[1], stop_mac(slot[0], failure));
+
+    RtlPairResult result[2] = {0};
+    u64 start = clock_ns(), end = start + 45000000000ull;
+    u32 failed_dir = 2;
+    for (u32 phase = 0; phase < 3 && !failure; phase++) {
+        u32 first = phase == 1, last = phase == 0 ? 1 : 2;
+        for (u32 batch = 0; batch < PAIR_BATCHES && !failure; batch++) {
+            u64 deadline = min_size(end, clock_ns() + 2000000000ull);
+            for (u32 dir = first; dir < last && !failure; dir++)
+                if (!pair_send(slot[dir], mac[dir], mac[dir ^ 1], start ^ dir,
+                               result[dir].frames, deadline)) {
+                    failure = "USB TX failed or timed out";
+                    failed_dir = dir;
+                }
+            for (u32 dir = first; dir < last && !failure; dir++) {
+                failure = pair_receive(slot[dir ^ 1], mac[dir], mac[dir ^ 1], start ^ dir,
+                                       &result[dir], deadline);
+                if (failure) failed_dir = dir;
+            }
+        }
+    }
+    for (u32 dir = 0; dir < 2; dir++)
+        pair_report(dir, result[dir], failed_dir == dir ? failure : 0);
+    serial_text("kernel: USB Realtek traffic test elapsed ms: ");
+    console_decimal((u32)((clock_ns() - start) / 1000000));
+    console_byte('\n');
+    return stop_mac(slot[1], stop_mac(slot[0], failure));
 }

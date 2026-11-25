@@ -355,7 +355,7 @@ static u8 pci_driver(const BootPciInfo *dev) {
     return BOOT_PCI_UNCLAIMED;
 }
 
-static void console_decimal(u32 value) {
+void console_decimal(u32 value) {
     u8 digits[10];
     usize n = 0;
     do { digits[n++] = (u8)('0' + value % 10); } while (value /= 10);
