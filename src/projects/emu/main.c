@@ -251,6 +251,10 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
 #endif
     if ((net_local == 0) != (net_peer == 0) || (net_local && net_local == net_peer))
         die("emu: --net-local and --net-peer require two distinct UDP ports");
+#ifdef _WIN32
+    if (net_local) die("emu: UDP networking is not available on Windows");
+    if (stdin_mode) die("emu: --stdin is not available on Windows; use --serial-input");
+#endif
     u64 load_started = timed ? time_ns() : 0;
     Arena *files = arena_create(2 * IMAGE_MAX + MiB, 0);
     if (!files) die("emu: cannot reserve image input arena");
@@ -286,7 +290,9 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         elf ? multiboot2_load(cpus, ram, ram_size, image.data, image.size) :
         multiboot_load(cpus, ram, ram_size, image.data, image.size);
     if (error) die(error);
+#ifndef _WIN32
     cpus->random = platform_random_bytes;
+#endif
     if (apic) linux_apic_tables(cpus, cpu_count);
     arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
@@ -295,8 +301,10 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
 #ifdef __APPLE__
     if (host_workers) pc_start_workers(&pc, ctx);
 #endif
+#ifndef _WIN32
     i64 net_socket = -1;
     if (net_local) pc_attach_udp(&pc, net_local, net_peer, &net_socket);
+#endif
     pc.acpi_power = apic;
     if (rtc_host) {
         u64 now = platform_unix_seconds();
@@ -317,7 +325,9 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     }
     pc.serial_mark = serial_mark;
     pc.mark_size = serial_mark_size;
+#ifndef _WIN32
     u8 stream[1024];
+#endif
     X86Stop state;
     bool handed_off = false;
     u64 running_since = timed ? time_ns() : 0, trace_left = trace, steps = 0;
@@ -368,10 +378,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 pc_raise(&pc, IRQ_KEYBOARD);
                 if (cpu_count > 1 && pc_cpu_wake_pending(&pc)) continue;
             }
+#ifdef _WIN32
+            bool serial_wait = false;
+#else
             bool serial_ready = bsp_eligible && pc_irq_unmasked(&pc, IRQ_SERIAL) && (pc.uart.regs[1] & 1);
             bool serial_wait = stdin_mode && serial_ready && !pc.uart.left &&
                 !cpus->irq_pending && !cpus->apic.ready &&
                 ((!is_linux && !net_local && cpu_count == 1) || platform_stdin_ready());
+#endif
             bool advance_timer = pc.delivered[IRQ_PIT] < pit_goal || (is_linux && !serial_wait);
             u64 next = advance_timer && pc_irq_unmasked(&pc, IRQ_PIT) ? cpus->bus_deadline : USIZE_MAX;
             if (!serial_wait && !net_host_clock) next = min_size(next, pc_apic_wake(&pc));
@@ -380,6 +394,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                 if (cpu_count > 1) continue;
                 pc_tick(&pc);
             }
+#ifndef _WIN32
             if (!cpus->irq_pending && !cpus->apic.ready && stdin_mode && (!net_local || serial_wait)) {
                 if (!budget) { state = X86_LIMIT; break; }
                 if (!serial_ready)
@@ -394,6 +409,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
                     if (!is_linux && !(pc.uart.regs[4] & 8)) pc_raise(&pc, IRQ_SERIAL);
                 }
             }
+#endif
         }
         if (cpu_count > 1 && state == X86_HALTED && pc_cpu_wake_pending(&pc)) continue;
         if ((cpus->irq_pending || cpus->apic.ready) && x86_irq_ready(cpus)) {

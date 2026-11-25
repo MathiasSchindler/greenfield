@@ -1,0 +1,23 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtAllocateVirtualMemory
+    NtClose
+    NtCreateFile
+    NtCreateIoCompletion
+    NtDelayExecution
+    NtFreeVirtualMemory
+    NtQueryPerformanceCounter
+    NtQuerySystemTime
+    NtReadFile
+    NtRemoveIoCompletionEx
+    NtSetInformationFile
+    NtSetIoCompletion
+    NtTerminateProcess
+    NtWaitForSingleObject
+    NtWriteFile
+    RtlDosPathNameToNtPathName_U_WithStatus
+    RtlFreeUnicodeString
+    RtlGetCurrentPeb
+    RtlGetVersion
+    RtlUnicodeToUTF8N
+    RtlUTF8ToUnicodeN

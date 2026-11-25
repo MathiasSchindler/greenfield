@@ -49,6 +49,14 @@ certified implementation of every requirement in the specifications:
   when already 64 KiB aligned; otherwise they release it and use padded
   alignment. Linux's additional 2 MiB alignment rule is unchanged. The clock
   reads `cntvct_el0`, scaled by `cntfrq_el0`.
+- [os_windows.c](../../src/shared/os_windows.c) and
+  [io_windows.c](../../src/shared/io_windows.c): Windows 11 ARM64 PE startup,
+  loader-initialized stack canary, `Nt` virtual memory operations and clocks,
+  and completion-port file reads. The
+  [emulator build](../../src/projects/emu/README.md#native-windows-arm64)
+  imports only `ntdll.dll`. The file queue supports one pending operation and
+  one open handle at a time. General I/O, host threading, and Windows x86-64
+  are not implemented.
 - [src/linker](../../src/linker/): a narrow C11 Mach-O ARM64 linker, including
   checked object parsing, symbol resolution, branch/page/GOT relocations,
   writable-data pointer rebases, W^X segments and SHA-256 ad-hoc signing.
@@ -147,10 +155,11 @@ and native backend. Release benchmarks have run at widths 1, 2, 4 and 8; see
 
 Linux x86-64 and AArch64 release, debug and stress profiles have been
 cross-built and passed ELF link audits. These results are not execution
-validation. Linux execution and Windows implementation remain deferred.
+validation. Native Windows ARM64 checks cover the PE audit, canary, memory
+recovery, Unicode image paths, and an x86-64 Greenfield shell command.
 
-The prototype does not enable CET shadow stacks or AArch64 GCS, and does not
-advertise compatibility with them. x86-64 recovery explicitly rejects an
+The Linux and macOS prototypes do not enable CET shadow stacks or AArch64
+GCS, and do not advertise compatibility with them. x86-64 recovery explicitly rejects an
 already active shadow stack. It does use static PIE, canaries, branch landing
 pads, AArch64 return-address signing, non-executable stacks and no
 writable/executable mappings. Hardware-control-stack recovery needs an

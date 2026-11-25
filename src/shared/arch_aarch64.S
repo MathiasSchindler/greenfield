@@ -1,3 +1,24 @@
+#ifdef _WIN32
+#define AARCH64_ENTRY(name) .text; .p2align 2; .globl name; name:
+AARCH64_ENTRY(__chkstk)
+    hint #34
+    // Windows passes the frame size in 16-byte units in x15.
+    mov x16, sp
+    lsl x17, x15, #4
+.Lprobe_stack:
+    cmp x17, #4096
+    b.lo .Lprobe_last
+    sub x16, x16, #4096
+    ldr xzr, [x16]
+    sub x17, x17, #4096
+    cbnz x17, .Lprobe_stack
+    ret
+.Lprobe_last:
+    sub x16, x16, x17
+    ldr xzr, [x16]
+    ret
+#else
+#define AARCH64_ENTRY(name) .section .text.name,"ax",@progbits; .globl name; .hidden name; name:
 .section .text._start,"ax",@progbits
 .globl _start
 .hidden _start
@@ -29,11 +50,9 @@ thread_clone:
     brk #1
 .Lclone_return:
     ret
+#endif
 
-.section .text.recover_save,"ax",@progbits
-.globl recover_save
-.hidden recover_save
-recover_save:
+AARCH64_ENTRY(recover_save)
     hint #34
     stp x19, x20, [x0, #0]
     stp x21, x22, [x0, #16]
@@ -50,10 +69,7 @@ recover_save:
     mov w0, #0
     ret
 
-.section .text.recover_jump,"ax",@progbits
-.globl recover_jump
-.hidden recover_jump
-recover_jump:
+AARCH64_ENTRY(recover_jump)
     hint #34
     ldp x19, x20, [x0, #0]
     ldp x21, x22, [x0, #16]
@@ -70,10 +86,7 @@ recover_jump:
     mov w0, #1
     ret
 
-.section .text.memcpy,"ax",@progbits
-.globl memcpy
-.hidden memcpy
-memcpy:
+AARCH64_ENTRY(memcpy)
     hint #34
     mov x3, x0
     cmp x2, #32
@@ -94,10 +107,7 @@ memcpy:
 .Lcopy_done:
     ret
 
-.section .text.memmove,"ax",@progbits
-.globl memmove
-.hidden memmove
-memmove:
+AARCH64_ENTRY(memmove)
     hint #34
     cmp x0, x1
     b.ls memcpy
@@ -113,10 +123,7 @@ memmove:
     b.ne .Lmove_byte
     ret
 
-.section .text.memset,"ax",@progbits
-.globl memset
-.hidden memset
-memset:
+AARCH64_ENTRY(memset)
     hint #34
     mov x3, x0
     dup v0.16b, w1
@@ -136,10 +143,7 @@ memset:
 .Lset_done:
     ret
 
-.section .text.memcmp,"ax",@progbits
-.globl memcmp
-.hidden memcmp
-memcmp:
+AARCH64_ENTRY(memcmp)
     hint #34
     mov x3, x0
     mov w0, #0
@@ -155,9 +159,11 @@ memcmp:
 .Lcomp_done:
     ret
 
+#ifndef _WIN32
 .section .note.gnu.property,"a",@note
 .p2align 3
 .long 4, 16, 5
 .asciz "GNU"
 .long 0xc0000000, 4, 3, 0
 .section .note.GNU-stack,"",@progbits
+#endif

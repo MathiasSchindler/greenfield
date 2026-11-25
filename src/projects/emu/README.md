@@ -8,6 +8,37 @@ as a Multiboot loader would. The guest builds its temporary page tables,
 switches into 64-bit mode, installs permanent page tables, and enters
 ring 3 to run the embedded `init` and `shell` images.
 
+### Native Windows ARM64
+
+On Windows 11 ARM64, run from PowerShell with Clang and LLVM tools on
+`PATH` (`clang`, `ld.lld`, `llvm-dlltool`, and `llvm-readobj`):
+
+```powershell
+.\src\projects\emu\build-windows.ps1 -Check
+```
+
+The result is `build\windows\aarch64\release\emu.exe`. The PE audit checks
+that it imports only `ntdll.dll`; there is no C runtime, Windows SDK
+library, third-party library, or WSL dependency. `-Check` runs an
+x86-64 Multiboot fixture from a Unicode path, tests the serial checkpoint,
+and exercises the runtime's loader canary, virtual memory, and arena
+recovery. To boot a Greenfield Multiboot kernel image and run a command:
+
+```powershell
+.\build\windows\aarch64\release\emu.exe .\build\kernel\x86_64\kernel.bin --serial-input "echo hello`nexit`n"
+```
+
+Pass `-KernelImage .\build\kernel\x86_64\kernel.bin` to the build script
+to verify that boot and shell-command path automatically. Build the image
+with the kernel's `KERNEL_BOOT=multiboot` profile; do not use a UEFI image.
+Redirect stdout and stderr if the terminal does not provide file handles
+usable by the native NT output path. `--stdin`, `--net-local`/`--net-peer`,
+and `--host-workers` are unavailable on Windows. The emulator does not
+advertise guest `RDRAND` or `RDSEED` on Windows because this backend has
+no host entropy API.
+
+### Linux and macOS builds
+
 From the repository root, with the usual Greenfield build tools:
 
 ```sh

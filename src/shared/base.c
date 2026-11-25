@@ -51,8 +51,14 @@ static void report_os(const char *prefix, const char *operation, u32 error) {
     Out o = {0};
     out_text(&o, prefix);
     out_text(&o, operation);
+#ifdef _WIN32
+    out_text(&o, " (NTSTATUS 0x");
+    for (u32 shift = 32; shift; shift -= 4)
+        out_char(&o, "0123456789abcdef"[(error >> (shift - 4)) & 15]);
+#else
     out_text(&o, " (errno ");
     out_u64(&o, error);
+#endif
     out_text(&o, ")\n");
     out_flush(&o, 2);
 }
