@@ -25,6 +25,7 @@ for (const offset of [0xe004, 0xe84f]) registers[1][offset] = 2;
 registers[1][0xe908] = 0x0b; // Boot with a 100 Mb/s link and gigabit advertising off.
 registers[1].writeUInt16LE(0x0c00, 0xb400);
 registers[1].writeUInt16LE(0x0100, 0xb412);
+registers[1][0xc0b0] = 2;
 const received = bytes => ({ status: 'ok', data: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
 const waiting = [];
 let offer = 0, ack = 0, arp = 0, echoes = 0, maxReads = 0, maxFrames = 0, irqWake = false;
@@ -141,6 +142,13 @@ const adapter = {
         async controlTransferIn(setup, size) {
             if (setup.requestType === 'standard') return received(descriptors.get(setup.value).subarray(0, size));
             const reg = registers[setup.index >> 8];
+            if ((setup.index >> 8) === 1 && setup.value >= 0xb000 && setup.value < 0xc000) {
+                assert.equal(size, 4);
+                const lanes = setup.index & 0xff;
+                assert([0x33, 0xcc].includes(lanes), 'PHY reads must set the requested word byte enables');
+                return received(Buffer.from(Array.from({ length: 4 }, (_, i) =>
+                    lanes & (1 << i) ? reg[setup.value + i] : 0)));
+            }
             return received(reg.subarray(setup.value, setup.value + size));
         },
         async controlTransferOut(setup, data) {
@@ -148,6 +156,7 @@ const adapter = {
             for (let i = 0; i < 4; i++) if (setup.index & (1 << i)) reg[setup.value + i] = data[i];
             if (setup.value === 0xe810) reg[0xe813] &= ~0x10;
             if (setup.index >> 8 === 1 && setup.value === 0xb400 && (reg.readUInt16LE(0xb400) & 0x0200)) {
+                assert.equal(reg[0xc0b0] & 2, 0, 'RTL8153A ECM power saving should be disabled');
                 assert.equal(reg.readUInt16LE(0xb412) & 0x0300, 0x0200);
                 assert.equal(reg.readUInt16LE(0xb408) & 0x01ff, 0x01e1);
                 assert.equal(reg.readUInt16LE(0xb400) & 0x5e00, 0x1200);

@@ -28,7 +28,8 @@ const adapter = {
                 return received(descriptors.get(setup.value).subarray(0, size));
             }
             assert.equal(setup.request, 5);
-            assert.equal(setup.index & 255, 0);
+            assert((setup.index & 255) === 0 || (setup.index === 0x133 || setup.index === 0x1cc) &&
+                setup.value >= 0xb000 && setup.value < 0xc000);
             if (setup.index === 0x100 && setup.value === 0xe610) xidReads++;
             return received(registers[setup.index >> 8].subarray(setup.value, setup.value + size));
         },

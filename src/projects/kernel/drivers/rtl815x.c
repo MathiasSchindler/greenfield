@@ -50,14 +50,23 @@ bool rtl815x_wait(u32 slot, u16 bank, u16 reg, u32 width, u32 mask, u32 expected
     return false;
 }
 
-bool rtl815x_phy_change(u32 slot, u16 reg, u32 clear, u32 set) {
-    return rtl815x_write(slot, RTL815X_PLA, PHY_BANK, 2, reg & 0xf000u) &&
-           rtl815x_change(slot, RTL815X_PLA, (reg & 0xfffu) | 0xb000u, 2, clear, set);
+bool rtl815x_phy_read(u32 slot, u16 reg, u32 *value) {
+    if (reg & 1u) return false;
+    u16 addr = (reg & 0xffcu) | 0xb000u;
+    u32 offset = reg & 2u;
+    u16 index = (u16)(RTL815X_PLA | 0x33u << offset);
+    u8 data[4];
+    // The PHY window needs the requested word's byte enables on reads as well as writes.
+    if (!rtl815x_write(slot, RTL815X_PLA, PHY_BANK, 2, reg & 0xf000u) ||
+        !xhci_rtl815x_control(slot, 0xc0, VENDOR_REG, addr, index, data, sizeof data)) return false;
+    *value = le32(data) >> (offset * 8) & 0xffffu;
+    return true;
 }
 
-bool rtl815x_phy_read(u32 slot, u16 reg, u32 *value) {
-    return rtl815x_write(slot, RTL815X_PLA, PHY_BANK, 2, reg & 0xf000u) &&
-           rtl815x_read(slot, RTL815X_PLA, (reg & 0xfffu) | 0xb000u, 2, value);
+bool rtl815x_phy_change(u32 slot, u16 reg, u32 clear, u32 set) {
+    u32 value;
+    return rtl815x_phy_read(slot, reg, &value) && value != 0xffffu &&
+           rtl815x_write(slot, RTL815X_PLA, (reg & 0xfffu) | 0xb000u, 2, (value & ~clear) | set);
 }
 
 bool rtl815x_reset(u32 slot) {

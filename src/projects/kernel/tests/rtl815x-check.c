@@ -35,15 +35,20 @@ static int nic(u32 slot) {
 
 bool xhci_rtl815x_control(u32 slot, u8 type, u8 request, u16 value, u16 index, void *data, u32 length) {
     bool read = type == 0xc0;
+    bool phy = (index & 0x100u) && value >= 0xb000 && value < 0xc000;
     int adapter = nic(slot);
     if (adapter < 0 || request != 5 || (!read && type != 0x40) || (value & 3) ||
         (length != 4 && (!read || value != 0xc000 || length != 8)) ||
-        (index & 0xfe00u) || (read && (index & 255))) {
+        (index & 0xfe00u) || (read && (phy ? (index & 255) != 0x33 && (index & 255) != 0xcc :
+                                            (index & 255) != 0))) {
         bad_request = true;
         return false;
     }
     u8 *reg = registers[adapter][index >> 8 & 1] + value;
-    if (read) memcpy(data, reg, length);
+    if (read && phy) {
+        u8 *out = data;
+        for (u32 i = 0; i < length; i++) out[i] = index & (1u << i) ? reg[i] : 0;
+    } else if (read) memcpy(data, reg, length);
     else {
         u32 lanes = index & 15u;
         if (!lanes || (index >> 4 & 15u) != lanes) {

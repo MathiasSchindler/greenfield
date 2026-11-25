@@ -1,4 +1,5 @@
 #include "rtl815x.h"
+#include "kernel.h"
 
 enum {
     MII_BMCR = 0xa400, MII_ADVERTISE = 0xa408, MII_CTRL1000 = 0xa412,
@@ -12,12 +13,14 @@ const char *rtl8153_start(u32 slot, u16 xid) {
         PLA_BOOT = 0xe004, USB_U2P3 = 0xb460, USB_POWER = 0xd80a, USB_STATUS = 0xd81a,
         USB_BMU = 0xd4b0, USB_LPM = 0xcfd8, USB_TOLERANCE = 0xd490,
         USB_MSC_TIMER = 0xcbfc, USB_RX_EARLY_TIMEOUT = 0xd42c, USB_RX_EARLY_SIZE = 0xd42e,
-        USB_RX_AGG_TIMER = 0xd432, PLA_TX_PACKET = 0xe615,
+        USB_RX_AGG_TIMER = 0xd432, PLA_TX_PACKET = 0xe615, PLA_DMY_REG0 = 0xc0b0, ECM_ALDPS = 2,
     };
     bool b = xid == 0x6000 || xid == 0x6010;
     if (!b && xid != 0x5c00 && xid != 0x5c10 && xid != 0x5c20 && xid != 0x5c30)
         return "unsupported RTL8153 XID";
 
+    if (xid == 0x5c20 && !rtl815x_change(slot, RTL815X_PLA, PLA_DMY_REG0, 1, ECM_ALDPS, 0))
+        return "RTL8153 could not disable ECM PHY power saving";
     if (!rtl815x_wait(slot, RTL815X_PLA, PLA_BOOT, 2, 2, 2, 2000000000) ||
         !rtl815x_change(slot, RTL815X_USB, USB_POWER, 2, 9, 0) ||
         !rtl815x_change(slot, RTL815X_USB, USB_STATUS, 2, 1, 0) ||
@@ -52,5 +55,10 @@ const char *rtl8153_start(u32 slot, u16 xid) {
         !rtl815x_phy_change(slot, MII_BMCR, BMCR_LOOPBACK | BMCR_POWERDOWN | BMCR_ISOLATE,
                             BMCR_AUTONEG | BMCR_RESTART))
         return "RTL8153 could not advertise gigabit and restart autonegotiation";
+    u32 advertised;
+    if (!rtl815x_phy_read(slot, MII_CTRL1000, &advertised) || advertised == 0xffffu)
+        return "RTL8153 could not read back gigabit advertisement";
+    if (!(advertised & ADVERTISE_1000_FULL))
+        serial_text("kernel: RTL8153 gigabit advertisement did not stick at startup\n");
     return 0;
 }
