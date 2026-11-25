@@ -38,6 +38,7 @@ differential:
     jne .Lfail64
     lea page_line(%rip), %rsi
     call record
+    call decode_alias
     call scalar_extensions
     call numeric_extensions
 
@@ -60,6 +61,7 @@ differential:
     idt_gate 32, timer_irq
     lidt irq_descriptor(%rip)
 
+    call repeat_fault
     pushq $0x102
     popfq
     nop
@@ -135,6 +137,7 @@ after_halt:
     and $~0x10000, %edi  # QEMU TCG can set RF after HLT; debug resumption is outside this probe.
     lea irq_line(%rip), %rsi
     call record
+    call repeat_interrupt
 
     mov $0xc0000080, %ecx
     rdmsr
@@ -226,6 +229,8 @@ program_pit:
     ret
 
 timer_irq:
+    cmpq $rep_irq_site, (%rsp)
+    je .Lrepeat_timer
     mov 8(%rsp), %r10
     cmp $0x23, %r10
     je .Luser_timer
@@ -237,6 +242,26 @@ timer_irq:
     pop %r8
     mov $0x20, %al
     out %al, $0x20
+    iretq
+.Lrepeat_timer:
+    test %ecx, %ecx
+    jz .Lfail64
+    cmp $rep_bytes, %ecx
+    jae .Lfail64
+    lea (%rdi,%rcx), %r10
+    cmp $(rep_base + rep_bytes), %r10
+    jne .Lfail64
+    cmpb $0x5a, -1(%rdi)
+    jne .Lfail64
+    cmpb $0, (%rdi)
+    jne .Lfail64
+    mov $1, %r14d
+    push %rax
+    mov $0xff, %al
+    out %al, $0x21
+    mov $0x20, %al
+    out %al, $0x20
+    pop %rax
     iretq
 .Luser_timer:
     cmp $(ring0_stack - 40), %rsp
@@ -276,6 +301,8 @@ privilege_fault:
     iretq
 
 page_fault:
+    cmpq $rep_fault_site, 8(%rsp)
+    je .Lrepeat_fault
     cmpq $5, (%rsp)
     jne .Lfail64
     cmpq $pf_site, 8(%rsp)
@@ -286,6 +313,85 @@ page_fault:
     movq $after_pf, 8(%rsp)
     add $8, %rsp
     iretq
+.Lrepeat_fault:
+    cmpq $2, (%rsp)
+    jne .Lfail64
+    mov %cr2, %rax
+    cmp $copy_boundary, %rax
+    jne .Lfail64
+    cmp %rax, %rdi
+    jne .Lfail64
+    cmp $0x107028, %rsi
+    jne .Lfail64
+    cmp $8, %ecx
+    jne .Lfail64
+    movabs $0x0123456789abcdef, %rax
+    cmp %rax, copy_boundary - 8
+    jne .Lfail64
+    movq $(copy_boundary + 3), pt_alias + 271 * 8
+    invlpg (copy_boundary)
+    inc %r14d
+    add $8, %rsp
+    iretq
+
+decode_alias:
+    mov $10, %eax
+    call alias_instruction
+    cmp $11, %eax
+    jne .Lfail64
+    movb $0xc8, code_alias + (alias_instruction - load) + 1
+    mov $10, %eax
+    call alias_instruction
+    cmp $9, %eax
+    jne .Lfail64
+    mov %eax, %edi
+    lea alias_line(%rip), %rsi
+    jmp record
+alias_instruction:
+    .byte 0xff, 0xc0   # inc eax; its ModRM byte changes to dec eax via the alias.
+    ret
+
+repeat_fault:
+    movabs $0x0123456789abcdef, %rax
+    mov %rax, 0x107020
+    not %rax
+    mov %rax, 0x107028
+    xor %r14d, %r14d
+    mov $0x107020, %esi
+    mov $(copy_boundary - 8), %edi
+    mov $16, %ecx
+rep_fault_site:
+    rep movsb
+    test %ecx, %ecx
+    jnz .Lfail64
+    cmp $1, %r14d
+    jne .Lfail64
+    mov 0x107028, %rax
+    cmp %rax, copy_boundary
+    jne .Lfail64
+    mov %r14d, %edi
+    lea repeat_fault_line(%rip), %rsi
+    jmp record
+
+repeat_interrupt:
+    call program_pit
+    xor %r14d, %r14d
+    mov $rep_base, %edi
+    mov $rep_bytes, %ecx
+    mov $0x5a, %al
+    sti
+rep_irq_site:
+    rep stosb
+    cli
+    cmp $1, %r14d
+    jne .Lfail64
+    test %ecx, %ecx
+    jnz .Lfail64
+    cmpb $0x5a, rep_base + rep_bytes - 1
+    jne .Lfail64
+    mov %r14d, %edi
+    lea repeat_irq_line(%rip), %rsi
+    jmp record
 
 scalar_extensions:
     mov $0x7fffffff, %eax
@@ -543,6 +649,9 @@ digits: .ascii "0123456789abcdef"
 flags_line: .asciz "arithmetic-carry="
 overflow_line: .asciz "arithmetic-overflow="
 page_line: .asciz "cross-page="
+alias_line: .asciz "decode-after-alias-write="
+repeat_fault_line: .asciz "rep-fault-resume="
+repeat_irq_line: .asciz "rep-interrupt-resume="
 irq_line: .asciz "interrupt-rflags="
 ring_line: .asciz "userspace-cs="
 scalar_line: .asciz "scalar-extensions="

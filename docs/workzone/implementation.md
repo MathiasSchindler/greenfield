@@ -54,9 +54,10 @@ certified implementation of every requirement in the specifications:
   loader-initialized stack canary, `Nt` virtual memory operations and clocks,
   and completion-port file reads. The
   [emulator build](../../src/projects/emu/README.md#native-windows-arm64)
-  imports only `ntdll.dll`. The file queue supports one pending operation and
-  one open handle at a time. General I/O, host threading, and Windows x86-64
-  are not implemented.
+  imports only `ntdll.dll` and accepts redirected byte-stream stdin without
+  adding a worker thread. The file queue supports one pending operation
+  and one open handle at a time. Direct console input, general I/O, host
+  threading, and Windows x86-64 are not implemented.
 - [src/linker](../../src/linker/): a narrow C11 Mach-O ARM64 linker, including
   checked object parsing, symbol resolution, branch/page/GOT relocations,
   writable-data pointer rebases, W^X segments and SHA-256 ad-hoc signing.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 
 const [emu, image, ...options] = process.argv.slice(2);
@@ -41,3 +41,13 @@ async function run(eof) {
 await run(false);
 await run(true);
 console.log('PASS: two guest serial IRQs with delayed stdin, clean exit, and EOF handling');
+
+if (process.platform === 'win32' && !options.length) {
+    const guest = spawnSync(emu, [image, '--stdin'], {
+        stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 8000,
+    });
+    assert.ifError(guest.error);
+    assert.equal(guest.status, 1, guest.stderr);
+    assert.match(guest.stderr, /requires a redirected pipe/);
+    console.log('PASS: Windows rejects non-pipe stdin explicitly');
+}

@@ -82,14 +82,14 @@ emu-check: emu $(EMU_TEST) $(EMU_MINI) $(EMU_DIFF_IMAGE)
 	@output=$$("$(TIMEOUT)" 10 "$(EMU_BIN)" "$(EMU_MINI)") && test "$$output" = 'mini-guest: x86-64 ok'
 	@output=$$("$(TIMEOUT)" 10 "$(EMU_BIN)" "$(EMU_MINI)" --until-serial 'x86-64') && test "$$output" = 'mini-guest: x86-64'
 	@echo 'PASS: standalone Multiboot fixture'
-	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)"
+	node "$(EMU_DIR)/tests/check-differential.mjs" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)"
 
 EMU_QEMU ?= qemu-system-x86_64
 emu-crypto-check: emu $(EMU_CRYPTO_IMAGE)
 	sh "$(EMU_DIR)/tests/check-crypto.sh" "$(EMU_BIN)" "$(EMU_CRYPTO_IMAGE)" "$(TIMEOUT)" "$(EMU_QEMU)"
 
 emu-differential-check: emu $(EMU_DIFF_IMAGE)
-	sh "$(EMU_DIR)/tests/check-differential.sh" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" "$(TIMEOUT)" "$(EMU_QEMU)"
+	node "$(EMU_DIR)/tests/check-differential.mjs" "$(EMU_BIN)" "$(EMU_DIFF_IMAGE)" --qemu "$(EMU_QEMU)"
 
 emu-smp-check: emu
 	$(MAKE) kernel KERNEL_BOOT=multiboot BOOT_TIMING=0 KERNEL_GND=0 KERNEL_NET_TX_FAULT=0

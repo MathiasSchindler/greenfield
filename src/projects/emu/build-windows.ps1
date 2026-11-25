@@ -1,4 +1,4 @@
-param([switch]$Check, [string]$KernelImage)
+param([switch]$Check, [string]$KernelImage, [ValidateRange(1, 100)][int]$BenchmarkRuns, [string]$Qemu)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-Tool {
@@ -27,6 +27,16 @@ function Invoke-Guest {
         if ($child.ExitCode -ne $ExitCode) { throw "$Executable exited $($child.ExitCode): $($stderr.Result)" }
         return @{ Out = $stdout.Result; Err = $stderr.Result }
     } finally { $child.Dispose() }
+}
+
+function Build-Guest {
+    param([string]$Name, [string]$Define = '')
+    $args = @('--target=x86_64-unknown-none-elf', '-c', "$emu\tests\mini-guest.S", '-o', "$build\$Name.o")
+    if ($Define) { $args += "-D$Define" }
+    Invoke-Tool clang $args
+    Invoke-Tool ld.lld (@('-m', 'elf_x86_64', '--no-undefined', '--image-base=0x100000',
+                           '-Ttext=0x100000', '--entry=entry', '--oformat=binary', "$build\$Name.o", '-o', "$build\$Name.bin"))
+    return "$build\$Name.bin"
 }
 
 Push-Location (Join-Path $PSScriptRoot '..\..\..')
@@ -95,11 +105,7 @@ try {
         $null = Invoke-Guest '' -ExitCode 126 -Executable 'windows-unset-cookie.exe'
         Write-Output 'PASS: loader canary, unset-cookie rejection, VM decommit/recommit, and arena recovery'
 
-        Invoke-Tool clang (@('--target=x86_64-unknown-none-elf', '-c', "$emu\tests\mini-guest.S",
-                             '-o', "$build\mini-guest.o"))
-        $image = "$build\mini guest $([char]0x00e4).bin"
-        Invoke-Tool ld.lld (@('-m', 'elf_x86_64', '--no-undefined', '--image-base=0x100000',
-                               '-Ttext=0x100000', '--entry=entry', '--oformat=binary', "$build\mini-guest.o", '-o', $image))
+        $image = Build-Guest "mini guest $([char]0x00e4)"
         $full = Invoke-Guest $image
         if ($full.Out.TrimEnd() -cne 'mini-guest: x86-64 ok') { throw "Unexpected guest output: $($full.Out)" }
         $marker = Invoke-Guest $image '--until-serial "mini-guest: x86-64"'
@@ -108,11 +114,28 @@ try {
         if ($missing.Err -notmatch 'open guest image') { throw "Missing guest diagnostic: $($missing.Err)" }
         Write-Output 'PASS: native Windows ARM64 guest boot, Unicode path, and serial checkpoint'
     }
+    if ($Check -or $Qemu) {
+        $diff = Build-Guest 'emu_differential_guest' 'EMU_DIFFERENTIAL'
+        $diffArgs = @("$emu\tests\check-differential.mjs", "$build\emu.exe", $diff)
+        if ($Qemu) { $diffArgs += @('--qemu', $Qemu) }
+        Invoke-Tool node $diffArgs
+    }
     if ($KernelImage) {
         $boot = Invoke-Guest $KernelImage ('--serial-input "echo windows-arm64-boot' + "`nexit`n" + '"')
         if ($boot.Out -notmatch 'greenfield>' -or $boot.Out -notmatch '(?m)^windows-arm64-boot\r?$') {
             throw "Greenfield shell did not execute the command: $($boot.Out)"
         }
         Write-Output 'PASS: native Windows ARM64 emulator booted Greenfield and ran a shell command'
+        if ($Check) {
+            Invoke-Tool node @("$emu\tests\check-stdin.mjs", "$build\emu.exe", $KernelImage)
+            Invoke-Tool node @("$emu\tests\check-stdin.mjs", "$build\emu.exe", $KernelImage, '--cpus', '2')
+        }
+    }
+    if ($BenchmarkRuns) {
+        if (-not $KernelImage) { throw '-BenchmarkRuns requires -KernelImage' }
+        $loop = Build-Guest 'emu_bench_guest' 'EMU_BENCH'
+        $pages = Build-Guest 'emu_bench_pages' 'EMU_BENCH_PAGES'
+        $rep = Build-Guest 'emu_bench_rep' 'EMU_BENCH_REP'
+        Invoke-Tool node @("$emu\tests\bench.mjs", "$BenchmarkRuns", "$build\emu.exe", $KernelImage, $loop, $pages, $rep)
     }
 } finally { Pop-Location }

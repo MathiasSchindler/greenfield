@@ -11,6 +11,9 @@ u64 platform_thread_id(void);
 int platform_random_bytes(u8 *out, usize len);
 i64 platform_read_stdin(void *buf, usize size);
 bool platform_stdin_ready(void);
+#ifdef _WIN32
+void platform_require_pipe_stdin(void);
+#endif
 u64 platform_unix_seconds(void);
 
 #endif

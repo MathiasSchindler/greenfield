@@ -35,6 +35,7 @@ NT i32 NtWaitForSingleObject(void *, u8, const i64 *);
 NT i32 NtReadFile(void *, void *, void *, void *, NtIoStatus *, void *, u32, const i64 *, const u32 *);
 NT i32 NtWriteFile(void *, void *, void *, void *, NtIoStatus *, const void *, u32, const i64 *, const u32 *);
 NT i32 NtCreateFile(void **, u32, NtObject *, NtIoStatus *, const i64 *, u32, u32, u32, u32, void *, u32);
+NT i32 NtQueryInformationFile(void *, NtIoStatus *, void *, u32, u32);
 NT i32 NtSetInformationFile(void *, NtIoStatus *, void *, u32, u32);
 NT i32 NtCreateIoCompletion(void **, u32, NtObject *, u32);
 NT i32 NtSetIoCompletion(void *, void *, void *, i32, usize);

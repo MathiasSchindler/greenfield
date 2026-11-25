@@ -11,7 +11,8 @@ ring 3 to run the embedded `init` and `shell` images.
 ### Native Windows ARM64
 
 On Windows 11 ARM64, run from PowerShell with Clang and LLVM tools on
-`PATH` (`clang`, `ld.lld`, `llvm-dlltool`, and `llvm-readobj`):
+`PATH` (`clang`, `ld.lld`, `llvm-dlltool`, and `llvm-readobj`). The optional
+checks and benchmarks also use Node.js:
 
 ```powershell
 .\src\projects\emu\build-windows.ps1 -Check
@@ -32,10 +33,15 @@ Pass `-KernelImage .\build\kernel\x86_64\kernel.bin` to the build script
 to verify that boot and shell-command path automatically. Build the image
 with the kernel's `KERNEL_BOOT=multiboot` profile; do not use a UEFI image.
 Redirect stdout and stderr if the terminal does not provide file handles
-usable by the native NT output path. `--stdin`, `--net-local`/`--net-peer`,
-and `--host-workers` are unavailable on Windows. The emulator does not
-advertise guest `RDRAND` or `RDSEED` on Windows because this backend has
-no host entropy API.
+usable by the native NT output path. `--stdin` accepts a redirected
+byte-stream pipe, not a direct Windows console or a file handle. With
+`-Check -KernelImage`, the prompt-driven test sends two commands, checks
+clean shutdown and EOF, and repeats with two guest CPUs. For direct use
+from a terminal, use `--serial-input`. `--net-local`/`--net-peer` and
+`--host-workers` remain unavailable on Windows. The emulator does not
+advertise guest `RDRAND` or `RDSEED` on Windows because this backend has no
+host entropy API. Use QEMU, not this interpreter, for physical USB
+passthrough.
 
 ### Linux and macOS builds
 
@@ -284,6 +290,24 @@ Set `EMU_BASELINE` to an earlier emulator executable to alternate old
 and new runs using the same images and require matching guest instruction
 counts.
 
+On Windows ARM64, run the same four workloads with:
+
+```powershell
+.\src\projects\emu\build-windows.ps1 -KernelImage .\build\kernel\x86_64\kernel.bin -BenchmarkRuns 15
+```
+
+An initial run on Windows 11 ARM64, using the native release build and 15
+samples per workload, measured:
+
+| Workload | Median | p95 |
+| --- | ---: | ---: |
+| Greenfield launch to prompt | 12.60 ms | 15.77 ms |
+| Integer and stack loop | 124.27 ms | 133.67 ms |
+| Four-page read/write loop | 167.93 ms | 195.12 ms |
+| `REP` fill and copy, 256 MiB | 18.85 ms | 21.51 ms |
+
+These are a baseline for that machine, not a Windows-vs-macOS comparison.
+
 `make emu-alpine-bench` measures launch to the first `Linux version` text
 from the same bzImage, including in-guest decompression. It separately
 reports image loading/setup, guest execution through decompressed-kernel
@@ -375,12 +399,29 @@ bytewise path.
 `make emu-differential-check` runs the same [guest probe](tests/differential.inc)
 under both engines and compares its serial results. It covers scalar
 arithmetic and atomic operations, timestamp AUX, SIMD operations and flags,
-CRC32C, split accesses to non-contiguous pages,
-PIT interrupt frames from rings 0 and 3, and the `IRETQ`/`SYSCALL`/`SYSRETQ`
-paths. It also exercises `#DE`, `#UD` on an IST stack, `#GP`, and `#PF`
-with its error code and CR2. Debug resume (RF) is excluded from the
-IRQ flag comparison; QEMU TCG can set it on the halt/interrupt path.
+CRC32C, split accesses to non-contiguous pages, a cached instruction
+modified through a writable alias, and `REP` resumption after a
+page-boundary fault and a PIT interrupt. It also checks PIT interrupt
+frames from rings 0 and 3, the `IRETQ`/`SYSCALL`/`SYSRETQ` paths, and
+`#DE`, `#UD` on an IST stack, `#GP`, and `#PF` with its error code and
+CR2. Debug resume (RF) is excluded from the halt/interrupt flag comparison.
 `make emu-check` runs the probe against expected values without QEMU.
+On Windows, pass `-Qemu PATH_TO_QEMU` to the build script to enable the
+same optional comparison. QEMU is not a runtime dependency.
+
+To compare two hosts, use the same `emu_differential_guest.bin` on both.
+Pass `--record FILE` to the [runner](tests/check-differential.mjs) on
+the first host, then `--compare FILE` on the second:
+
+```text
+node src/projects/emu/tests/check-differential.mjs EMU IMAGE --record result.json
+node src/projects/emu/tests/check-differential.mjs EMU IMAGE --compare result.json
+```
+
+The runner checks repeatability on each host and compares the image SHA-256,
+exit status, full serial output, and guest retired-instruction count
+between hosts. QEMU is compared on serial output and guest exit only;
+its instruction count is not comparable.
 
 ## Other guests
 

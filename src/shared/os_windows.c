@@ -16,7 +16,7 @@ typedef struct ProcessParameters {
 _Static_assert(__builtin_offsetof(ProcessParameters, standard) == 0x20 &&
                __builtin_offsetof(ProcessParameters, command_line) == 0x70, "Windows process parameters");
 
-static void *output[3];
+static void *standard[3];
 static u64 ticks_per_second;
 
 #define DEFAULT_COOKIE 0x00002b992ddfa232ull
@@ -115,14 +115,73 @@ static usize write_native(void *handle, const void *data, u32 bytes) {
     return status == 0 && io.information <= bytes ? io.information : 0;
 }
 
+static bool pipe_eof(i32 status) {
+    return status == NT_EOF || status == (i32)0xc000014bu || // STATUS_PIPE_BROKEN
+           status == (i32)0xc00000b0u || status == (i32)0xc00000b1u; // disconnected or closing
+}
+
+static i32 pipe_info(bool *ready) {
+    enum { FILE_PIPE_LOCAL_INFORMATION = 24, BYTE_STREAM_PIPE = 0, PIPE_CONNECTED = 3 };
+    struct {
+        u32 type, configuration, instances_max, instances, quota_in;
+        u32 available, quota_out, remaining, state, end;
+    } info;
+    NtIoStatus io = {0};
+    i32 status = NtQueryInformationFile(standard[0], &io, &info, sizeof info, FILE_PIPE_LOCAL_INFORMATION);
+    if (status == NT_PENDING) {
+        status = NtWaitForSingleObject(standard[0], 0, 0);
+        if (status != 0) die_os("wait for Windows stdin pipe information", (u32)status);
+        status = io.status;
+    }
+    if (pipe_eof(status)) {
+        *ready = true;
+        return 0;
+    }
+    if (status != 0) return status;
+    if (io.information != sizeof info) die("short Windows stdin pipe information");
+    if (info.type != BYTE_STREAM_PIPE) die("Windows --stdin requires a byte-stream pipe");
+    *ready = info.available || info.state != PIPE_CONNECTED;
+    return 0;
+}
+
+void platform_require_pipe_stdin(void) {
+    bool ready;
+    i32 status = pipe_info(&ready);
+    if (status != 0)
+        die_os("Windows --stdin requires a redirected pipe; use --serial-input for a console", (u32)status);
+}
+
+bool platform_stdin_ready(void) {
+    bool ready;
+    i32 status = pipe_info(&ready);
+    if (status != 0) die_os("query Windows stdin pipe", (u32)status);
+    return ready;
+}
+
+i64 platform_read_stdin(void *buf, usize size) {
+    if (!size) return 0;
+    u32 bytes = (u32)min_size(size, 0x7fffffffu);
+    NtIoStatus io = {0};
+    i32 status = NtReadFile(standard[0], 0, 0, 0, &io, buf, bytes, 0, 0);
+    if (status == NT_PENDING) {
+        status = NtWaitForSingleObject(standard[0], 0, 0);
+        if (status != 0) die_os("wait for Windows stdin pipe", (u32)status);
+        status = io.status;
+    }
+    if (pipe_eof(status)) return 0;
+    if (status < 0) return status;
+    if (status != 0 || io.information > bytes) die("invalid Windows stdin pipe completion");
+    return (i64)io.information;
+}
+
 void write_all(u32 fd, const void *data, usize size) {
     const u8 *p = data;
     if (!fd || fd > 2) die("Windows: invalid output descriptor");
     while (size) {
-        usize written = write_native(output[fd], p, (u32)min_size(size, 0x7fffffffu));
+        usize written = write_native(standard[fd], p, (u32)min_size(size, 0x7fffffffu));
         if (!written) {
             static const char message[] = "fatal: Windows output write failed; try redirecting stdout and stderr\n";
-            if (fd != 2) (void)write_native(output[2], message, sizeof message - 1);
+            if (fd != 2) (void)write_native(standard[2], message, sizeof message - 1);
             process_exit(74);
         }
         p += written;
@@ -179,7 +238,7 @@ static void start(void) {
     const u8 *peb = RtlGetCurrentPeb();
     const ProcessParameters *params = *(const ProcessParameters *const *)(peb + 0x20);
     if (!params || params->size < sizeof *params || !(params->flags & 1)) process_exit(125);
-    for (u32 i = 0; i < 3; i++) output[i] = params->standard[i];
+    for (u32 i = 0; i < 3; i++) standard[i] = params->standard[i];
 
     i64 ticks, hz;
     i32 status = NtQueryPerformanceCounter(&ticks, &hz);

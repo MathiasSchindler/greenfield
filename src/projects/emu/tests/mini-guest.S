@@ -17,7 +17,12 @@
 .set task_state, irq_table + 0x300
 .set event_gdt, irq_table + 0x400
 .set tick_seen, 0x107080
-.set ram_end, ist_stack
+.set code_alias, 0x10d000
+.set copy_boundary, 0x10f000
+.set pt_alias, 0x110000
+.set rep_base, 0x200000
+.set rep_bytes, 16 * 1024 * 1024
+.set ram_end, pt_alias
 #endif
 .set flags, 0x10002
 .long 0x1badb002, flags, -(0x1badb002 + flags), load, load, image_end, ram_end, entry
@@ -41,6 +46,14 @@ entry:
     movl $0x10a003, pt + 266 * 8
     movl $0x10b003, pt + 267 * 8
     movl $0x10c003, pt + 268 * 8
+    movl $(load + 3), pt + 269 * 8
+    movl $0x10e003, pt + 270 * 8
+    movl $(pt + 3), pt + 272 * 8
+    .set i, 1
+    .rept 8
+    movl $(i * 0x200000 + 0x83), pd + i * 8
+    .set i, i + 1
+    .endr
 #else
     movl $(pdpt + 3), pml4
     movl $(pd + 3), pdpt
