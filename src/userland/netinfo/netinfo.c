@@ -21,6 +21,7 @@ BOOT_MAIN void _start(const BootArgs *args) {
     else if (info.state == BOOT_NET_UNSUPPORTED) COMMAND_TEXT("driver: none (unsupported PCI network device)\n");
     else {
         if (info.driver == BOOT_PCI_RTL8168) COMMAND_TEXT("driver: rtl8168h");
+        else if (info.driver == BOOT_PCI_RTL8153) COMMAND_TEXT("driver: rtl8153");
         else COMMAND_TEXT("driver: virtio-net");
         if (info.state == BOOT_NET_INACTIVE) COMMAND_TEXT(" (not active)");
         COMMAND_TEXT("\n");

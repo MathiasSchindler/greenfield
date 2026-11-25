@@ -13,16 +13,16 @@ enum {
 
 typedef struct Ring { u64 next; bool cycle; } Ring;
 typedef struct Trb { u64 addr, ptr; u32 status, control; } Trb;
-typedef struct Request { u64 setup, addr, event; u32 endpoint, size, kind; bool in; } Request;
+typedef struct Request { u64 setup, addr, event; u32 endpoint, size, kind; bool in, posted; } Request;
 static struct {
     X86 *cpu;
     Ring commands, ep[32];
-    Request request;
+    Request request[2];
     u32 regs[DB / 4], event_count, event_next;
     u64 events;
     u16 pci_command;
-    bool slot, port_enabled, event_cycle;
-    u8 payload[MAX_TRANSFER];
+    bool slot, port_enabled, event_cycle, superspeed, background_rx;
+    u8 payload[2][MAX_TRANSFER];
 } xhci;
 
 static const u8 *dma(u64 addr, usize size) {
@@ -83,7 +83,7 @@ static bool contexts(u64 addr, bool address) {
     u32 add = (u32)little_get(in + 4, 4);
     if (!out || !dma(out, 32 * 32) || (out < addr + 33 * 32 && addr < out + 32 * 32) ||
         !(add & 1) || (address && (add != 3 || !xhci.port_enabled ||
-        (little_get(in + 36, 4) >> 16 & 255) != 1))) return false;
+        (little_get(in + 36, 4) >> 16 & 255) != (xhci.superspeed ? 2u : 1u)))) return false;
     if (!x86_dma_write(xhci.cpu, out, in + 32, 32)) return false;
     for (u32 ep = 1; ep < 32; ep++) {
         if (!(add & (1u << ep))) continue;
@@ -128,7 +128,7 @@ static bool command(void) {
 
 static bool transfer(u32 ep) {
     Trb trb, data;
-    if (!xhci.slot || !ep || ep >= 32 || xhci.request.kind || !take(&xhci.ep[ep], &trb)) return false;
+    if (!xhci.slot || !ep || ep >= 32 || !take(&xhci.ep[ep], &trb)) return false;
     Request request = {.endpoint = ep, .event = trb.addr};
     u32 type = trb.control >> 10 & 63;
     if (ep == 1) {
@@ -153,9 +153,10 @@ static bool transfer(u32 ep) {
         request.addr = trb.ptr;
     }
     const u8 *buffer = dma(request.addr, request.size);
-    if (request.size > sizeof xhci.payload || !buffer) return false;
-    if (!request.in && request.size) memcpy(xhci.payload, buffer, request.size);
-    xhci.request = request;
+    u32 lane = xhci.background_rx && request.kind == BULK && request.in;
+    if (xhci.request[lane].kind || request.size > MAX_TRANSFER || !buffer) return false;
+    if (!request.in && request.size) memcpy(xhci.payload[lane], buffer, request.size);
+    xhci.request[lane] = request;
     // Yield to JavaScript before the guest polls the completion ring again.
     xhci.cpu->event_at = 0;
     return true;
@@ -165,9 +166,11 @@ static void reset(void) {
     memset(xhci.regs, 0, sizeof xhci.regs);
     memset(xhci.ep, 0, sizeof xhci.ep);
     xhci.commands = (Ring){0};
+    memset(xhci.request, 0, sizeof xhci.request);
     xhci.event_count = xhci.event_next = 0;
     xhci.event_cycle = true;
-    xhci.port_enabled = xhci.slot = false;
+    xhci.slot = false;
+    xhci.port_enabled = xhci.superspeed;
 }
 
 static bool mmio(void *bus, u32 offset, u32 width, bool write, u64 *value) {
@@ -183,7 +186,7 @@ static bool mmio(void *bus, u32 offset, u32 width, bool write, u64 *value) {
     if (write) {
         if (offset < OP) return false;
         if (offset == OP && (*value & 2)) { reset(); return true; }
-        if (offset == PORT) {
+        if (offset == (xhci.superspeed ? PORT + 16 : PORT)) {
             if (*value & 16) xhci.port_enabled = true;
             return true;
         }
@@ -196,24 +199,30 @@ static bool mmio(void *bus, u32 offset, u32 width, bool write, u64 *value) {
     }
     switch (offset) {
     case 0: *value = 0x01000000u | OP; break;
-    case 4: *value = 0x01000101; break; // One root port, interrupter and slot.
+    case 4: *value = (xhci.superspeed ? 0x02000000u : 0x01000000u) | 0x101; break;
     case 0x10: *value = 0x00100001; break; // 32-byte contexts; protocol capability at 0x40.
     case 0x14: *value = DB; break;
     case 0x18: *value = RT; break;
-    case 0x40: *value = 0x02000002; break;
+    case 0x40: *value = xhci.superspeed ? 0x02000402u : 0x02000002u; break;
     case 0x44: *value = 0x20425355; break;
     case 0x48: *value = 0x101; break;
+    case 0x50: *value = xhci.superspeed ? 0x03000002u : 0; break;
+    case 0x54: *value = 0x20425355u; break;
+    case 0x58: *value = 0x102; break;
     case OP + 4: *value = !(xhci.regs[OP / 4] & 1); break;
     case OP + 8: *value = 1; break;
-    case PORT: *value = 1u | 1u << 9 | 3u << 10 | (xhci.port_enabled ? 2u : 0u); break;
+    case PORT: *value = 1u << 9 | (xhci.superspeed ? 0 : 1u | 3u << 10 | (xhci.port_enabled ? 2u : 0u)); break;
+    case PORT + 16: *value = xhci.superspeed ? 3u | 1u << 9 | 4u << 10 : 0; break;
     default: *value = xhci.regs[offset / 4]; break;
     }
     return true;
 }
 
-bool usb_xhci_attach(X86 *cpu) {
+bool usb_xhci_attach(X86 *cpu, bool superspeed, bool background_rx) {
     if (xhci.cpu || cpu->mmio) return false;
     xhci.cpu = cpu;
+    xhci.superspeed = superspeed;
+    xhci.background_rx = background_rx;
     reset();
     cpu->mmio = mmio;
     cpu->mmio_base = EMU_XHCI_BAR;
@@ -239,24 +248,36 @@ bool usb_xhci_pci(u32 addr, u32 byte, u32 width, bool write, u32 *value) {
     return true;
 }
 
-bool usb_xhci_pending(void) { return xhci.request.kind != 0; }
+bool usb_xhci_pending(void) {
+    return xhci.request[0].kind || (xhci.request[1].kind && !xhci.request[1].posted);
+}
 
 #define EXPORT(name) __attribute__((export_name(#name)))
-EXPORT(usb_kind) u32 usb_kind(void) { return xhci.request.kind; }
-EXPORT(usb_setup) u64 usb_setup(void) { return xhci.request.setup; }
-EXPORT(usb_pipe) u32 usb_pipe(void) { return xhci.request.endpoint >> 1 | (xhci.request.in ? 0x80u : 0); }
-EXPORT(usb_size) u32 usb_size(void) { return xhci.request.size; }
-EXPORT(usb_buffer) u32 usb_buffer(void) { return (u32)(usize)xhci.payload; }
+EXPORT(usb_lane) u32 usb_lane(void) { return xhci.request[0].kind ? 0 : 1; }
+EXPORT(usb_kind) u32 usb_kind(u32 lane) { return xhci.request[lane].kind; }
+EXPORT(usb_setup) u64 usb_setup(u32 lane) { return xhci.request[lane].setup; }
+EXPORT(usb_pipe) u32 usb_pipe(u32 lane) { return xhci.request[lane].endpoint >> 1 | (xhci.request[lane].in ? 0x80u : 0); }
+EXPORT(usb_size) u32 usb_size(u32 lane) { return xhci.request[lane].size; }
+EXPORT(usb_buffer) u32 usb_buffer(u32 lane) { return (u32)(usize)xhci.payload[lane]; }
+EXPORT(usb_posted) bool usb_posted(u32 lane) {
+    if (lane > 1 || !xhci.request[lane].kind || xhci.request[lane].posted) return false;
+    xhci.request[lane].posted = true;
+    if (lane) x86_set_bus_deadline(xhci.cpu, xhci.cpu->bus_deadline);
+    return true;
+}
 
-EXPORT(usb_complete) bool usb_complete(u32 result, u32 size) {
-    Request request = xhci.request;
-    if (!request.kind || result > 2 || size > request.size || (result && size)) return false;
+EXPORT(usb_complete) bool usb_complete(u32 lane, u32 result, u32 size) {
+    if (lane > 1) return false;
+    Request request = xhci.request[lane];
+    if (!request.kind || !request.posted || result > 2 || size > request.size || (result && size)) return false;
     u32 code = result == 1 ? STALL : result == 2 ? USB_ERROR : SUCCESS;
     if (!result && size != request.size)
         code = request.kind == BULK && request.in ? SHORT : USB_ERROR;
-    if (!result && request.in && size && !x86_dma_write(xhci.cpu, request.addr, xhci.payload, size)) return false;
-    if (!event(request.event, code, request.size - size, TRANSFER, request.endpoint, 1)) return false;
-    xhci.request = (Request){0};
-    x86_set_bus_deadline(xhci.cpu, xhci.cpu->bus_deadline);
+    if (xhci.regs[OP / 4] & 1) {
+        if (!result && request.in && size && !x86_dma_write(xhci.cpu, request.addr, xhci.payload[lane], size)) return false;
+        if (!event(request.event, code, request.size - size, TRANSFER, request.endpoint, 1)) return false;
+    }
+    xhci.request[lane] = (Request){0};
+    if (!usb_xhci_pending()) x86_set_bus_deadline(xhci.cpu, xhci.cpu->bus_deadline);
     return true;
 }

@@ -40,6 +40,12 @@ KERNEL_UEFI_LENOVO_XHCI ?= 0
 KERNEL_UEFI_RTL8168_TEST ?= 0
 KERNEL_UEFI_RTL815X_TEST ?= 0
 KERNEL_EMU_RTL8152 ?= 0
+KERNEL_EMU_RTL8153_NET ?= 0
+ifneq ($(KERNEL_EMU_RTL8153_NET),0)
+ifneq ($(KERNEL_BOOT):$(KERNEL_EMU_RTL8152):$(KERNEL_EMU_RTL8153_NET),multiboot:0:1)
+$(error KERNEL_EMU_RTL8153_NET=1 requires Multiboot without KERNEL_EMU_RTL8152)
+endif
+endif
 ifneq ($(KERNEL_EMU_RTL8152),0)
 ifneq ($(KERNEL_BOOT):$(KERNEL_EMU_RTL8152),multiboot:1)
 $(error KERNEL_EMU_RTL8152=1 requires Multiboot)
@@ -155,6 +161,7 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),/rtl8168-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),/rtl815x-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_EMU_RTL8152)),/emu-rtl8152)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_EMU_RTL8153_NET)),/emu-rtl8153-net)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),/rtl8168-net)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),/amdvi)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
@@ -208,6 +215,10 @@ KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
 ifeq ($(KERNEL_EMU_RTL8152),1)
 OBJECTS += $(addprefix $(BUILD)/,xhci.o rtl8152.o rtl8153.o rtl815x.o)
 KERNEL_FLAGS += -DEMU_RTL8152 -DUEFI_RTL815X_TEST
+endif
+ifeq ($(KERNEL_EMU_RTL8153_NET),1)
+OBJECTS += $(addprefix $(BUILD)/,xhci.o rtl8152.o rtl8153.o rtl815x.o)
+KERNEL_FLAGS += -DEMU_RTL8153_NET -DUEFI_RTL815X_TEST
 endif
 BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
 programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)

@@ -5,6 +5,9 @@
 #include "elf.h"
 #include "drivers/virtio_net.h"
 #include "drivers/rtl8168.h"
+#ifdef EMU_RTL8153_NET
+#include "drivers/rtl815x.h"
+#endif
 #ifdef UEFI_AMDVI
 #include "drivers/amdvi.h"
 #endif
@@ -33,7 +36,10 @@ static BootNetConfig network_config = {
 };
 static u32 config_generation;
 
-#ifdef UEFI_RTL8168_NET
+#ifdef EMU_RTL8153_NET
+#define NIC(op, ...) rtl8153_net_##op(__VA_ARGS__)
+void net_select_rtl8153(void) { network_config = (BootNetConfig){0}; }
+#elif defined(UEFI_RTL8168_NET)
 static bool rtl_selected;
 #define NIC(op, ...) (rtl_selected ? rtl8168_##op(__VA_ARGS__) : virtio_net_##op(__VA_ARGS__))
 void net_select_rtl8168(void) {
@@ -50,6 +56,9 @@ bool net_tx_ready(void) { return NIC(tx_ready); }
 u64 net_deadline(void) { return NIC(deadline); }
 
 bool net_ready(void) {
+#ifdef EMU_RTL8153_NET
+    return net_rx_ready();
+#endif
 #ifdef UEFI_RTL8168_NET
     if (rtl_selected) return !rtl8168_active() || net_rx_ready() || net_tx_ready();
 #endif
@@ -57,6 +66,9 @@ bool net_ready(void) {
 }
 
 u32 net_irq(void) {
+#ifdef EMU_RTL8153_NET
+    return 0;
+#endif
 #ifdef UEFI_RTL8168_NET
     if (rtl_selected) return 0;
 #endif
@@ -78,6 +90,9 @@ BootNetInfo net_info(u32 state, u32 driver) {
 }
 
 bool net_service(u64 now) {
+#ifdef EMU_RTL8153_NET
+    return rtl8153_net_service(now);
+#endif
 #ifdef UEFI_RTL8168_NET
     if (rtl_selected) {
 #ifdef UEFI_AMDVI
@@ -393,6 +408,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             status = net_read(current, (u8 *)arg, len, &budget);
             NIC(kick);
         } else {
+#ifdef EMU_RTL8153_NET
+            status = rtl8153_net_write((const u8 *)arg, len);
+#else
 #ifdef UEFI_RTL8168_NET
             if (rtl_selected) {
                 status = rtl8168_queue((const u8 *)arg, len, 0, 0);
@@ -400,6 +418,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             } else
 #endif
                 status = virtio_net_write((const u8 *)arg, len);
+#endif
             if (status > 0) traffic_record(traffic.tx, (const u8 *)arg, len, 0, 0);
         }
         return status;
@@ -429,7 +448,16 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         while (done < count) {
             BootNetFrame *p = &packet[done];
             if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget);
-#ifdef UEFI_RTL8168_NET
+#ifdef EMU_RTL8153_NET
+            else if (!p->tail_len) result = rtl8153_net_write(p->bytes, p->len);
+            else {
+                u8 joined[NET_FRAME_MAX];
+                net_copy(joined, p->bytes, p->len - p->tail_len);
+                net_copy(joined + p->len - p->tail_len, p->tail, p->tail_len);
+                result = rtl8153_net_write(joined, p->len);
+            }
+#else
+#if defined(UEFI_RTL8168_NET)
             else if (rtl_selected)
                 result = rtl8168_queue(p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
 #endif
@@ -447,6 +475,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
                 }
                 result = virtio_net_queue_loan(p->bytes, p->len - p->tail_len, span, spans, current);
             }
+#endif
             if (result <= 0) break;
             if (read) packet[done].len = (u32)result;
             else traffic_record(traffic.tx, p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
@@ -458,6 +487,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     case BOOT_NET_TX_PENDING: {
         if (!current->may_net || !len || len > VM_GRANULE || !user_range(&current->vm, arg, len, false)) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
+#ifdef EMU_RTL8153_NET
+        return 0;
+#endif
 #ifdef UEFI_RTL8168_NET
         if (rtl_selected) return 0;
 #endif

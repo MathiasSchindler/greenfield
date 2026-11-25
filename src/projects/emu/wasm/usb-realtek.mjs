@@ -1,4 +1,5 @@
 export async function usbTransfer(adapter, request) {
+    if (request.lane === 1) return transfer(adapter, request);
     let timer;
     try {
         return await Promise.race([

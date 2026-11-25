@@ -205,6 +205,127 @@ const char *rtl815x_packet_test(u32 slot, u16 product) {
     return stop_mac(slot, failure);
 }
 
+#ifdef EMU_RTL8153_NET
+static u32 net_slot, generation;
+static u8 net_mac[8];
+static const u8 *net_batch;
+static usize net_at, net_end, net_current;
+static u64 net_counts[BOOT_NET_STAT_COUNT];
+
+const char *rtl8153_net_start(u32 slot) {
+    u16 xid;
+    const char *failure = prepare_adapter(slot, RTL8153_PRODUCT, net_mac, &xid);
+    if (failure) return failure;
+    if (!carrier(slot)) return "RTL8153 PHY did not establish carrier";
+    failure = start_mac(slot, xid);
+    if (failure) return stop_mac(slot, failure);
+    if (!xhci_rtl8153_rx_start(slot)) return stop_mac(slot, "RTL8153 could not arm bulk RX");
+    net_slot = slot;
+    generation++;
+    return 0;
+}
+
+bool rtl8153_net_open(u8 *mac) {
+    if (!net_slot) return false;
+    memcpy(mac, net_mac, 6);
+    return true;
+}
+
+static void net_fail(const char *reason) {
+    net_slot = 0;
+    generation++;
+    serial_text(reason);
+    console_byte('\n');
+    xhci_keyboard_stop();
+}
+
+bool rtl8153_net_service(u64 now) {
+    (void)now;
+    if (!net_slot) return false;
+    if (net_at == net_end) {
+        int size = xhci_rtl8153_rx_poll(&net_batch);
+        if (size == -2) return true;
+        if (size < 0) {
+            net_fail("kernel: RTL8153 bulk RX stopped");
+            return false;
+        }
+        net_at = 0;
+        net_end = (usize)size;
+        if (!size && !xhci_rtl8153_rx_start(net_slot)) {
+            net_fail("kernel: RTL8153 could not rearm empty bulk RX");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rtl8153_net_link(void) { return net_slot != 0; }
+bool rtl8153_net_rx_ready(void) { return rtl8153_net_service(0) && net_at < net_end; }
+bool rtl8153_net_tx_ready(void) { return false; }
+u64 rtl8153_net_deadline(void) { return net_slot ? clock_ns() + 1000000 : (u64)-1; }
+u32 rtl8153_net_generation(void) { return generation; }
+u64 rtl8153_net_stat(usize which) { return which < BOOT_NET_STAT_COUNT ? net_counts[which] : 0; }
+
+void rtl8153_net_kick(void) {
+    if (!net_slot || net_at != net_end || !net_end) return;
+    net_at = net_end = 0;
+    if (!xhci_rtl8153_rx_start(net_slot)) net_fail("kernel: RTL8153 could not rearm bulk RX");
+}
+
+i64 rtl8153_net_rx_peek(u8 **frame) {
+    if (!rtl8153_net_service(0)) return BOOT_NOT_FOUND;
+    while (net_at < net_end) {
+        usize left = net_end - net_at;
+        const u8 *entry = net_batch + net_at;
+        u32 status = left >= RX_HEADER ? le32(entry) : 0;
+        u32 size = status & 0x7fff;
+        if (left < RX_HEADER || size < 14 + FCS_BYTES || size > left - RX_HEADER) {
+            net_counts[BOOT_NET_RX_RING_FAULTS]++;
+            serial_text("kernel: malformed RTL8153 RX aggregate\n");
+            net_at = net_end;
+            rtl8153_net_kick();
+            return 0;
+        }
+        net_current = min_size(net_end, (net_at + RX_HEADER + size + 7) & ~(usize)7);
+        if (size <= 1514 + FCS_BYTES && !(status & 0x8000)) {
+            *frame = (u8 *)entry + RX_HEADER;
+            return size - FCS_BYTES;
+        }
+        net_counts[BOOT_NET_RX_REJECTED]++;
+        net_at = net_current;
+    }
+    rtl8153_net_kick();
+    return 0;
+}
+
+void rtl8153_net_rx_release(void) {
+    net_counts[BOOT_NET_RX_ACCEPTED]++;
+    net_at = net_current;
+    rtl8153_net_kick();
+}
+
+i64 rtl8153_net_write(const u8 *frame, usize size) {
+    if (!net_slot) return BOOT_NOT_FOUND;
+    u8 packet[TX_HEADER + 1514];
+    if (size < 14 || size > 1514) return BOOT_INVALID;
+    usize bytes = max_size(size, FRAME_BYTES);
+    // Avoid a USB max-packet multiple without requiring a second zero-length transfer.
+    if ((bytes + TX_HEADER) % 512 == 0) bytes++;
+    for (usize i = 0; i < bytes + TX_HEADER; i++) packet[i] = 0;
+    packet[0] = (u8)bytes;
+    packet[1] = (u8)(bytes >> 8);
+    packet[3] = 0xc0;
+    memcpy(packet + TX_HEADER, frame, size);
+    if (xhci_rtl815x_send(net_slot, packet, (u32)(bytes + TX_HEADER), 1000000000) != (int)(bytes + TX_HEADER)) {
+        net_counts[BOOT_NET_TX_RESETS]++;
+        net_fail("kernel: RTL8153 bulk TX stopped");
+        return BOOT_NOT_FOUND;
+    }
+    net_counts[BOOT_NET_TX_COMPLETED]++;
+    return (i64)size;
+}
+#endif
+
 enum { PAIR_BURST = 4, PAIR_BATCHES = 64, MAX_FRAME = 1514, PAIR_HEADER = 32 };
 static const u16 pair_sizes[] = {
     60, 61, 64, 127, 255, 503, 504, 505, 511, 512, 513, 1015, 1016, 1024, 1025, MAX_FRAME

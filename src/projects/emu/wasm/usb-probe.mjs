@@ -1,12 +1,12 @@
 const vendorId = 0x0bda;
 const products = new Map([[0x8152, 'RTL8152'], [0x8153, 'RTL8153']]);
 
-export async function openRealtek(usb, only8152 = false) {
+export async function openRealtek(usb, targetProduct) {
     const device = await usb.requestDevice({
-        filters: (only8152 ? [0x8152] : [...products.keys()]).map(productId => ({ vendorId, productId })),
+        filters: (targetProduct ? [targetProduct] : [...products.keys()]).map(productId => ({ vendorId, productId })),
     });
     const model = products.get(device.productId);
-    if (device.vendorId !== vendorId || !model || (only8152 && device.productId !== 0x8152))
+    if (device.vendorId !== vendorId || !model || (targetProduct && device.productId !== targetProduct))
         throw new Error('Unsupported Realtek USB device');
 
     await device.open();
@@ -23,7 +23,8 @@ export async function openRealtek(usb, only8152 = false) {
         if (!bulkIn || !bulkOut) throw new Error('The vendor interface is missing bulk IN or OUT');
 
         await device.claimInterface(iface.interfaceNumber);
-        return { device, model, bulkIn: bulkIn.endpointNumber, bulkOut: bulkOut.endpointNumber };
+        return { device, model, bulkIn: bulkIn.endpointNumber, bulkOut: bulkOut.endpointNumber,
+            superspeed: bulkIn.packetSize === 1024 };
     } catch (error) {
         await device.close();
         throw error;

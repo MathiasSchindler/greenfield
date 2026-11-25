@@ -12,8 +12,12 @@ int xhci_keyboard_read(void);
 bool xhci_keyboard_info(BootUsbInfo *out);
 void xhci_keyboard_stop(void);
 
-#ifdef EMU_RTL8152
+#if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
 const char *xhci_emu_test(const PciDevice *dev, volatile void *bar, usize size);
+#endif
+#ifdef EMU_RTL8153_NET
+bool xhci_rtl8153_rx_start(u32 slot);
+int xhci_rtl8153_rx_poll(const u8 **buffer);
 #endif
 
 #ifdef UEFI_RTL815X_TEST

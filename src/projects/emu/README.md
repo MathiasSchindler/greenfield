@@ -80,6 +80,27 @@ MSI, hubs, hotplug, a physical USB reset, or generic USB passthrough. The
 included check exercises the actual kernel and optional controller against
 a simulated WebUSB adapter; it is not evidence of physical cable traffic.
 
+#### Experimental RTL8153 networking
+
+```sh
+make kernel KERNEL_BOOT=multiboot KERNEL_EMU_RTL8153_NET=1
+node src/projects/emu/build-wasm.mjs
+node src/projects/emu/tests/check-wasm-usb-net.mjs
+```
+
+In standalone Chrome or Edge, choose **WebUSB NIC check → Boot with RTL8153
+networking** and select `0bda:8153` (WinUSB on Windows). This profile attaches
+the adapter to Greenfield's network stack instead of running the cable test.
+At the shell, run `dhcp`, then `netinfo` and `ping` followed by the gateway
+address reported by DHCP. The browser keeps the USB handle open until the
+guest exits or the page is closed. Windows does not use this adapter while
+it is bound to WinUSB. Use only a network you are authorized to connect to.
+
+The test script runs the real guest's DHCP and ICMP commands against a
+simulated USB 3 adapter and peer. Physical PHY bring-up, link negotiation,
+and traffic on a real switch are separate checks. There is no hotplug or
+automatic recovery after a failed USB transfer.
+
 ### Native Windows ARM64
 
 On Windows 11 ARM64, run from PowerShell with Clang and LLVM tools on

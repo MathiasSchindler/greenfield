@@ -22,6 +22,9 @@ u64 net_deadline(void);
 void net_select_rtl8168(void);
 #endif
 bool net_link_current(const struct Space *space);
+#ifdef EMU_RTL8153_NET
+void net_select_rtl8153(void);
+#endif
 bool net_owner_ready(const struct Space *space);
 void net_distribute(usize budget);
 void net_space_destroy(struct Space *space);

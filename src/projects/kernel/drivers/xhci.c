@@ -3,6 +3,9 @@
 #ifdef UEFI_RTL815X_TEST
 #include "rtl815x.h"
 #endif
+#ifdef EMU_RTL8153_NET
+#include "net.h"
+#endif
 
 enum {
     RING_SIZE = 64, MAX_SLOTS = 8, MAX_DESCRIPTOR = 512, MAX_HUB_DEPTH = 5, MAX_PROBES = 64,
@@ -69,6 +72,21 @@ static USB_DMA _Alignas(64) u8 rtl_control[2][64];
 static USB_DMA _Alignas(RTL815X_BULK_BYTES) u8 bulk_buffer[RTL815X_BULK_BYTES];
 static bool bulk_failed;
 static u8 usb3_speed_id[256];
+#endif
+#ifdef EMU_RTL8153_NET
+static _Alignas(RTL815X_BULK_BYTES) u8 rx_buffer[RTL815X_BULK_BYTES];
+static u64 pending_rx;
+static int rx_size;
+
+static bool consume_rx(Trb event) {
+    if (!pending_rx || (event.control >> 10 & 63) != TRANSFER_EVENT ||
+        (event.control >> 24) != rtl[1].slot || (event.control >> 16 & 31) != rtl[1].endpoint[1] ||
+        event.ptr != pending_rx) return false;
+    u32 code = event.status >> 24, rest = event.status & 0xffffffu;
+    rx_size = (code == 1 || code == 13) && rest <= sizeof rx_buffer ? (int)(sizeof rx_buffer - rest) : -1;
+    pending_rx = 0;
+    return true;
+}
 #endif
 
 static bool dma_buffer(const void *buffer, usize size, usize align) {
@@ -235,6 +253,9 @@ static bool wait_event_for(u32 type, const Trb *target, Trb *event, u64 budget) 
     do {
         if (next_event(event)) {
             acknowledge_events(false);
+#ifdef EMU_RTL8153_NET
+            if (consume_rx(*event)) continue;
+#endif
             if ((event->control >> 10 & 63) == type && event->ptr == (usize)target)
                 return true;
         } else cpu_relax();
@@ -414,6 +435,27 @@ int xhci_rtl815x_receive(u32 id, const u8 **data, u64 timeout) {
     return bytes;
 }
 
+#ifdef EMU_RTL8153_NET
+bool xhci_rtl8153_rx_start(u32 id) {
+    if (!id || id != rtl[1].slot || pending_rx) return false;
+    rx_size = 0;
+    pending_rx = (usize)push(&rtl[1].rings[1], (usize)rx_buffer, sizeof rx_buffer, NORMAL << 10 | IOC | ISP);
+    put(bells, id * 4, rtl[1].endpoint[1]);
+    return true;
+}
+
+int xhci_rtl8153_rx_poll(const u8 **buffer) {
+    Trb event;
+    while (pending_rx && next_event(&event)) {
+        acknowledge_events(false);
+        (void)consume_rx(event);
+    }
+    if (pending_rx) return -2;
+    *buffer = rx_buffer;
+    return rx_size;
+}
+#endif
+
 static bool configure_realtek(u32 id, u32 speed, u32 len, u32 adapter) {
     if (!control(id, 0x80, 6, 0x200, 0, len) && descriptors[0] == 9 && descriptors[1] == 2 &&
         (descriptors[2] | (u32)descriptors[3] << 8) == len && descriptors[5] == 1) {
@@ -461,6 +503,16 @@ static bool realtek_product(BootUsbInfo info) {
            (info.product == RTL8152_PRODUCT || info.product == RTL8153_PRODUCT);
 }
 
+#ifdef EMU_RTL8153_NET
+static const char *run_realtek_net(void) {
+    if (!rtl[1].slot) return "RTL8153 not found";
+    const char *failure = rtl8153_net_start(rtl[1].slot);
+    if (failure) return failure;
+    net_select_rtl8153();
+    serial_text("kernel: USB RTL8153 ready; run dhcp\n");
+    return 0;
+}
+#else
 static bool run_realtek_test(void) {
     if (!rtl[0].slot && !rtl[1].slot) {
         serial_text("kernel: USB Realtek cable test: adapter not found\n");
@@ -490,11 +542,12 @@ static bool run_realtek_test(void) {
     return disabled;
 }
 #endif
+#endif
 
 static const char *probe_device(UsbPath path, u32 slots);
 
 static bool scan_complete(void) {
-#ifdef UEFI_RTL815X_TEST
+#if defined(UEFI_RTL815X_TEST) && !defined(EMU_RTL8153_NET)
     return keyboard_slot && rtl[0].slot && rtl[1].slot;
 #else
     return keyboard_slot != 0;
@@ -725,6 +778,9 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
             !dma_buffer(rtl_control[i], sizeof rtl_control[i], 64))
             return "invalid Realtek USB ring or control DMA buffer layout";
 #endif
+#ifdef EMU_RTL8153_NET
+    if (!dma_buffer(rx_buffer, sizeof rx_buffer, RTL815X_BULK_BYTES)) return "invalid RTL8153 RX DMA buffer";
+#endif
     for (u32 i = 0; i < slots; i++)
         if (!dma_buffer(devices[i].control, sizeof devices[i].control, 64) ||
             !dma_buffer(devices[i].context, sizeof devices[i].context, 64))
@@ -767,6 +823,9 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     boot_uefi_mark(BOOT_USB_CONTROLLER_READY);
     const char *failure = scan_keyboards(ports, slots, serial_only);
     if (failure) return failure;
+#ifdef EMU_RTL8153_NET
+    return run_realtek_net();
+#else
 #ifdef UEFI_RTL815X_TEST
     // Finish the polled USB cable test before posting the first keyboard transfer.
     if (!run_realtek_test()) return "could not disable Realtek USB slot";
@@ -777,6 +836,7 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     put(op, 0, 5);
     arm_report();
     return 0;
+#endif
 }
 
 static const char *start(const PciDevice *info, volatile void *bar, usize size,
@@ -791,7 +851,11 @@ static const char *start(const PciDevice *info, volatile void *bar, usize size,
     if (owned) {
         controller = info;
         stopped_command = command;
-        if (failure || serial_only) xhci_keyboard_stop();
+        if (failure
+#ifndef EMU_RTL8153_NET
+            || serial_only
+#endif
+        ) xhci_keyboard_stop();
     } else if (!(original & 2)) pci_write16(info, 4, original);
     return failure;
 }
@@ -801,7 +865,7 @@ const char *xhci_keyboard_start(const PciDevice *info, volatile void *bar, usize
     return start(info, bar, size, apic_id, vector, false);
 }
 
-#ifdef EMU_RTL8152
+#if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
 const char *xhci_emu_test(const PciDevice *info, volatile void *bar, usize size) {
     return start(info, bar, size, 0, 0, true);
 }

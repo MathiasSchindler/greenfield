@@ -17,6 +17,21 @@ const char *rtl8152_start(u32 slot, u16 xid);
 const char *rtl8153_start(u32 slot, u16 xid);
 const char *rtl815x_packet_test(u32 slot, u16 product);
 const char *rtl815x_pair_test(u32 slot_8152, u32 slot_8153);
+#ifdef EMU_RTL8153_NET
+const char *rtl8153_net_start(u32 slot);
+bool rtl8153_net_open(u8 *mac);
+bool rtl8153_net_link(void);
+bool rtl8153_net_service(u64 now);
+bool rtl8153_net_rx_ready(void);
+bool rtl8153_net_tx_ready(void);
+u64 rtl8153_net_deadline(void);
+u32 rtl8153_net_generation(void);
+u64 rtl8153_net_stat(usize which);
+i64 rtl8153_net_rx_peek(u8 **frame);
+void rtl8153_net_rx_release(void);
+void rtl8153_net_kick(void);
+i64 rtl8153_net_write(const u8 *frame, usize size);
+#endif
 
 bool rtl815x_read(u32 slot, u16 bank, u16 reg, u32 width, u32 *value);
 bool rtl815x_write(u32 slot, u16 bank, u16 reg, u32 width, u32 value);

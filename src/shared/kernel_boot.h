@@ -92,7 +92,7 @@ typedef struct BootPciInfo {
     u8 bus, slot, function, revision;
     u8 driver;
 } BootPciInfo;
-enum { BOOT_PCI_UNCLAIMED, BOOT_PCI_XHCI, BOOT_PCI_VIRTIO_NET, BOOT_PCI_VIRTIO_BLOCK, BOOT_PCI_RTL8168 };
+enum { BOOT_PCI_UNCLAIMED, BOOT_PCI_XHCI, BOOT_PCI_VIRTIO_NET, BOOT_PCI_VIRTIO_BLOCK, BOOT_PCI_RTL8168, BOOT_PCI_RTL8153 };
 
 typedef struct BootUsbInfo {
     u32 route;

@@ -84,13 +84,13 @@ function startBoot(usb) {
                 void releaseUsb();
                 completion = { result: 2, size: 0 };
             }
-            if (worker === active) active.postMessage({ usbComplete: completion });
+            if (worker === active) active.postMessage({ usbComplete: { ...completion, lane: data.usbRequest.lane } });
             return;
         }
         if (data.output) serial.append(document.createTextNode(data.output));
         if (data.status) status.textContent = data.status;
         if (data.input) enableInput(true);
-        if (usb && (data.input || data.finished)) void releaseUsb();
+        if (usb && (data.finished || (data.input && usb.model === 'RTL8152'))) void releaseUsb();
         terminal.scrollTop = terminal.scrollHeight;
     };
     active.onerror = async event => {
@@ -111,7 +111,8 @@ function startBoot(usb) {
         }
         if (worker === active) status.textContent = detail;
     };
-    active.postMessage({ boot: true, image: usb ? undefined : image.files[0], usb: !!usb });
+    const usbMode = !usb ? 0 : usb.model === 'RTL8152' ? 1 : usb.superspeed ? 3 : 2;
+    active.postMessage({ boot: true, image: usb ? undefined : image.files[0], usb: usbMode });
 }
 
 command.addEventListener('keydown', event => {
@@ -129,10 +130,11 @@ command.addEventListener('keydown', event => {
 
 const probeButton = document.querySelector('#probe-usb');
 const bootUsb = document.querySelector('#boot-usb');
+const bootUsbNet = document.querySelector('#boot-usb-net');
 const usbStatus = document.querySelector('#usb-status');
 
 function setUsbButtons(busy) {
-    probeButton.disabled = bootUsb.disabled = busy || !navigator.usb;
+    probeButton.disabled = bootUsb.disabled = bootUsbNet.disabled = busy || !navigator.usb;
 }
 
 if (!navigator.usb) {
@@ -152,15 +154,17 @@ probeButton.addEventListener('click', async () => {
     }
 });
 
-bootUsb.addEventListener('click', async () => {
+async function attach(product) {
     setUsbButtons(true);
-    usbStatus.textContent = 'Select the RTL8152 for the guest cable test.';
+    usbStatus.textContent = `Select the RTL${product.toString(16)} for Greenfield.`;
     try {
-        attached = await openRealtek(navigator.usb, true);
-        usbStatus.textContent = 'RTL8152 attached for the boot-time cable test. See the serial output for the result.';
+        attached = await openRealtek(navigator.usb, product);
+        usbStatus.textContent = `${attached.model} attached. See the serial output for the result.`;
         startBoot(attached);
     } catch (error) {
-        usbStatus.textContent = `Could not attach RTL8152: ${error.message}`;
+        usbStatus.textContent = `Could not attach adapter: ${error.message}`;
         setUsbButtons(false);
     }
-});
+}
+bootUsb.addEventListener('click', () => attach(0x8152));
+bootUsbNet.addEventListener('click', () => attach(0x8153));

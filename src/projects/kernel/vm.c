@@ -385,8 +385,10 @@ i64 vm_load(VmSpace *s, const u8 *image, const u8 *end, usize *entry) {
     s->root[256] = kernel_root[256];
 #ifdef GREENFIELD_UEFI
     s->root[1] = kernel_root[1];
-    s->root[2] = kernel_root[2];
     s->root[3] = kernel_root[3];
+#endif
+#if defined(GREENFIELD_UEFI) || defined(EMU_RTL8153_NET)
+    s->root[2] = kernel_root[2];
 #endif
     s->pdpt[0] = kernel_pdpt[0];
     s->pdpt[3] = kernel_pdpt[3];

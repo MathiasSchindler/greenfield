@@ -2,11 +2,11 @@
 #include "usb_xhci.h"
 
 enum { RAM_BYTES = 64 * MiB, IMAGE_BYTES = 8 * MiB, INPUT_BYTES = 1024, MAX_SLICE = 1000000 };
-enum { WASM_MORE, WASM_INPUT, WASM_EXIT, WASM_ERROR, WASM_USB };
+enum { WASM_MORE, WASM_INPUT, WASM_EXIT, WASM_ERROR, WASM_USB, WASM_IDLE };
 static u8 ram[RAM_BYTES], image[IMAGE_BYTES], input[INPUT_BYTES];
 static X86 cpu;
 static Pc pc;
-static bool started, stopped;
+static bool started, stopped, network;
 
 __attribute__((import_module("host"), import_name("output")))
 void host_output(u32 offset, u32 size);
@@ -67,7 +67,7 @@ EXPORT(input_offset) u32 input_offset(void) { return (u32)(usize)input; }
 EXPORT(input_capacity) u32 input_capacity(void) { return INPUT_BYTES; }
 EXPORT(retired) u64 retired(void) { return cpu.retired; }
 
-EXPORT(boot) bool boot(u32 size, bool usb) {
+EXPORT(boot) bool boot(u32 size, u32 usb) {
     if (started || !size || size > sizeof image) {
         report("invalid image size or instance already booted");
         return false;
@@ -78,10 +78,12 @@ EXPORT(boot) bool boot(u32 size, bool usb) {
         return false;
     }
     pc_init(&pc, &cpu);
-    if (usb && !usb_xhci_attach(&cpu)) {
+    network = usb >= 2;
+    if (usb && !usb_xhci_attach(&cpu, usb == 3, network)) {
         report("could not attach virtual xHCI");
         return false;
     }
+    if (network) pc.pit_scale = (1000000000u + PIT_HZ / 2) / PIT_HZ;
     started = true;
     return true;
 }
@@ -121,6 +123,11 @@ EXPORT(step) u32 step(u32 budget) {
         if ((cpu.irq_pending || cpu.apic.ready) && x86_irq_ready(&cpu)) {
             if (!pc_deliver(&pc)) goto failed;
         } else if (state == X86_HALTED) {
+            u64 wake = pc_irq_unmasked(&pc, IRQ_PIT) ? cpu.bus_deadline : USIZE_MAX;
+            if (network && wake != USIZE_MAX && x86_irq_ready(&cpu)) {
+                if (wake > cpu.ticks) pc_advance(&pc, wake);
+                return WASM_IDLE;
+            }
             if (awaiting_input()) return WASM_INPUT;
             report("guest halted without serial input enabled");
             stopped = true;

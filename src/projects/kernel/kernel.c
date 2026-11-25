@@ -14,9 +14,12 @@
 #include "cpu.h"
 #include "port.h"
 #include "pci.h"
-#ifdef EMU_RTL8152
+#if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
 #include "emu_xhci.h"
 #include "drivers/xhci.h"
+#endif
+#ifdef EMU_RTL8153_NET
+#include "drivers/rtl815x.h"
 #endif
 #ifdef GREENFIELD_UEFI
 #include "framebuffer.h"
@@ -1081,6 +1084,13 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
             !user_range(&current->vm, arg, len, true)) break;
         scan_pci();
         u32 state = BOOT_NET_ABSENT, driver = BOOT_PCI_UNCLAIMED;
+#ifdef EMU_RTL8153_NET
+        if (rtl8153_net_generation()) {
+            *(BootNetInfo *)arg = net_info(net_link() ? BOOT_NET_UP : BOOT_NET_INACTIVE, BOOT_PCI_RTL8153);
+            frame->rax = 0;
+            return frame;
+        }
+#endif
 #ifdef UEFI_RTL8168_NET
         if (rtl8168_generation()) {
             state = rtl8168_active() ? (net_link() ? BOOT_NET_UP : BOOT_NET_DOWN) : BOOT_NET_INACTIVE;
@@ -1176,7 +1186,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     return frame;
 }
 
-#ifdef EMU_RTL8152
+#if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
 static void emu_usb_test(void) {
     static _Alignas(PAGE) u64 pdpt[512], pd[512], pt[512];
     static const PciDevice dev = {.slot = EMU_XHCI_PCI_SLOT};
@@ -1232,7 +1242,7 @@ static _Noreturn void kernel_start(void) {
 #else
     (void)usb_overlapped;
 #endif
-#ifdef EMU_RTL8152
+#if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
     emu_usb_test();
 #endif
     boot_mark(BOOT_CPU_READY);
