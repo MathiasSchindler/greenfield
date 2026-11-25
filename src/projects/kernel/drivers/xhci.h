@@ -4,13 +4,18 @@
 #include "pci.h"
 #include "kernel_boot.h"
 
-enum { XHCI_QEMU_APERTURE = 16 * 1024, XHCI_LENOVO_APERTURE = 32 * 1024 };
+enum { XHCI_QEMU_APERTURE = 16 * 1024, XHCI_LENOVO_APERTURE = 32 * 1024, XHCI_CONTROLLERS = 3 };
 
-const char *xhci_keyboard_start(const PciDevice *dev, volatile void *bar, usize size,
-                                u32 apic_id, u8 vector);
+bool xhci_prepare(u32 index);
+const char *xhci_input_start(u32 index, const PciDevice *dev, volatile void *bar, usize size,
+                             u32 apic_id, u8 vector);
 int xhci_keyboard_read(void);
-bool xhci_keyboard_info(BootUsbInfo *out);
+void xhci_input_info(BootUsbInput *out);
+bool xhci_claims(u8 bus, u8 slot, u8 function);
 void xhci_keyboard_stop(void);
+#ifdef UEFI_AMDVI
+void xhci_dma_range(u32 index, const u8 **start, const u8 **end);
+#endif
 
 #if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
 const char *xhci_emu_test(const PciDevice *dev, volatile void *bar, usize size);

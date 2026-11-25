@@ -15,6 +15,10 @@ typedef struct TcpMetrics {
     u64 awaiting_data, reclaimed_idle, handshake_timeouts, idle_timeouts;
 } TcpMetrics;
 TcpMetrics tcp_metrics(void);
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+extern BootNetLatency tcp_tx_wait_latency;
+bool tcp_probe_rx(u64 handle, u64 *delivered, u64 *readable);
+#endif
 
 /* For client-first protocols: accept only after receiving request data. */
 bool tcp_listen_requests(unsigned short port);

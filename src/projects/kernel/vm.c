@@ -531,6 +531,18 @@ bool user_range(const VmSpace *s, usize start, usize len, bool write) {
     return true;
 }
 
+#ifdef UEFI_RTL8168_TX_SG
+bool user_image_readonly(const VmSpace *s, usize start, usize len) {
+    if (!len || start < USER_IMAGE || start >= USER_LIMIT || len > USER_LIMIT - start) return false;
+    const u64 expect = PTE_PRESENT | PTE_USER;
+    for (usize addr = start & ~(usize)(PAGE - 1); addr < start + len; addr += PAGE) {
+        const u64 *pte = user_pte(s, addr);
+        if (!pte || (*pte & (expect | PTE_WRITE)) != expect) return false;
+    }
+    return true;
+}
+#endif
+
 i64 vm_reserve_range(VmSpace *s, usize size) {
     if (!size || size % VM_GRANULE || size > USER_HEAP_LIMIT - USER_HEAP)
         return BOOT_INVALID;

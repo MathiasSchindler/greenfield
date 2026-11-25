@@ -101,6 +101,13 @@ typedef struct BootUsbInfo {
     u8 bus, slot, function;
 } BootUsbInfo;
 
+typedef struct BootUsbInput {
+    BootUsbInfo keyboard, mouse;
+    u64 mouse_reports;
+    i64 mouse_x, mouse_y;
+    u8 mouse_buttons;
+} BootUsbInput;
+
 typedef struct BootMemInfo {
     u64 total_kib, free_kib, high_kib, peak_used_kib, alloc_failures, quarantined_kib;
 } BootMemInfo;
@@ -220,6 +227,7 @@ typedef struct BootNetFrame {
     u32 tail_len;
     const u8 *tail;
     u8 bytes[BOOT_NET_FRAME_MAX];
+    u64 delivered_ns; /* Trace builds: set by the kernel on receive. */
 } BootNetFrame;
 
 enum {
@@ -230,10 +238,22 @@ enum {
 typedef struct BootTrafficCount {
     u64 frames, bytes;
 } BootTrafficCount;
+enum { BOOT_NET_LATENCY_BINS = 6 };
+typedef struct BootNetLatency {
+    u64 count[BOOT_NET_LATENCY_BINS];
+} BootNetLatency;
+static inline void boot_net_latency_record(BootNetLatency *hist, u64 ns) {
+    static const u32 bounds[] = {10000, 50000, 100000, 250000, 1000000};
+    usize bin = 0;
+    while (bin < sizeof bounds / sizeof *bounds && ns > bounds[bin]) bin++;
+    hist->count[bin]++;
+}
 typedef struct BootNetTraffic {
     BootTrafficCount rx[BOOT_TRAFFIC_COUNT], tx[BOOT_TRAFFIC_COUNT];
     u64 polls, empty_polls, budget_hits, service_ns, timer_waits, irq_waits, interrupts, endpoint_drops;
+    u64 rx_endpoint_loans, rx_endpoint_loan_fallbacks;
     u64 timer_wakes, polling_wakes;
+    BootNetLatency irq_to_endpoint;
 } BootNetTraffic;
 
 static inline i64 boot_call(usize number, usize arg, usize len) {

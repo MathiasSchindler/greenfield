@@ -24,19 +24,34 @@ u32 rtl8168_generation(void);
 u64 rtl8168_deadline(void);
 u64 rtl8168_stat(usize which);
 bool rtl8168_service(u64 now);
+bool rtl8168_tx_wake_pending(void);
 bool rtl8168_tx_ready(void);
 i64 rtl8168_queue(const u8 *head, usize len, const u8 *tail, usize tail_len);
+#ifdef UEFI_RTL8168_TX_SG
+#include "../net.h"
+
+i64 rtl8168_queue_loan(const u8 *head, usize len, const u8 *tail, usize tail_len,
+                       const NetDmaSpan *parts, u32 count, const void *owner);
+bool rtl8168_loan_busy(u64 addr, usize len);
+void rtl8168_wait_loan(void);
+void rtl8168_end(const void *owner);
+#endif
 void rtl8168_kick(void);
 bool rtl8168_rx_ready(void);
 void rtl8168_rx_release(void);
 i64 rtl8168_rx_peek(u8 **frame);
+#ifdef UEFI_RTL8168_RX_LOAN
+u8 rtl8168_rx_take(void);
+const u8 *rtl8168_rx_data(u8 loan);
+void rtl8168_rx_return(u8 loan);
+#endif
 #ifdef UEFI_RTL8168_MSI
 void rtl8168_enable_msi(u32 apic_id);
 bool rtl8168_msi(void);
 void rtl8168_arm(void);
 void rtl8168_disarm(void);
 bool rtl8168_irq_pending(void);
-void rtl8168_ack(void);
+bool rtl8168_ack(void);
 #endif
 #endif
 

@@ -26,6 +26,10 @@ typedef struct Secure {
 typedef struct Client {
     u64 fd, input_deadline, frame_deadline, send_deadline, durable_at;
     u64 last_edit;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    u64 probe_received_at, probe_dispatched_at;
+    u32 probe_id;
+#endif
     IoOp read, write, close;
     u32 received, size, sent, next, replay_to, http_requests;
     const u8 *tail;
@@ -210,7 +214,16 @@ static void cached_response(Client *c, const char *type, const u8 *bytes, u32 n,
     out_u64(&count, n);
     tx_text(c, "Content-Length: ");
     tx_add(c, count.data, (u32)count.used);
-    tx_text(c, "\r\n\r\n");
+    tx_text(c, "\r\n");
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    if (c->probe_id) {
+        Out timing = {0};
+        docs_platform_probe_header(&timing, c->fd, c->probe_id, c->probe_received_at, c->probe_dispatched_at);
+        tx_add(c, timing.data, (u32)timing.used);
+        c->probe_id = 0;
+    }
+#endif
+    tx_text(c, "\r\n");
     if (immutable) tx_immutable(c, bytes, n);
     else if (n) tx_add(c, bytes, n);
 }
@@ -275,6 +288,18 @@ static void consume(Client *c, u32 n) {
     memmove(c->rx, c->rx + n, c->received);
 }
 
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+static u32 probe_number(const u8 *p, u32 size) {
+    if (!size || size > 9) return 0;
+    u32 id = 0;
+    for (u32 i = 0; i < size; i++) {
+        if (p[i] < '0' || p[i] > '9') return 0;
+        id = id * 10 + (u32)(p[i] - '0');
+    }
+    return id;
+}
+#endif
+
 static void http(Server *s, Client *c) {
     const u8 *p = c->rx;
     u32 size = (u32)min_size(c->received, HTTP_MAX), end = 0;
@@ -282,6 +307,16 @@ static void http(Server *s, Client *c) {
         if (!memcmp(p + i, "\r\n\r\n", 4)) { end = i + 4; break; }
     if (!end) { if (size == HTTP_MAX) c->stop = true; return; }
 
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    const u64 received_at = c->read.os[0];
+    u64 dispatch_at = received_at ? time_ns() : 0;
+    u32 probe_id = 0;
+    bool saw_probe = false;
+    if (received_at) {
+        docs_platform_dispatch(received_at);
+        c->read.os[0] = 0;
+    }
+#endif
     u32 line = line_end(p, 0, end);
     static const char suffix[] = " HTTP/1.1";
     u32 target_end = line >= sizeof suffix - 1 ? line - (sizeof suffix - 1) : 0;
@@ -326,6 +361,11 @@ static void http(Server *s, Client *c) {
             valid = false;
         } else if (case_same(p + at, name, "sec-websocket-version")) {
             version |= same(p + value, n, "13");
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+        } else if (case_same(p + at, name, "x-greenfield-probe")) {
+            probe_id = saw_probe ? 0 : probe_number(p + value, n);
+            saw_probe = true;
+#endif
         } else if (case_same(p + at, name, "sec-websocket-key")) {
             if (key) valid = false;
             key = p + value; key_len = n;
@@ -355,6 +395,13 @@ static void http(Server *s, Client *c) {
         cached_response(c, "text/html; charset=utf-8", asset_html, sizeof asset_html, true,
                         html_cached ? HTML_NOT_MODIFIED : HTML);
     } else if (same(p, line, "GET /health HTTP/1.1")) {
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+        if (received_at && end == c->received && !c->secure) {
+            c->probe_id = probe_id;
+            c->probe_received_at = received_at;
+            c->probe_dispatched_at = dispatch_at;
+        }
+#endif
         health(s, c);
     } else {
         static const struct { const char *name, *type; const u8 *bytes; u32 len; } assets[] = {

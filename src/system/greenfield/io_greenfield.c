@@ -197,6 +197,9 @@ static bool advance(Pending *pending) {
     if (result == TCP_AGAIN) return false;
     if (result == TCP_CLOSED) op->status = IO_ERR_CLOSED;
     else op->result = (u64)result;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    if (op->kind == IO_RECV && result > 0) op->os[0] = time_ns();
+#endif
     return true;
 }
 
@@ -210,6 +213,9 @@ bool io_submit(Io *io, IoOp *op) {
     op->state = IO_PENDING;
     op->status = 0;
     op->result = 0;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    op->os[0] = 0;
+#endif
     op->os[1] = 0;
     if (cancel) {
         Pending *target = 0;

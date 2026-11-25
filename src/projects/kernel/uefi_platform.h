@@ -10,7 +10,6 @@ volatile u32 *uefi_framebuffer_map(const UefiBoot *boot);
 void uefi_pci_init(const AcpiInfo *info, bool qemu, void (*record)(const PciDevice *),
                    const PciDevice *rtl, const bool *ambiguous);
 void uefi_keyboard_init(void);
-bool uefi_usb_info(BootUsbInfo *out);
 void uefi_rtl8168_read(BootRtl8168Info *info);
 #ifdef UEFI_RTL8168_NET
 void uefi_rtl8168_net_init(void);

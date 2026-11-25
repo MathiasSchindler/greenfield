@@ -216,6 +216,20 @@ static int wired(const PciDevice *dev) {
     }
     if (rtl8168_stat(BOOT_NET_RX_ACCEPTED) != 2 * RX_SLOTS - 1 ||
         rtl8168_stat(BOOT_NET_RX_REJECTED) != 1 || rtl8168_rx_ready()) return 47;
+#ifdef UEFI_RTL8168_RX_LOAN
+    u8 loans[8];
+    for (u32 i = 0; i < 8; i++) {
+        rx[i].status = 0x30000040u;
+        if (rtl8168_rx_peek(&frame) != 60) return 55;
+        frame[0] = (u8)(i + 1);
+        loans[i] = rtl8168_rx_take();
+        if (!loans[i] || rtl8168_rx_data(loans[i]) != frame ||
+            rx[i].address == (usize)frame || rx[i].status != 0x80000800u) return 56;
+    }
+    rx[8].status = 0x30000040u;
+    if (rtl8168_rx_peek(&frame) != 60 || rtl8168_rx_take() || rx[8].status != 0x30000040u) return 57;
+    rtl8168_rx_release();
+#endif
     model[0x38] = 0;
     u64 retry = rtl8168_deadline();
     if (!rtl8168_service(retry - 1) || model[0x38] ||
@@ -227,12 +241,56 @@ static int wired(const PciDevice *dev) {
     rtl8168_retry_stopped_tx();
     if (!rtl8168_open(mac) || mac[0] != 2 || mac[5] != 0x9a ||
         rtl8168_deadline() || model_registers[0] != 0x56341202u) return 48;
+#ifdef UEFI_RTL8168_RX_LOAN
+    for (u32 i = 0; i < 8; i++) {
+        const u8 *held = rtl8168_rx_data(loans[i]);
+        if (held[0] != i + 1) return 58;
+        for (u32 j = 0; j < RX_SLOTS; j++) if (rx[j].address == (usize)held) return 59;
+        rtl8168_rx_return(loans[i]);
+    }
+    rx[0].status = 0x30000040u;
+    if (rtl8168_rx_peek(&frame) != 60) return 60;
+    u8 reused = rtl8168_rx_take();
+    if (!reused) return 61;
+    rtl8168_rx_return(reused);
+#endif
     if (rtl8168_queue(head, sizeof head, 0, 0) != 14) return 52;
     model[0x38] = 0;
     if (!rtl8168_service(rtl8168_deadline()) || model[0x38] != 0x40) return 53;
     tx[0].status &= 0x7fffffffu;
     if (!rtl8168_service(rtl8168_deadline()) || rtl8168_deadline() ||
         rtl8168_stat(BOOT_NET_TX_COMPLETED) != 2) return 54;
+#ifdef UEFI_RTL8168_TX_SG
+    u8 body[60] = {17};
+    NetDmaSpan parts[] = {{(usize)body, 31}, {(usize)(body + 31), 29}};
+    for (u32 i = 1; i < TX_SLOTS - 1; i++)
+        if (rtl8168_queue(head, sizeof head, 0, 0) != 14) return 62;
+    if (rtl8168_queue_loan(head, sizeof head, body, sizeof body, parts, 2, body) != 74 ||
+        rtl8168_loan_busy((usize)body, sizeof body) ||
+        ((const u8 *)(usize)tx[TX_SLOTS - 1].address)[sizeof head] != 17) return 63;
+    for (u32 i = 1; i < TX_SLOTS; i++) tx[i].status &= 0x7fffffffu;
+    if (!rtl8168_service(ticks) || rtl8168_stat(BOOT_NET_TX_COMPLETED) != TX_SLOTS + 1) return 64;
+    for (u32 i = 0; i < TX_SLOTS - 1; i++) {
+        if (rtl8168_queue(head, sizeof head, 0, 0) != 14) return 65;
+        tx[i].status &= 0x7fffffffu;
+    }
+    if (!rtl8168_service(ticks)) return 66;
+    u64 completed = rtl8168_stat(BOOT_NET_TX_COMPLETED);
+    if (rtl8168_queue_loan(head, sizeof head, body, sizeof body, parts, 2, body) != 74 ||
+        tx[TX_SLOTS - 1].status != 0xe000000eu || tx[0].status != 0x8000001fu ||
+        tx[1].status != 0x9000001du || tx[0].address != parts[0].addr || tx[1].address != parts[1].addr ||
+        rtl8168_stat(BOOT_NET_DMA_BYTES) != sizeof body) return 67;
+    tx[TX_SLOTS - 1].status &= 0x7fffffffu;
+    tx[0].status &= 0x7fffffffu;
+    if (!rtl8168_service(ticks) || rtl8168_stat(BOOT_NET_TX_COMPLETED) != completed ||
+        !rtl8168_loan_busy((usize)body, 1)) return 68;
+    rtl8168_wait_loan();
+    if (rtl8168_tx_wake_pending()) return 69;
+    tx[1].status &= 0x7fffffffu;
+    if (!rtl8168_service(ticks) || rtl8168_stat(BOOT_NET_TX_COMPLETED) != completed + 1 ||
+        rtl8168_loan_busy((usize)body, sizeof body) || !rtl8168_tx_wake_pending() ||
+        !rtl8168_tx_ready() || rtl8168_tx_wake_pending()) return 70;
+#endif
     u32 messages = driver_messages;
     rx[RX_SLOTS].status = 0x3201c020u;
     if (rtl8168_rx_peek(&frame) != BOOT_NOT_FOUND || rtl8168_rx_ready() || rtl8168_active() ||

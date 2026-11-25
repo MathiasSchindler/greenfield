@@ -25,15 +25,20 @@ if (smep) {
 const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
 const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? (isolated ? "isolated" : "") : "";
 assert(["", "active", "inactive", "isolated"].includes(iommu));
-assert(["", "1", "empty"].includes(hub), "expected KERNEL_UEFI_USB_HUB=1 or empty");
-if (hub === "1") {
+assert(["", "1", "empty", "split"].includes(hub), "expected KERNEL_UEFI_USB_HUB=1, empty or split");
+if (hub === "1" || hub === "split") {
     const keyboard = qemu.indexOf("usb-kbd,bus=xhci.0,port=2");
     assert(keyboard > 0, "USB hub check needs the default UEFI USB keyboard fixture");
+    const keyboardPath = hub === "split" ? "second.0,port=2.2.3" : "xhci.0,port=2.2.3";
     qemu.splice(keyboard - 1, 2,
         "-device", "usb-hub,bus=xhci.0,port=2,ports=3,port-power=on",
-        "-device", "usb-mouse,bus=xhci.0,port=2.1",
-        "-device", "usb-hub,bus=xhci.0,port=2.2,ports=3",
-        "-device", "usb-kbd,bus=xhci.0,port=2.2.3,usb_version=1");
+        "-device", "usb-mouse,bus=xhci.0,port=2.1,usb_version=1");
+    if (hub === "split") qemu.push(
+        "-device", "qemu-xhci,id=unused,msi=on,msix=off",
+        "-device", "qemu-xhci,id=second,msi=on,msix=off",
+        "-device", "usb-hub,bus=second.0,port=2,ports=3");
+    qemu.push("-device", `usb-hub,bus=${hub === "split" ? "second.0" : "xhci.0"},port=2.2,ports=3`,
+        "-device", `usb-kbd,bus=${keyboardPath},usb_version=1`);
 } else if (hub === "empty") {
     const keyboard = qemu.indexOf("usb-kbd,bus=xhci.0,port=2");
     assert(keyboard > 0, "USB hub check needs the default UEFI USB keyboard fixture");
@@ -45,7 +50,7 @@ const dir = await mkdtemp("/tmp/greenfield-uefi-");
 const monitor = join(dir, "qmp"), image = join(dir, "screen.ppm"), qtest = join(dir, "qtest");
 const deadline = AbortSignal.timeout(duration * 1000);
 const downstream = fault !== "0" ? [] : [
-    "-device", "usb-mouse,bus=xhci.0,port=1",
+    ...(hub === "1" || hub === "split" ? [] : ["-device", "usb-mouse,bus=xhci.0,port=1"]),
     "-device", "pcie-root-port,id=inventory-net,chassis=1,slot=1", "-device", "e1000e,bus=inventory-net",
     "-device", "pcie-root-port,id=inventory-disk,chassis=2,slot=2",
     "-blockdev", "driver=null-co,node-name=inventory-media,read-only=on",
@@ -113,7 +118,7 @@ async function checkDeniedDma(command, controller, key, shell) {
         assert(address, `missing DMA fixture symbol ${name}`);
         return BigInt(`0x${address[1]}`);
     };
-    const table = symbol("erst"), target = symbol("__rtl_tx_start");
+    const target = symbol("__rtl_tx_start");
     const [, bus, slot, fn] = controller;
     const id = BigInt(`0x${bus}`) * 256n + BigInt(`0x${slot}`) * 8n + BigInt(fn);
     const ecam = /PCI ECAM base=(0x[\da-f]+)/.exec(output);
@@ -127,7 +132,8 @@ async function checkDeniedDma(command, controller, key, shell) {
         assert.equal(barLo & 7n, 4n);
         const bar = (await read("l", cfg + 0x14n)) << 32n | barLo & ~15n;
         const intr = bar + (await read("l", bar + 0x18n)) + 0x20n;
-        assert.equal(await read("l", intr + 0x10n), table & 0xffffffffn);
+        const table = (await read("l", intr + 0x14n)) << 32n | (await read("l", intr + 0x10n));
+        assert(table && table % 64n === 0n, "invalid xHCI event ring segment table");
         assert(!output.includes("AMD-Vi event type="), "unexpected fault before the denial fixture");
         const guard = [0x1122334455667788n, 0x8877665544332211n];
         await write("q", target, guard[0]);
@@ -323,11 +329,29 @@ async function checkShell(command) {
     };
     const inventory = await verifyInventory(await shell("lspci"));
     assert.equal(await shell("rtl8168"), "rtl8168: no Realtek 10ec:8168 Ethernet controller found\nexit status 1");
-    const usb = await shell("lsusb");
-    const controller = inventory.find(match => match[4] === "1b36" && match[5] === "000d");
-    const route = hub === "1" ? "6 -> hub port 2 -> hub port 3" : hub === "empty" ? "7" : "6";
-    assert(usb.startsWith(`xHCI ${controller[1]}:${controller[2]}.${controller[3]} -> Root port ${route} -> boot keyboard: `));
-    assert.match(usb, /ID 0627:0001 interface=03:01:01 \((?:12|480) Mb\/s\) \(configured devices only\)$/);
+    const controllers = inventory.filter(match => match[4] === "1b36" && match[5] === "000d");
+    assert.deepEqual(controllers.map(match => match[8]),
+        hub === "split" ? ["xhci", "unclaimed", "xhci"] : ["xhci"]);
+    const prefix = (controller, route) => `xHCI ${controller[1]}:${controller[2]}.${controller[3]} -> Root port ${route}`;
+    const nested = hub === "1" || hub === "split";
+    const route = nested ? "6 -> hub port 2 -> hub port 3" : hub === "empty" ? "7" : "6";
+    const [keyboard, mouse, baseline] = (await shell("lsusb")).split("\n");
+    assert(keyboard.startsWith(`${prefix(controllers.at(-1), route)} -> boot keyboard: `));
+    assert.match(keyboard, /ID 0627:0001 interface=03:01:01 \((?:12|480) Mb\/s\) \(configured devices only\)$/);
+    assert(mouse.startsWith(`${prefix(controllers[0], nested ? "6 -> hub port 1" : "5")} -> boot mouse: `));
+    assert.match(mouse, /interface=03:01:02 /);
+    assert.equal(baseline, "Mouse reports: 0; dx=0; dy=0; buttons=0");
+    await command("input-send-event", { events: [
+        { type: "rel", data: { axis: "x", value: 7 } },
+        { type: "rel", data: { axis: "y", value: -4 } },
+        { type: "btn", data: { down: true, button: "left" } },
+    ] });
+    await delay(100, undefined, { signal: deadline });
+    assert.match(await shell("lsusb"), /Mouse reports: [1-9]\d*; dx=7; dy=-4; buttons=1$/);
+    await command("input-send-event", { events: [{ type: "btn", data: { down: false, button: "left" } }] });
+    await delay(100, undefined, { signal: deadline });
+    assert.match(await shell("lsusb"), /Mouse reports: [1-9]\d*; dx=7; dy=-4; buttons=0$/);
+    console.log("PASS: USB boot keyboard and mouse reports on the expected controller and hub ports");
     const log = await shell("dmesg");
     assert.match(log, /^\[\d+\.\d{3} ms\] kernel: UEFI GOP console$/m);
     assert.match(log, /^\[\d+\.\d{3} ms\] kernel: USB HID boot keyboard ready$/m);
@@ -341,20 +365,39 @@ async function checkShell(command) {
     const netinfo = await shell("netinfo");
     if (benchProfile) {
         assert.match(netinfo, /IPv4: static\naddress: 10\.203\.17\.2\nnetmask: 255\.255\.255\.252\n/);
-        assert(output.includes(`docs benchmark (${benchProfile}): wait for the peer to finish.\n` +
-            "Allow about 45 seconds for the standard 0/100 Mb/s run.\n" +
-            "Then type reboot and select the next queued image in GRUB,\n" +
-            "following polling -> MSI -> polling -> MSI for the comparison,\n" +
-            "or select Linux after the last run.\n"));
+        assert(output.includes(`docs benchmark (${benchProfile}): wait for the peer to finish.\n`));
+        assert(output.includes(benchProfile.endsWith("-trace") ?
+            "Allow at least 75 seconds for two 30-second phases.\n" :
+            "Allow about 45 seconds for the standard 0/100 Mb/s run.\n"));
         await waitFor("http://127.0.0.1:18445\n");
-        const request = get(`http://127.0.0.1:${benchPort}/net-benchmark`, {
-            headers: { Host: "127.0.0.1:18445" }, signal: deadline,
-        });
-        const [response] = await once(request, "response");
-        let body = "";
-        for await (const chunk of response.setEncoding("utf8")) body += chunk;
-        assert.equal(response.statusCode, 200);
-        assert.deepEqual(JSON.parse(body), { benchmark: "docs-cable-v1", profile: benchProfile });
+        const metrics = async (path, headers = {}, check = () => {}) => {
+            const request = get(`http://127.0.0.1:${benchPort}${path}`, {
+                headers: { Host: "127.0.0.1:18445", ...headers }, signal: deadline,
+            });
+            const [response] = await once(request, "response");
+            let body = "";
+            for await (const chunk of response.setEncoding("utf8")) body += chunk;
+            assert.equal(response.statusCode, 200);
+            check(response.headers);
+            return JSON.parse(body);
+        };
+        assert.deepEqual(await metrics("/net-benchmark"), { benchmark: "docs-cable-v1", profile: benchProfile });
+        if (benchProfile.endsWith("-trace")) {
+            const before = await metrics("/net-latency");
+            await metrics("/health", { "X-Greenfield-Probe": "873" }, headers => {
+                assert.match(headers["x-greenfield-timing"], /^873(?:,\d+){4}$/);
+            });
+            await metrics("/health", { "X-Greenfield-Probe": "873x" }, headers => {
+                assert.equal(headers["x-greenfield-timing"], undefined);
+            });
+            const after = await metrics("/net-latency");
+            assert.deepEqual(Object.keys(after), ["irq_to_tcp_endpoint", "tcp_read_to_http", "tx_deferral_to_progress"]);
+            for (const hist of Object.values(after))
+                assert(hist.length === 6 && hist.every(n => Number.isSafeInteger(n) && n >= 0));
+            assert.equal(after.tcp_read_to_http.reduce((a, b) => a + b) -
+                before.tcp_read_to_http.reduce((a, b) => a + b), 3);
+            console.log("PASS: probe timing correlates valid IDs and omits malformed IDs");
+        }
         console.log("PASS: benchmark boot configured static IPv4 and started Docs unattended");
     } else if (bootDhcp) {
         const startup = output.split("greenfield> ")[0];
@@ -436,7 +479,7 @@ async function checkShell(command) {
     for (const code of ["c", "l", "e", "a", "r", "ret"]) await key(code);
     await waitFor("greenfield> clear\n\x1b[2J\x1b[Hgreenfield> ");
     await checkConsoleLine(command, "greenfield> ", 10, true);
-    if (iommu === "isolated") await checkDeniedDma(command, controller, key, shell);
+    if (iommu === "isolated") await checkDeniedDma(command, controllers.at(-1), key, shell);
     guest.stdin.end("shutdown\n");
     const [exit] = await exited;
     assert.equal(exit, 33);

@@ -29,6 +29,10 @@ typedef struct CloseBuffer {
 
 typedef struct Conn {
     Payload *payload;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    u64 probe_delivered, probe_readable;
+    bool probe_read_drained;
+#endif
 #ifdef GREENFIELD_TCP_CLOSE_RESERVE
     CloseBuffer *retained;
 #endif
@@ -195,6 +199,11 @@ static void copy_owned_tx(u8 *dst, const Conn *c, usize offset, usize n) {
     if (first < n) memcpy(dst + first, c->payload->tx, n - first);
 }
 
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+BootNetLatency tcp_tx_wait_latency;
+static u64 tx_wait_at;
+#endif
+
 static bool flush_packets(void) {
     if (!queued) return true;
     i64 n = boot_call(BOOT_NET_BATCH, (usize)outgoing, queued);
@@ -202,6 +211,13 @@ static bool flush_packets(void) {
     if (n < 0 || (usize)n > queued) die("guest Ethernet batch send failed");
     queued -= (usize)n;
     if (queued) tx_deferrals++;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    if (n && tx_wait_at) {
+        boot_net_latency_record(&tcp_tx_wait_latency, time_ns() - tx_wait_at);
+        tx_wait_at = 0;
+    }
+    if (queued && !tx_wait_at) tx_wait_at = time_ns();
+#endif
     if (n && queued) memmove(outgoing, outgoing + (usize)n, queued * sizeof *outgoing);
     return queued == 0;
 }
@@ -465,7 +481,10 @@ static void receive_data(Conn *c, u32 seq, const u8 *data, usize n, bool fin, us
     }
 }
 
-static void incoming(u8 *packet, usize len) {
+static void incoming(u8 *packet, usize len, u64 delivered) {
+#ifndef GREENFIELD_DOCS_BENCH_TRACE
+    (void)delivered;
+#endif
     if (len < ETHER) return;
     u32 type = get16(packet + 12);
     if (type == 0x0806) { (void)net_answer_arp(packet, len, mac, get32(guest_ip)); return; }
@@ -655,7 +674,19 @@ static void incoming(u8 *packet, usize len) {
         c->window_seq = seq;
         c->window_ack = ack;
     }
-    if (occupied) receive_data(c, seq, data, n, flags & FIN, window);
+    if (occupied) {
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+        usize before = c->rx_len;
+        bool reordered = c->rx_ahead != 0;
+#endif
+        receive_data(c, seq, data, n, flags & FIN, window);
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+        if (c->rx_len > before) {
+            c->probe_delivered = reordered ? 0 : delivered;
+            c->probe_readable = time_ns();
+        }
+#endif
+    }
 }
 
 static void send_queued(Conn *c, u64 now) {
@@ -809,7 +840,7 @@ void tcp_pump(void) {
         i64 n = boot_call(BOOT_NET_BATCH, (usize)receive, 0x100u | BOOT_NET_BATCH_MAX);
         if (n == BOOT_NET_LINK_CHANGED) die("network: link changed; recheck IPv4 configuration");
         if (n < 0 || n > BOOT_NET_BATCH_MAX) die("guest Ethernet batch receive failed");
-        for (usize i = 0; i < (usize)n; i++) incoming(receive[i].bytes, receive[i].len);
+        for (usize i = 0; i < (usize)n; i++) incoming(receive[i].bytes, receive[i].len, receive[i].delivered_ns);
         if (n < BOOT_NET_BATCH_MAX) break;
     }
     u64 now = time_ns();
@@ -866,6 +897,15 @@ i64 tcp_accept(void) {
     return TCP_AGAIN;
 }
 
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+bool tcp_probe_rx(u64 handle, u64 *delivered, u64 *readable) {
+    const Conn *c = lookup(handle);
+    *delivered = c->probe_delivered;
+    *readable = c->probe_readable;
+    return c->probe_read_drained && *delivered && *readable >= *delivered;
+}
+#endif
+
 i64 tcp_recv(u64 handle, void *buf, usize len) {
     Conn *c = lookup(handle);
     if (!c->rx_len) return c->state == DEAD ? TCP_CLOSED : c->eof ? 0 : TCP_AGAIN;
@@ -875,6 +915,9 @@ i64 tcp_recv(u64 handle, void *buf, usize len) {
     memcpy((u8 *)buf + first, c->payload->rx, n - first);
     c->rx_head = (c->rx_head + n) % RX_SIZE;
     c->rx_len -= n;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    c->probe_read_drained = !c->rx_len;
+#endif
     if (!c->rx_len && c->state == DEAD) release_payload(c);
     c->ack = true;
     return (i64)n;

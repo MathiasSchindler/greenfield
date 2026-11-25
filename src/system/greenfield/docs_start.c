@@ -41,10 +41,55 @@ void docs_platform_health(Out *out) {
     out_u64(out, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_IRQS, 0));
 }
 
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+static BootNetLatency dispatch_latency;
+
+void docs_platform_dispatch(u64 received_at) {
+    boot_net_latency_record(&dispatch_latency, time_ns() - received_at);
+}
+
+void docs_platform_probe_header(Out *out, u64 handle, u32 id, u64 received_at, u64 dispatched_at) {
+    u64 delivered, readable;
+    if (!tcp_probe_rx(handle, &delivered, &readable) || readable > received_at ||
+        received_at > dispatched_at) return;
+    out_text(out, "X-Greenfield-Timing: ");
+    out_u64(out, id);
+    const u64 elapsed[] = {readable - delivered, received_at - readable,
+                           dispatched_at - received_at, time_ns() - dispatched_at};
+    for (usize i = 0; i < sizeof elapsed / sizeof *elapsed; i++) {
+        out_text(out, ",");
+        out_u64(out, elapsed[i]);
+    }
+    out_text(out, "\r\n");
+}
+
+static void latency_bins(Out *out, const BootNetLatency *hist) {
+    for (usize i = 0; i < BOOT_NET_LATENCY_BINS; i++) {
+        if (i) out_text(out, ",");
+        out_u64(out, hist->count[i]);
+    }
+}
+#endif
+
 bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
 #ifdef GREENFIELD_DOCS_BENCH_PROFILE
     if (size == sizeof "/net-benchmark" - 1 && !memcmp(path, "/net-benchmark", size)) {
         out_text(out, "{\"benchmark\":\"docs-cable-v1\",\"profile\":\"" GREENFIELD_DOCS_BENCH_PROFILE "\"}\n");
+        return true;
+    }
+#endif
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+    if (size == sizeof "/net-latency" - 1 && !memcmp(path, "/net-latency", size)) {
+        BootNetTraffic traffic;
+        if (boot_call(BOOT_NET_TRAFFIC, (usize)&traffic, sizeof traffic))
+            die("docs: kernel network latency counters unavailable");
+        out_text(out, "{\"irq_to_tcp_endpoint\":[");
+        latency_bins(out, &traffic.irq_to_endpoint);
+        out_text(out, "],\"tcp_read_to_http\":[");
+        latency_bins(out, &dispatch_latency);
+        out_text(out, "],\"tx_deferral_to_progress\":[");
+        latency_bins(out, &tcp_tx_wait_latency);
+        out_text(out, "]}\n");
         return true;
     }
 #endif
@@ -100,6 +145,9 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         out_text(out, "{\"rx_udp_frames\":");
         out_u64(out, traffic.rx[BOOT_TRAFFIC_UDP4].frames);
         METRIC(rx_budget_hits, traffic.budget_hits);
+        METRIC(rx_endpoint_loans, traffic.rx_endpoint_loans);
+        METRIC(rx_endpoint_loan_fallbacks, traffic.rx_endpoint_loan_fallbacks);
+        METRIC(tx_dma_loan_bytes, (u64)boot_call(BOOT_NET_STATS, BOOT_NET_DMA_BYTES, 0));
         METRIC(polling_wakes, traffic.polling_wakes);
         METRIC(nic_interrupts, traffic.interrupts);
         METRIC(endpoint_drops, traffic.endpoint_drops);

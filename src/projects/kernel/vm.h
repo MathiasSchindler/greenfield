@@ -57,6 +57,9 @@ i64 vm_load(VmSpace *s, const u8 *image, const u8 *end, usize *entry);
 void vm_destroy(VmSpace *s);
 void *vm_alloc_args(VmSpace *s);
 bool user_range(const VmSpace *s, usize start, usize len, bool write);
+#ifdef UEFI_RTL8168_TX_SG
+bool user_image_readonly(const VmSpace *s, usize start, usize len);
+#endif
 usize user_physical(const VmSpace *s, usize addr);
 i64 vm_reserve_range(VmSpace *s, usize size);
 i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size);

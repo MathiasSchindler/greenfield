@@ -702,6 +702,198 @@ MSI alone at matched rates. This run did not validate MSI with the
 experimental AMD-Vi profile or establish a reason to change defaults
 for other hardware.
 
+#### MSI latency trace and concurrent health probes
+
+Build the Lenovo MSI benchmark image with `KERNEL_DOCS_BENCH_TRACE=1`.
+Build the comparison with the same flags and `KERNEL_RTL8168_RX_BATCH=1`.
+The separate `docs-bench/trace/` outputs identify themselves as `msi-trace`
+and `msi-rx-batch-trace`. Leave the normal and uninstrumented EFI images
+unchanged. Alternate the two trace entries in GRUB across four boots.
+
+Use `--rates 0 100 --concurrent-health 30` on the peer for both profiles.
+Each phase runs seven persistent asset clients alongside one paced
+`/health` client for 30 seconds, using all eight Docs slots without
+changing server capacity. Health probes are scheduled every 5 ms;
+latency includes any delay from the scheduled time on the peer.
+Missed launch slots count as `skipped`, not as fast replies. Compare p99,
+the fraction of *offered* probes below 1 ms, asset body throughput, and
+actual UDP rates. The peer records these and phase deltas from
+`/net-latency` in the same JSONL files.
+
+The latency histograms have upper bounds of 10, 50, 100, 250, and
+1,000 µs plus an overflow bucket. The three clocks measure different
+events; do not add them to estimate a single request:
+
+- RX-indicating MSI handler entry to the first following TCP endpoint
+  delivery while draining the ring. This does not include wire arrival
+  to interrupt time, and frames serviced without an IRQ are not sampled.
+- Successful TCP read into Docs' receive buffer to dispatch of a
+  complete HTTP header. This does not include TCP parsing or the time
+  spent collecting an incomplete header.
+- First incomplete TCP TX batch submission to the next submission
+  that makes progress. This is not descriptor-completion or wire time.
+
+Trace sampling is opt-in because the timestamp reads can affect the
+workload. QEMU with virtio can check the HTTP timing path and output
+shape, not the RTL8168H MSI or TX timings. Use the bare-metal run to
+compare them; repeat without instrumentation before promoting a change.
+
+##### Bare-metal trace results
+
+On 2026-11-25, four alternating trace boots ran 30-second phases with
+and without competing ingress. All **595,086 asset requests** passed.
+Of 48,000 scheduled `/health` probes, 47,560 returned valid replies
+and 440 launch slots were skipped; no submitted probe failed. Every
+loaded phase registered 100.00 Mb/s and counted every submitted UDP
+frame at the RX ring. There were no endpoint drops or ring faults.
+
+| UDP ingress | RX mode | `/health` p99, µs | Probes below 1 ms / offered | Asset body, Mb/s |
+| --- | --- | ---: | ---: | ---: |
+| None | MSI | 8,626–9,077 | 459 / 12,000 | 291–304 |
+| None | MSI + RX scan | 9,030–9,057 | 465 / 12,000 | 296–303 |
+| 100 Mb/s | MSI | 7,216–7,675 | 835 / 12,000 | 369–379 |
+| 100 Mb/s | MSI + RX scan | 7,647–7,650 | 708 / 12,000 | 364–364.4 |
+
+The p99 column is the range of successful-probe p99s across two boots
+per mode; the below-1-ms denominator includes skipped slots. At 100 Mb/s,
+bounded scanning increased the share of sampled IRQ-to-endpoint intervals
+within 50 µs from 96.94% to 99.80% and reduced TX deferrals from
+818–1,088 to 548–601 per phase. Neither translated into better HTTP
+p99 or bulk throughput. The two modes also have different idle RX
+budgets, so their raw budget-hit counts are not directly comparable.
+
+Across the loaded phases of both modes, over 99.7% of sampled
+TCP-read-to-dispatch intervals and over 96% of sampled TX
+deferral-to-progress intervals were within 50 µs. No sample from any
+of the three histograms exceeded 1 ms. These are aggregate samples,
+not traces of the slow health requests: they omit waits before the TCP
+read and after dispatch outside the sampled TX deferrals. The peer's
+HTTP metric also includes launch lateness. The data does not locate
+the several-millisecond tail.
+
+Keep MSI alone as the Lenovo baseline at 100 Mb/s.
+
+##### Correlating individual requests over the cable
+
+On a `-trace` image, the peer can opt in with `--probe-timing`. For
+example, arm a five-second phase at each UDP rate with seven competing
+asset clients and one paced health client:
+
+```sh
+python3 docs-wire-load.py 18445 --expect-profile msi-trace --wait 40 \
+    --rates 0 100 --concurrent-health 5 --asset-clients 7 \
+    --probe-timing --results-dir results/vfio-probes
+```
+
+`X-Greenfield-Probe` is a positive decimal ID of up to nine digits,
+unique within its phase. `X-Greenfield-Timing` echoes the ID and four
+guest durations in nanoseconds: delivery to the kernel TCP endpoint
+to in-order TCP readability, readability to the completed Docs
+read, read to complete HTTP header dispatch, and dispatch to response
+header construction. This applies to plain HTTP `/health` requests when
+the TCP read and complete request end at the same byte; it does not guess
+when the boundary is ambiguous. Missing or mismatched timing is a probe
+error. The JSONL records percentiles in microseconds and matching stage
+durations for the eight slowest successful probes of each phase.
+
+The peer also records scheduled launch to the start of the request call,
+request call to first response byte observed by the peer, and first byte
+to full body. Those three intervals sum to the peer's total. The four
+guest stages are **inside** request-to-first-byte; do not add them to
+that total. The remainder includes the peer's socket and scheduling work,
+both wire directions, guest time before endpoint delivery, and guest
+time after preparing the header. Neither host supplies PHY timestamps,
+and the measurement does not isolate the first TX descriptor submission.
+At 1 Gb/s, serializing a 64- or 1,518-byte frame plus preamble/SFD
+takes 0.576 or 12.208 µs, respectively, before PHY processing and
+excluding the inter-frame gap.
+
+For example, MSI-only probe 513 with seven asset clients and 100 Mb/s
+UDP took 9,005 µs (values rounded):
+
+```text
+Peer:   0 -- launch -- 2324 ------ request to first byte ------ 8582 -- body -- 9005 µs
+Guest:  endpoint --50--> readable --24--> read --41--> dispatch --2--> header
+```
+
+Only 116 µs of that probe's 6,258 µs request-to-first-byte time is
+accounted for by these guest spans. Its response header took under 2 µs
+to prepare. The remaining 6,142 µs cannot yet be assigned to the NIC,
+guest scheduler, TX queue or Linux peer from these clocks.
+
+##### Copy-removal prototypes
+
+Build each change independently on the `KERNEL_PROFILE=lenovo`
+MSI trace benchmark (`KERNEL_DOCS_BENCH=1 KERNEL_RTL8168_MSI=1
+KERNEL_DOCS_BENCH_TRACE=1`):
+
+- `KERNEL_RTL8168_RX_LOAN=1` (`msi-rx-loan-trace`): for queued TCP frames,
+  replace the ring slot's DMA buffer with one of eight spares before
+  loaning the old buffer to the kernel endpoint. Return the buffer
+  after reading, discarding or closing the endpoint. Exhaustion falls
+  back to copying. Direct reads, the user boundary, and TCP reassembly
+  still copy as before; user code never sees the DMA buffers.
+- `KERNEL_RTL8168_TX_SG=1` (`msi-tx-sg-trace`): copy the Ethernet/TCP
+  header into the native TX ring and chain descriptors for at most two
+  read-only user image spans. Copy short frames, mutable data and
+  frames for which there are too few free descriptors. Retain loaned
+  pages through frame completion, independently of the user TCP
+  retransmit/ACK lifetime. If a reset cannot be confirmed, pages with
+  outstanding DMA are quarantined on release. This is disabled in
+  the guest AMD-Vi profile: its static device mappings do not cover
+  user pages. Host IOMMU protection remains enabled in VFIO runs.
+
+On 2026-11-25, QEMU/KVM passed the physical RTL8168H to Greenfield
+with MSI. The Linux peer ran five-second phases with one or seven asset
+clients plus one paced health client, with and without UDP. Two SG runs
+are shown together; the baseline and RX-loan profiles ran once each.
+Loaded phases received 99.99–100.00 Mb/s.
+
+| Asset clients | UDP, Mb/s | Mode | Health p99, µs | Asset body, Mb/s | Asset resets |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | 100 | MSI | 1,203 | 161 | 0 |
+| 1 | 100 | RX loan | 1,184 | 159 | 0 |
+| 1 | 100 | TX SG | 1,292–1,349 | 154–161 | 0 |
+| 7 | 0 | MSI | 8,701 | 278 | 0 |
+| 7 | 0 | RX loan | 8,846 | 284 | 0 |
+| 7 | 0 | TX SG | 8,635–10,274 | 275–290 | 0 |
+| 7 | 100 | MSI | 6,759 | 369 | 0 |
+| 7 | 100 | RX loan | 7,363 | 352 | 0 |
+| 7 | 100 | TX SG | 4,269–5,452 | 392–415 | 4–8 |
+
+The asset digests matched across images. There were no endpoint drops,
+RX ring faults or guest-reported bad checksums. The RX-loan image loaned
+28,376 frames across its four phases without exhausting its spare pool
+(exhaustion and reset are covered by the driver model). At seven asset
+clients and 100 Mb/s ingress, each SG run submitted over 220 MB of
+payload directly from loaned pages. Its four and eight asset resets
+matched the TCP payload-pool refusal counts; there were no submitted
+health failures. The full eight-client workload leaves no spare payload
+slot, and TCP closers can still hold one.
+
+A separate 15-second pair at exactly 100.00 Mb/s used six asset clients
+and one health client to leave a slot free. Neither image recorded an
+asset failure or a payload-pool refusal. MSI had 6,317 µs health p99 and
+288 Mb/s asset body throughput, versus 7,355 µs and 267 Mb/s for SG.
+The SG run still submitted 422 MB via DMA loans, but deferred 1,220 TCP
+submissions versus none with MSI alone. Keep both prototypes off by
+default: RX loans did not improve the loaded tail, and SG's gain at
+full concurrency did not carry over to this failure-free comparison.
+The complete peer archives are under
+`~/greenfield-reflector/results/vfio-probes/`.
+
+For speculative responses, **prepare, but do not transmit early**.
+Immutable bodies are already reusable. Static HTTP status/header
+variants and payload checksum contributions could also be prepared in
+advance, then selected only after full HTTP/TCP validation, including
+conditional requests and keep-alive rules. Keep TCP sequence/window and
+TLS record state on the actual send path. Do not prebuild a dynamic
+`/health` body. The measured health header construction time does not
+suggest header preparation would fix the loaded tail. Next, timestamp
+the last request descriptor observed and the first response submitted,
+and compare steady state with a capped asset load before tuning more
+NIC registers.
+
 ### 5.4 Metrics to Record Before and After Every Change
 
 Always capture and compare the full set—never optimize throughput at the

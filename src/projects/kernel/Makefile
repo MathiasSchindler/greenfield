@@ -10,6 +10,7 @@ KERNEL_BOOT_RUNS ?= 20
 KERNEL_BOOT_RESULTS ?=
 KERNEL_DOCS_PORT ?= 18443
 KERNEL_DOCS_BENCH ?= 0
+KERNEL_DOCS_BENCH_TRACE ?= 0
 KERNEL_NET_TX_FAULT ?= 0
 KERNEL_NETWORK ?= off
 KERNEL_CPUS ?= 1
@@ -56,7 +57,24 @@ endif
 KERNEL_UEFI_RTL8168_NET ?= 0
 KERNEL_RTL8168_MSI ?= 0
 KERNEL_RTL8168_RX_BATCH ?= 0
+KERNEL_RTL8168_RX_LOAN ?= 0
+KERNEL_RTL8168_TX_SG ?= 0
 KERNEL_UEFI_AMDVI ?= 0
+ifneq ($(KERNEL_RTL8168_TX_SG),0)
+ifneq ($(KERNEL_DOCS_BENCH_TRACE):$(KERNEL_UEFI_AMDVI):$(KERNEL_RTL8168_TX_SG),1:0:1)
+$(error KERNEL_RTL8168_TX_SG=1 requires the traced Docs benchmark without guest AMD-Vi)
+endif
+endif
+ifneq ($(KERNEL_RTL8168_RX_LOAN),0)
+ifneq ($(KERNEL_DOCS_BENCH_TRACE):$(KERNEL_RTL8168_RX_LOAN),1:1)
+$(error KERNEL_RTL8168_RX_LOAN=1 requires the traced Docs benchmark)
+endif
+endif
+ifneq ($(KERNEL_DOCS_BENCH_TRACE),0)
+ifneq ($(KERNEL_DOCS_BENCH):$(KERNEL_RTL8168_MSI):$(KERNEL_DOCS_BENCH_TRACE),1:1:1)
+$(error KERNEL_DOCS_BENCH_TRACE=1 requires the MSI Docs benchmark image)
+endif
+endif
 ifneq ($(KERNEL_DOCS_BENCH),0)
 ifneq ($(KERNEL_UEFI_RTL8168_NET):$(KERNEL_GND):$(KERNEL_DOCS_BENCH),1:0:1)
 $(error KERNEL_DOCS_BENCH=1 requires the Lenovo UEFI RTL8168 Docs profile)
@@ -189,6 +207,8 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_EMU_RTL8153_NET)),/emu-rtl8153-net)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),/rtl8168-net)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_RTL8168_MSI)),/rtl8168-msi)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),/rx-batch)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),/rx-loan)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),/tx-sg)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),/amdvi)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BOOT_TRACE)),/boot-trace)
@@ -197,6 +217,7 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),/tcp-fast-start)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS)),/docs-tls)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_AES)),/aes)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_BENCH)),/docs-bench)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),/trace)
 ifneq ($(KERNEL_SSH_DIR),)
 BUILD := $(abspath $(KERNEL_SSH_DIR))/$(patsubst $(ROOT)/build/kernel/%,%,$(BUILD))/ssh
 endif
@@ -218,8 +239,11 @@ KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),-DUEFI_RTL815X_TEST
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DUEFI_RTL8168_NET)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_RTL8168_MSI)),-DUEFI_RTL8168_MSI)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),-DUEFI_RTL8168_RX_BATCH)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-DUEFI_RTL8168_RX_LOAN)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-DUEFI_RTL8168_TX_SG)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-DUEFI_AMDVI)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_BOOT_TRACE)),-DUEFI_BOOT_TRACE)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-DGREENFIELD_DOCS_BENCH_TRACE)
 KERNEL_LINK := --defsym=kernel_load_base=0x2000000 -e uefi_entry
 QEMU_BOOT := sh uefi-qemu.sh "$(EFI_DIR)" "$(BUILD)/esp" "$(QEMU)"
 QEMU_BOOT_ARGS := -device VGA -device qemu-xhci,id=xhci,msi=on,msix=off -device usb-kbd,bus=xhci.0,port=2
@@ -292,8 +316,12 @@ DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-th
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
 ifeq ($(KERNEL_DOCS_BENCH),1)
 DOCS_BENCH_PROFILE := $(if $(filter 1,$(KERNEL_RTL8168_MSI)),msi,polling)$(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),-rx-batch)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-amdvi)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),-fast-start)
-DOCS_BENCH_DEFINE := -DGREENFIELD_DOCS_BENCH_PROFILE='"$(DOCS_BENCH_PROFILE)"'
+DOCS_BENCH_PROFILE := $(DOCS_BENCH_PROFILE)$(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-rx-loan)$(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-tx-sg)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-trace)
+DOCS_BENCH_DEFINE := -DGREENFIELD_DOCS_BENCH_PROFILE='"$(DOCS_BENCH_PROFILE)"' $(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-DGREENFIELD_DOCS_BENCH_TRACE)
 $(BUILD)/guest/runtime/docs_start.o: DOCS_FLAGS += $(DOCS_BENCH_DEFINE)
+endif
+ifeq ($(KERNEL_DOCS_BENCH_TRACE),1)
+$(BUILD)/guest/server.o $(addprefix $(BUILD)/guest/runtime/,io_greenfield.o tcp_greenfield.o): DOCS_FLAGS += -DGREENFIELD_DOCS_BENCH_TRACE
 endif
 $(BUILD)/guest/runtime/os_greenfield.o: DOCS_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
@@ -518,8 +546,8 @@ $(BUILD)/rtl8168-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_TEST -I. -I$(SHARED) \
 		tests/rtl8168-check.c drivers/rtl8168.c -o $@
 
-$(BUILD)/rtl8168-net-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h kernel.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_NET -I. -I$(SHARED) \
+$(BUILD)/rtl8168-net-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h kernel.h net.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_NET $(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-DUEFI_RTL8168_RX_LOAN) $(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-DUEFI_RTL8168_TX_SG) -I. -I$(SHARED) \
 		tests/rtl8168-check.c drivers/rtl8168.c -o $@
 
 $(BUILD)/ramfs.o: ramfs.c ramfs.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)

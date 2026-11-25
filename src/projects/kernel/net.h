@@ -7,6 +7,7 @@
 struct Space;
 
 enum { NET_RX_BUDGET = 8 };
+typedef struct NetDmaSpan { u64 addr; u32 len; } NetDmaSpan;
 
 bool net_service(u64 now);
 BootNetInfo net_info(u32 state, u32 driver);

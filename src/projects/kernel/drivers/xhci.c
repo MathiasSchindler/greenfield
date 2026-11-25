@@ -1,5 +1,8 @@
 #include "xhci.h"
 #include "kernel.h"
+#ifdef GREENFIELD_UEFI
+#include "vm.h"
+#endif
 #ifdef UEFI_RTL815X_TEST
 #include "rtl815x.h"
 #endif
@@ -31,6 +34,7 @@ typedef struct Device {
 } Device;
 typedef struct UsbPath {
     u32 root, route, depth, speed, tt_slot, tt_port;
+    bool multi_tt;
 } UsbPath;
 _Static_assert(sizeof(Trb) == 16 && sizeof(Erst) == 16, "xHCI DMA layout");
 
@@ -40,23 +44,45 @@ _Static_assert(sizeof(Trb) == 16 && sizeof(Erst) == 16, "xHCI DMA layout");
 #else
 #define USB_DMA
 #endif
-static USB_DMA _Alignas(4096) Trb command_trbs[RING_SIZE], keyboard_trbs[RING_SIZE], events[RING_SIZE];
-static USB_DMA Device devices[MAX_SLOTS];
-static USB_DMA _Alignas(64) Erst erst;
-static USB_DMA _Alignas(64) u64 dcbaa[MAX_SLOTS + 1];
-static USB_DMA _Alignas(64) u64 scratchpad_table[MAX_SCRATCHPADS];
-static USB_DMA _Alignas(4096) u8 scratchpads[MAX_SCRATCHPADS][4096];
-static USB_DMA _Alignas(4096) u32 input[33 * 16];
-static USB_DMA _Alignas(64) u8 descriptors[MAX_DESCRIPTOR], report[8];
-static Ring commands, keyboard, control_rings[MAX_SLOTS];
-static volatile u8 *cap, *op, *intr, *bells;
-static const PciDevice *controller;
-static u16 stopped_command;
-static usize aperture;
-static u8 usb2_speed_ids[256][4];
-static u32 event_at, event_cycle = 1, context_words, keyboard_slot, endpoint, probes;
-static u64 pending_report;
-static bool ready, caps_lock;
+typedef struct XhciDma {
+    _Alignas(4096) Trb command_trbs[RING_SIZE], keyboard_trbs[RING_SIZE], mouse_trbs[RING_SIZE], events[RING_SIZE];
+    Device devices[MAX_SLOTS];
+    _Alignas(64) Erst erst;
+    _Alignas(64) u64 dcbaa[MAX_SLOTS + 1], scratchpad_table[MAX_SCRATCHPADS];
+    _Alignas(4096) u8 scratchpads[MAX_SCRATCHPADS][4096];
+    _Alignas(4096) u32 input[33 * 16];
+    _Alignas(64) u8 descriptors[MAX_DESCRIPTOR], key_report[8], mouse_report[8];
+} XhciDma;
+_Static_assert(sizeof(XhciDma) % 4096 == 0, "xHCI DMA domains use whole pages");
+
+typedef struct HidInput {
+    Ring ring;
+    BootUsbInfo info;
+    u64 pending;
+    u32 slot, endpoint, bytes;
+} HidInput;
+
+typedef struct Xhci {
+    XhciDma *dma;
+    Ring commands, control_rings[MAX_SLOTS];
+    HidInput keyboard, mouse;
+    volatile u8 *cap, *op, *intr, *bells;
+    const PciDevice *pci;
+    usize aperture;
+    u32 event_at, event_cycle, context_words, probes;
+    u16 stopped_command;
+    u8 msi_cap, usb2_speed_ids[256][4];
+    bool scan_fatal;
+} Xhci;
+
+static USB_DMA XhciDma first_dma;
+static Xhci hosts[XHCI_CONTROLLERS] = {{.dma = &first_dma, .event_cycle = 1}};
+static Xhci *hc = &hosts[0];
+static Xhci *key_host, *mouse_host;
+static u64 mouse_reports;
+static i64 mouse_x, mouse_y;
+static u8 mouse_buttons;
+static bool caps_lock;
 static u8 previous[6], keys[32];
 static u32 read_at, write_at;
 
@@ -95,12 +121,30 @@ static bool consume_rx(Trb event) {
 }
 #endif
 
+bool xhci_prepare(u32 index) {
+    if (index >= XHCI_CONTROLLERS) return false;
+    Xhci *host = &hosts[index];
+    if (host->dma) return true;
+#ifdef GREENFIELD_UEFI
+    host->dma = vm_reserve_low_pages(sizeof(XhciDma) / PAGE);
+#endif
+    host->event_cycle = 1;
+    return host->dma != 0;
+}
+
+#ifdef UEFI_AMDVI
+void xhci_dma_range(u32 index, const u8 **start, const u8 **end) {
+    *start = (const u8 *)hosts[index].dma;
+    *end = *start + sizeof(XhciDma);
+}
+#endif
+
 static bool dma_buffer(const void *buffer, usize size, usize align) {
     extern const u8 __bss_start[], __bss_end[];
-    usize start = (usize)buffer, end = (usize)__bss_end;
-    return start >= (usize)__bss_start && start < end && size <= end - start &&
-           start % align == 0 && end <= 0x100000000ull &&
-           size <= 65536 - start % 65536;
+    usize addr = (usize)buffer, bank = (usize)hc->dma, end = (usize)__bss_end;
+    bool known = (addr >= bank && addr - bank < sizeof(XhciDma) && size <= sizeof(XhciDma) - (addr - bank)) ||
+                 (addr >= (usize)__bss_start && addr < end && size <= end - addr);
+    return known && addr % align == 0 && addr < 0x100000000ull && size <= 65536 - addr % 65536;
 }
 
 static u32 get(const volatile u8 *base, usize reg) {
@@ -127,12 +171,12 @@ static bool wait_bits(const volatile u8 *base, usize reg, u32 mask, u32 want, u6
 
 static bool claim_controller(u32 offset) {
     for (u32 n = 0; offset && n < 64; n++) {
-        if (offset > aperture - 8) return false;
-        u32 value = get(cap, offset);
+        if (offset > hc->aperture - 8) return false;
+        u32 value = get(hc->cap, offset);
         if ((value & 255) == 1) {
-            put(cap, offset, value | (1u << 24));
-            if (!wait_bits(cap, offset, 1u << 16, 0, 1000000000)) return false;
-            put(cap, offset + 4, 0);
+            put(hc->cap, offset, value | (1u << 24));
+            if (!wait_bits(hc->cap, offset, 1u << 16, 0, 1000000000)) return false;
+            put(hc->cap, offset + 4, 0);
             return true;
         }
         u32 next = (value >> 8) & 255;
@@ -144,19 +188,19 @@ static bool claim_controller(u32 offset) {
 static bool discover_usb2(u32 offset, u32 ports) {
     bool found = false;
     for (u32 n = 0; offset && n < 64; n++) {
-        if (offset > aperture - 4) return false;
-        u32 value = get(cap, offset);
+        if (offset > hc->aperture - 4) return false;
+        u32 value = get(hc->cap, offset);
         if ((value & 255) == 2 && value >> 24 == 2) {
-            if (offset > aperture - 16 || get(cap, offset + 4) != 0x20425355u) return false;
-            u32 desc = get(cap, offset + 8);
+            if (offset > hc->aperture - 16 || get(hc->cap, offset + 4) != 0x20425355u) return false;
+            u32 desc = get(hc->cap, offset + 8);
             u32 first = desc & 255, count = desc >> 8 & 255, speeds = desc >> 28;
             if (!first || !count || first + count - 1 > ports ||
-                offset + 16 + speeds * 4 > aperture) return false;
+                offset + 16 + speeds * 4 > hc->aperture) return false;
             u8 ids[4] = {0, USB_FULL, USB_LOW, USB_HIGH};
             if (speeds) {
                 for (u32 i = 1; i < 4; i++) ids[i] = 0;
                 for (u32 i = 0; i < speeds; i++) {
-                    u32 psi = get(cap, offset + 16 + i * 4), id = psi & 15;
+                    u32 psi = get(hc->cap, offset + 16 + i * 4), id = psi & 15;
                     if (!id || (psi & 0xc0)) return false;
                     u64 rate = psi >> 16;
                     for (u32 p = (psi >> 4) & 3; p; p--) rate *= 1000;
@@ -168,22 +212,22 @@ static bool discover_usb2(u32 offset, u32 ports) {
                 }
             }
             for (u32 port = first; port < first + count; port++) {
-                if (usb2_speed_ids[port][0]) return false;
-                usb2_speed_ids[port][0] = 1;
-                for (u32 speed = 1; speed < 4; speed++) usb2_speed_ids[port][speed] = ids[speed];
+                if (hc->usb2_speed_ids[port][0]) return false;
+                hc->usb2_speed_ids[port][0] = 1;
+                for (u32 speed = 1; speed < 4; speed++) hc->usb2_speed_ids[port][speed] = ids[speed];
             }
             found = true;
         }
 #ifdef UEFI_RTL815X_TEST
         if ((value & 255) == 2 && value >> 24 == 3) {
-            if (offset > aperture - 16 || get(cap, offset + 4) != 0x20425355u) return false;
-            u32 desc = get(cap, offset + 8);
+            if (offset > hc->aperture - 16 || get(hc->cap, offset + 4) != 0x20425355u) return false;
+            u32 desc = get(hc->cap, offset + 8);
             u32 first = desc & 255, count = desc >> 8 & 255, speeds = desc >> 28;
             if (!first || !count || first + count - 1 > ports ||
-                offset + 16 + speeds * 4 > aperture) return false;
+                offset + 16 + speeds * 4 > hc->aperture) return false;
             u8 id = speeds ? 0 : USB_SUPER;
             for (u32 i = 0; i < speeds; i++) {
-                u32 psi = get(cap, offset + 16 + i * 4);
+                u32 psi = get(hc->cap, offset + 16 + i * 4);
                 u64 rate = psi >> 16;
                 for (u32 exp = (psi >> 4) & 3; exp; exp--) rate *= 1000;
                 if (rate == 5000000000ull && !(psi & 0xc0)) id = (u8)(psi & 15);
@@ -213,13 +257,13 @@ static Trb *push(Ring *ring, u64 ptr, u32 size, u32 control) {
 }
 
 static bool next_event(Trb *event) {
-    Trb *entry = &events[event_at];
+    Trb *entry = &hc->dma->events[hc->event_at];
     u32 control = load_acquire(&entry->control);
-    if ((control & TRB_CYCLE) != event_cycle) return false;
+    if ((control & TRB_CYCLE) != hc->event_cycle) return false;
     *event = (Trb){entry->ptr, entry->status, control};
-    if (++event_at == RING_SIZE) {
-        event_at = 0;
-        event_cycle ^= 1;
+    if (++hc->event_at == RING_SIZE) {
+        hc->event_at = 0;
+        hc->event_cycle ^= 1;
     }
     return true;
 }
@@ -228,9 +272,9 @@ static void acknowledge_events(bool enabled) {
 #ifdef EMU_RTL8153_NET
     enabled |= rx_interrupts;
 #endif
-    put(op, 4, 1 << 3);
-    put(intr, IMAN, enabled ? 3 : 1);
-    put64(intr, ERDP, (usize)&events[event_at] | 8);
+    put(hc->op, 4, 1 << 3);
+    put(hc->intr, IMAN, enabled ? 3 : 1);
+    put64(hc->intr, ERDP, (usize)&hc->dma->events[hc->event_at] | 8);
 }
 
 static bool wait_event_for(u32 type, const Trb *target, Trb *event, u64 budget) {
@@ -253,8 +297,8 @@ static bool wait_event(u32 type, const Trb *target, Trb *event) {
 }
 
 static u32 command_slot(u32 kind, u64 address, u32 id) {
-    Trb *trb = push(&commands, address, 0, kind << 10 | id << 24), event;
-    put(bells, 0, 0);
+    Trb *trb = push(&hc->commands, address, 0, kind << 10 | id << 24), event;
+    put(hc->bells, 0, 0);
     return wait_event(COMMAND_EVENT, trb, &event) && (event.status >> 24) == 1 ?
         event.control >> 24 : 0;
 }
@@ -266,13 +310,25 @@ static bool command(u32 kind, u64 address, u32 id) {
 static int control(u32 id, u8 request_type, u8 request, u32 value, u32 index, u32 length) {
     u64 packet = request_type | (u64)request << 8 | (u64)value << 16 |
                  (u64)index << 32 | (u64)length << 48;
-    Ring *ep0 = &control_rings[id - 1];
-    push(ep0, packet, 8, SETUP << 10 | IDT | (length ? 3u << 16 : 0));
-    if (length) push(ep0, (usize)descriptors, length, DATA << 10 | DIR_IN);
-    Trb *status = push(ep0, 0, 0, STATUS << 10 | IOC | (length ? 0 : DIR_IN)), event;
-    put(bells, id * 4, 1);
-    if (!wait_event(TRANSFER_EVENT, status, &event) || (event.status >> 24) != 1) return -1;
-    return 0;
+    Ring *ep0 = &hc->control_rings[id - 1];
+    Trb *setup = push(ep0, packet, 8, SETUP << 10 | IDT | (length ? 3u << 16 : 0));
+    Trb *data = length ? push(ep0, (usize)hc->dma->descriptors, length, DATA << 10 | DIR_IN | ISP) : 0;
+    Trb *status = push(ep0, 0, 0, STATUS << 10 | IOC | (length ? 0 : DIR_IN));
+    put(hc->bells, id * 4, 1);
+    u64 start = clock_ns();
+    bool exact = true;
+    do {
+        Trb event;
+        if (!next_event(&event)) { cpu_relax(); continue; }
+        acknowledge_events(false);
+        if ((event.control >> 10 & 63) != TRANSFER_EVENT ||
+            (event.control >> 24) != id || (event.control >> 16 & 31) != 1) continue;
+        u32 code = event.status >> 24;
+        if (event.ptr == (usize)status) return code == 1 && exact ? 0 : -1;
+        if (data && event.ptr == (usize)data && code == 13) exact = false;
+        else if (event.ptr == (usize)setup || (data && event.ptr == (usize)data)) break;
+    } while (clock_ns() - start < 1000000000);
+    return -1;
 }
 
 static void endpoint_context(u32 *ctx, Ring *ring, u32 type, u32 packet, u32 interval) {
@@ -283,67 +339,84 @@ static void endpoint_context(u32 *ctx, Ring *ring, u32 type, u32 packet, u32 int
     ctx[4] = type == 4 ? 8 : type == 2 || type == 6 ? packet : packet | packet << 16;
 }
 
-static BootUsbInfo keyboard_info;
-
-bool xhci_keyboard_info(BootUsbInfo *out) {
-    if (!ready) return false;
-    *out = keyboard_info;
-    return true;
-}
-
-typedef enum KeyboardProbe { PROBE_ERROR, PROBE_SKIP, PROBE_READY } KeyboardProbe;
+typedef enum HidProbe { PROBE_ERROR, PROBE_SKIP, PROBE_READY } HidProbe;
+static void clear_context(void *p, usize size);
 
 static void copy_slot_context(u32 id) {
-    u32 *context = input + context_words;
-    for (u32 i = 0; i < 3; i++) context[i] = devices[id - 1].context[i];
+    u32 *context = hc->dma->input + hc->context_words;
+    for (u32 i = 0; i < 3; i++) context[i] = hc->dma->devices[id - 1].context[i];
     context[3] = 0;
 }
 
-static KeyboardProbe configure_keyboard(u32 id, BootUsbInfo info, u32 len) {
-    if (len < 9 || len > MAX_DESCRIPTOR || control(id, 0x80, 6, 0x200, 0, len) ||
-        descriptors[0] != 9 || descriptors[1] != 2 || !descriptors[5]) return PROBE_ERROR;
-    u32 config = descriptors[5], iface = 0, interval = 0, packet = 0, speed = info.speed, ep = 0;
-    bool boot_interface = false;
+static HidProbe configure_hid(u32 id, BootUsbInfo info, u32 len) {
+    if (len > MAX_DESCRIPTOR) return PROBE_SKIP;
+    if (len < 9 || control(id, 0x80, 6, 0x200, 0, len) ||
+        hc->dma->descriptors[0] != 9 || hc->dma->descriptors[1] != 2 || !hc->dma->descriptors[5]) return PROBE_ERROR;
+    enum { KEYBOARD = 1, MOUSE = 2 };
+    struct { u32 iface, ep, packet, interval; } found[3] = {0};
+    u32 config = hc->dma->descriptors[5], iface = 0, protocol = 0, speed = info.speed;
     for (u32 at = 9; at < len;) {
-        const u8 *p = descriptors + at;
+        const u8 *p = hc->dma->descriptors + at;
         if (len - at < 2 || p[0] < 2 || p[0] > len - at) return PROBE_ERROR;
         if (p[1] == 4) {
-            boot_interface = p[0] >= 9 && !p[3] && p[5] == 3 && p[6] == 1 && p[7] == 1;
-            if (boot_interface) {
+            protocol = 0;
+            if (p[0] >= 9 && !p[3] && p[5] == 3 && p[6] == 1 &&
+                ((p[7] == KEYBOARD && !key_host && !hc->keyboard.slot) ||
+                 (p[7] == MOUSE && !mouse_host && !hc->mouse.slot))) {
+                protocol = p[7];
                 iface = p[2];
-                info.interface_class = p[5];
-                info.subclass = p[6];
-                info.protocol = p[7];
             }
         }
-        if (boot_interface && p[1] == 5 && p[0] >= 7 && (p[2] & 0xf0) == 0x80 &&
+        if (protocol && !found[protocol].ep && p[1] == 5 && p[0] >= 7 && (p[2] & 0xf0) == 0x80 &&
             (p[2] & 15) && (p[3] & 3) == 3) {
-            packet = p[4] | (u32)p[5] << 8;
-            if (packet < 8 || packet > (speed == USB_LOW ? 8u : speed == USB_FULL ? 64u : 1024u) ||
+            u32 packet = p[4] | (u32)p[5] << 8;
+            if (packet < (protocol == KEYBOARD ? 8u : 3u) ||
+                packet > (speed == USB_LOW ? 8u : speed == USB_FULL ? 64u : 1024u) ||
                 !p[6] || (speed == USB_HIGH && p[6] > 16)) return PROBE_ERROR;
-            ep = 2u * (p[2] & 15) + 1;
-            interval = speed == USB_HIGH ? (u32)p[6] - 1 : 3 + (31u - (u32)__builtin_clz((u32)p[6]));
-            break;
+            found[protocol].ep = 2u * (p[2] & 15) + 1;
+            found[protocol].iface = iface;
+            found[protocol].packet = packet;
+            found[protocol].interval = speed == USB_HIGH ? (u32)p[6] - 1 :
+                3 + (31u - (u32)__builtin_clz((u32)p[6]));
         }
         at += p[0];
     }
-    if (!ep) return PROBE_SKIP;
-    input[1] = 1u | 1u << ep;
+    u32 last = (u32)max_size(found[KEYBOARD].ep, found[MOUSE].ep);
+    if (!last) return PROBE_SKIP;
+    if (found[KEYBOARD].ep == found[MOUSE].ep) return PROBE_ERROR;
+    clear_context(hc->dma->input, sizeof hc->dma->input);
+    hc->dma->input[1] = 1;
     copy_slot_context(id);
-    u32 *context = input + context_words;
-    context[0] = (context[0] & 0x07ffffffu) | ep << 27;
-    endpoint_context(input + (ep + 1) * context_words, &keyboard, 7, packet, interval);
-    if (!command(CONFIGURE_EP, (usize)input, id) || control(id, 0, 9, config, 0, 0) ||
-        control(id, 0x21, 11, 0, iface, 0)) return PROBE_ERROR;
-    keyboard_slot = id;
-    endpoint = ep;
-    keyboard_info = info;
+    u32 *context = hc->dma->input + hc->context_words;
+    context[0] = (context[0] & 0x07ffffffu) | last << 27;
+    for (u32 kind = KEYBOARD; kind <= MOUSE; kind++) {
+        u32 ep = found[kind].ep;
+        if (!ep) continue;
+        HidInput *hid = kind == KEYBOARD ? &hc->keyboard : &hc->mouse;
+        hc->dma->input[1] |= 1u << ep;
+        endpoint_context(hc->dma->input + (ep + 1) * hc->context_words, &hid->ring, 7,
+                         found[kind].packet, found[kind].interval);
+    }
+    if (!command(CONFIGURE_EP, (usize)hc->dma->input, id) || control(id, 0, 9, config, 0, 0))
+        return PROBE_ERROR;
+    for (u32 kind = KEYBOARD; kind <= MOUSE; kind++) {
+        if (!found[kind].ep) continue;
+        if (control(id, 0x21, 11, 0, found[kind].iface, 0)) return PROBE_ERROR;
+        HidInput *hid = kind == KEYBOARD ? &hc->keyboard : &hc->mouse;
+        hid->slot = id;
+        hid->endpoint = found[kind].ep;
+        hid->bytes = (u32)min_size(found[kind].packet, 8);
+        hid->info = info;
+        hid->info.interface_class = 3;
+        hid->info.subclass = 1;
+        hid->info.protocol = (u8)kind;
+    }
     return PROBE_READY;
 }
 
-static void arm_report(void) {
-    pending_report = (usize)push(&keyboard, (usize)report, sizeof report, NORMAL << 10 | IOC | 4);
-    put(bells, keyboard_slot * 4, endpoint);
+static void arm_report(HidInput *hid, u8 *bytes) {
+    hid->pending = (usize)push(&hid->ring, (usize)bytes, hid->bytes, NORMAL << 10 | IOC | ISP);
+    put(hc->bells, hid->slot * 4, hid->endpoint);
 }
 
 static void clear_context(void *p, usize size) {
@@ -366,11 +439,11 @@ bool xhci_rtl815x_control(u32 id, u8 type, u8 request, u16 value, u16 index, voi
     if (!in) memcpy(buffer, data, length);
     u64 packet = type | (u64)request << 8 | (u64)value << 16 |
                  (u64)index << 32 | (u64)length << 48;
-    Ring *ep0 = &control_rings[id - 1];
+    Ring *ep0 = &hc->control_rings[id - 1];
     Trb *setup = push(ep0, packet, 8, SETUP << 10 | IDT | (in ? 3u : 2u) << 16);
     Trb *payload = push(ep0, (usize)buffer, length, DATA << 10 | ISP | (in ? DIR_IN : 0));
     Trb *status = push(ep0, 0, 0, STATUS << 10 | IOC | (in ? 0 : DIR_IN));
-    put(bells, id * 4, 1);
+    put(hc->bells, id * 4, 1);
     u64 start = clock_ns();
     bool exact = true;
     do {
@@ -401,7 +474,7 @@ static int realtek_bulk(u32 id, bool in, const void *data, u32 length, u64 timeo
         return -1;
     if (!in) memcpy(bulk_buffer, data, length);
     Trb *trb = push(&nic->rings[in], (usize)bulk_buffer, length, NORMAL << 10 | IOC | ISP), event;
-    put(bells, id * 4, nic->endpoint[in]);
+    put(hc->bells, id * 4, nic->endpoint[in]);
     if (wait_event_for(TRANSFER_EVENT, trb, &event, timeout) &&
         (event.control >> 24) == id && (event.control >> 16 & 31) == nic->endpoint[in]) {
         u32 code = event.status >> 24, remaining = event.status & 0xffffffu;
@@ -427,14 +500,14 @@ int xhci_rtl815x_receive(u32 id, const u8 **data, u64 timeout) {
 static void arm_rx(u32 id, u32 index) {
     receive[index].trb = (usize)push(&rtl[1].rings[1], (usize)rx_buffer[index],
                                     RTL815X_BULK_BYTES, NORMAL << 10 | IOC | ISP);
-    put(bells, id * 4, rtl[1].endpoint[1]);
+    put(hc->bells, id * 4, rtl[1].endpoint[1]);
 }
 
 bool xhci_rtl8153_rx_start(u32 id) {
     if (!id || id != rtl[1].slot || rx_interrupts) return false;
     rx_interrupts = true;
     acknowledge_events(true);
-    put(op, 0, 5);
+    put(hc->op, 0, 5);
     for (u32 i = 0; i < RX_COUNT; i++) arm_rx(id, i);
     return true;
 }
@@ -458,17 +531,17 @@ bool xhci_rtl8153_rx_release(u32 id) {
 }
 
 void xhci_rtl8153_ack(void) {
-    if (rx_interrupts) put(intr, IMAN, 3);
+    if (rx_interrupts) put(hc->intr, IMAN, 3);
 }
 #endif
 
 static bool configure_realtek(u32 id, u32 speed, u32 len, u32 adapter) {
-    if (!control(id, 0x80, 6, 0x200, 0, len) && descriptors[0] == 9 && descriptors[1] == 2 &&
-        (descriptors[2] | (u32)descriptors[3] << 8) == len && descriptors[5] == 1) {
+    if (!control(id, 0x80, 6, 0x200, 0, len) && hc->dma->descriptors[0] == 9 && hc->dma->descriptors[1] == 2 &&
+        (hc->dma->descriptors[2] | (u32)hc->dma->descriptors[3] << 8) == len && hc->dma->descriptors[5] == 1) {
         u32 ep[2] = {0}, packet[2] = {0}, burst[2] = {0};
         bool vendor = false;
         for (u32 pos = 9; pos < len;) {
-            const u8 *p = descriptors + pos;
+            const u8 *p = hc->dma->descriptors + pos;
             if (len - pos < 2 || p[0] < 2 || p[0] > len - pos) return false;
             if (p[1] == 4)
                 vendor = p[0] >= 9 && !p[2] && !p[3] && p[5] == 0xff && p[6] == 0xff;
@@ -486,20 +559,20 @@ static bool configure_realtek(u32 id, u32 speed, u32 len, u32 adapter) {
             pos += p[0];
         }
         if (!ep[0] || !ep[1]) return false;
-        clear_context(input, sizeof input);
-        input[1] = 1u | 1u << ep[0] | 1u << ep[1];
+        clear_context(hc->dma->input, sizeof hc->dma->input);
+        hc->dma->input[1] = 1u | 1u << ep[0] | 1u << ep[1];
         copy_slot_context(id);
-        input[context_words] = (input[context_words] & 0x07ffffffu) |
+        hc->dma->input[hc->context_words] = (hc->dma->input[hc->context_words] & 0x07ffffffu) |
                                (u32)max_size(ep[0], ep[1]) << 27;
         for (u32 i = 0; i < 2; i++) {
             clear_context(bulk_trbs[adapter][i], sizeof bulk_trbs[adapter][i]);
             rtl[adapter].rings[i] = (Ring){.trb = bulk_trbs[adapter][i], .cycle = 1};
             rtl[adapter].endpoint[i] = ep[i];
-            u32 *ctx = input + (ep[i] + 1) * context_words;
+            u32 *ctx = hc->dma->input + (ep[i] + 1) * hc->context_words;
             endpoint_context(ctx, &rtl[adapter].rings[i], i ? 6 : 2, packet[i], 0);
             ctx[1] |= burst[i] << 8;
         }
-        return command(CONFIGURE_EP, (usize)input, id) && !control(id, 0, 9, 1, 0, 0);
+        return command(CONFIGURE_EP, (usize)hc->dma->input, id) && !control(id, 0, 9, 1, 0, 0);
     }
     return false;
 }
@@ -533,7 +606,7 @@ static bool run_realtek_test(void) {
         u32 slot = rtl[i].slot;
         if (!slot) continue;
         if (command(DISABLE_SLOT, 0, slot)) {
-            dcbaa[slot] = 0;
+            hc->dma->dcbaa[slot] = 0;
             rtl[i].slot = 0;
         } else disabled = false;
     }
@@ -554,9 +627,9 @@ static const char *probe_device(UsbPath path, u32 slots);
 
 static bool scan_complete(void) {
 #if defined(UEFI_RTL815X_TEST) && !defined(EMU_RTL8153_NET)
-    return keyboard_slot && rtl[0].slot && rtl[1].slot;
+    return hc->keyboard.slot && rtl[0].slot && rtl[1].slot;
 #else
-    return keyboard_slot != 0;
+    return (key_host || hc->keyboard.slot) && (mouse_host || hc->mouse.slot);
 #endif
 }
 
@@ -567,35 +640,56 @@ static void usb_delay(u64 ns) {
 
 static bool hub_port_status(u32 id, u32 port, u32 *state) {
     if (control(id, 0xa3, 0, 0, port, 4)) return false;
-    *state = (u32)descriptors[0] | (u32)descriptors[1] << 8 |
-        (u32)descriptors[2] << 16 | (u32)descriptors[3] << 24;
+    *state = (u32)hc->dma->descriptors[0] | (u32)hc->dma->descriptors[1] << 8 |
+        (u32)hc->dma->descriptors[2] << 16 | (u32)hc->dma->descriptors[3] << 24;
     return true;
 }
 
-static const char *scan_hub(u32 id, UsbPath path, u32 slots, u32 config, u32 protocol) {
+static bool hub_multi_tt(u32 id, u32 len) {
+    if (len < 9 || len > MAX_DESCRIPTOR || control(id, 0x80, 6, 0x200, 0, len)) return false;
+    for (u32 at = 9; at < len;) {
+        const u8 *p = hc->dma->descriptors + at;
+        if (len - at < 2 || p[0] < 2 || p[0] > len - at) return false;
+        if (p[0] >= 9 && p[1] == 4 && p[3] && p[5] == USB_HUB && p[7] == 2)
+            return !control(id, 1, 11, p[3], p[2], 0);
+        at += p[0];
+    }
+    return false;
+}
+
+static void scan_failure(UsbPath path, const char *reason);
+
+static const char *scan_hub(u32 id, UsbPath path, u32 slots, u32 config, u32 protocol, u32 len) {
     if (path.depth >= MAX_HUB_DEPTH) return "USB hub route exceeds five downstream tiers";
-    if (path.speed != USB_FULL && (path.speed != USB_HIGH || protocol != 1))
+    if (path.speed != USB_FULL && (path.speed != USB_HIGH || (protocol != 1 && protocol != 2)))
         return "unsupported USB hub speed or transaction translator";
-    if (control(id, 0, 9, config, 0, 0) || control(id, 0xa0, 6, 0x2900, 0, 7))
+    if (control(id, 0, 9, config, 0, 0)) return "USB hub configuration failed";
+    bool multi = path.speed == USB_HIGH && protocol == 2;
+    if (multi && !hub_multi_tt(id, len)) return "USB hub multi-TT interface setup failed";
+    if (control(id, 0xa0, 6, 0x2900, 0, 7))
         return "USB hub descriptor or configuration failed";
-    u32 ports = descriptors[2], characteristics = (u32)descriptors[3] | (u32)descriptors[4] << 8;
-    if (descriptors[1] != 0x29 || !ports || ports > 15 ||
-        descriptors[0] < 7 + 2 * ((ports + 8) / 8))
+    u32 ports = hc->dma->descriptors[2], characteristics = (u32)hc->dma->descriptors[3] | (u32)hc->dma->descriptors[4] << 8;
+    if (hc->dma->descriptors[1] != 0x29 || !ports || ports > 15 ||
+        hc->dma->descriptors[0] < 7 + 2 * ((ports + 8) / 8))
         return "invalid or unsupported USB hub descriptor";
-    u64 power_ns = (u64)descriptors[5] * 2000000;
-    clear_context(input, sizeof input);
-    input[1] = 1;
+    u64 power_ns = (u64)hc->dma->descriptors[5] * 2000000;
+    clear_context(hc->dma->input, sizeof hc->dma->input);
+    hc->dma->input[1] = 1;
     copy_slot_context(id);
-    u32 *ctx = input + context_words;
+    u32 *ctx = hc->dma->input + hc->context_words;
     ctx[0] |= 1u << 26;
+    if (multi) ctx[0] |= 1u << 25;
     ctx[1] = (ctx[1] & 0x00ffffffu) | ports << 24;
     if (path.speed == USB_HIGH) ctx[2] |= ((characteristics >> 5) & 3) << 16;
-    if (!command(CONFIGURE_EP, (usize)input, id)) return "xHCI hub context configuration failed";
+    if (!command(CONFIGURE_EP, (usize)hc->dma->input, id)) return "xHCI hub context configuration failed";
 
     if (!(characteristics & 2)) for (u32 port = 1; port <= ports; port++)
         if (control(id, 0x23, 3, HUB_PORT_POWER, port, 0)) return "USB hub port power failed";
     usb_delay(max_size(power_ns, 100000000));
     for (u32 port = 1; port <= ports; port++) {
+        UsbPath child = path;
+        child.route |= port << (path.depth * 4);
+        child.depth++;
         u32 state;
         if (!hub_port_status(id, port, &state)) return "USB hub port status failed";
         if (!(state & HUB_PORT_CONNECTION)) continue;
@@ -606,21 +700,26 @@ static const char *scan_hub(u32 id, UsbPath path, u32 slots, u32 config, u32 pro
         for (;;) {
             if (!hub_port_status(id, port, &state)) return "USB hub reset status failed";
             if (!(state & HUB_PORT_CONNECTION) || (state & (1u << HUB_C_PORT_RESET))) break;
-            if (clock_ns() - start >= 250000000) return "USB hub port reset timed out";
+            if (clock_ns() - start >= 250000000) break;
             usb_delay(10000000);
         }
         if (!(state & HUB_PORT_CONNECTION)) continue;
-        if ((state & (HUB_PORT_ENABLED | HUB_PORT_RESETTING)) != HUB_PORT_ENABLED ||
-            control(id, 0x23, 1, HUB_C_PORT_RESET, port, 0)) return "USB hub port did not enable";
+        if (!(state & (1u << HUB_C_PORT_RESET))) {
+            scan_failure(child, "USB hub port reset timed out");
+            continue;
+        }
+        if (control(id, 0x23, 1, HUB_C_PORT_RESET, port, 0)) return "USB hub reset acknowledgement failed";
+        if ((state & (HUB_PORT_ENABLED | HUB_PORT_RESETTING)) != HUB_PORT_ENABLED) {
+            scan_failure(child, "USB hub port did not enable");
+            continue;
+        }
         usb_delay(10000000);
-        UsbPath child = path;
-        child.route |= port << (path.depth * 4);
-        child.depth++;
         child.speed = state & HUB_PORT_LOW_SPEED ? USB_LOW :
                       state & HUB_PORT_HIGH_SPEED ? USB_HIGH : USB_FULL;
         if (path.speed == USB_HIGH) {
             child.tt_slot = id;
             child.tt_port = port;
+            child.multi_tt = multi;
         }
         const char *failure = probe_device(child, slots);
         if (failure || scan_complete()) return failure;
@@ -628,37 +727,31 @@ static const char *scan_hub(u32 id, UsbPath path, u32 slots, u32 config, u32 pro
     return 0;
 }
 
-static const char *probe_device(UsbPath path, u32 slots) {
-    u32 speed_id = 0;
-#ifdef UEFI_RTL815X_TEST
-    if (path.speed == USB_SUPER) speed_id = usb3_speed_id[path.root];
-    else
-#endif
-    speed_id = usb2_speed_ids[path.root][path.speed];
-    if (!speed_id) return "unsupported USB 2 speed in xHCI protocol table";
-    if (++probes > MAX_PROBES) return "USB device scan limit exceeded";
-    u32 id = command_slot(ENABLE_SLOT, 0, 0);
-    if (!id || id > slots) return "enable USB slot failed";
-    Device *dev = &devices[id - 1];
-    Ring *ep0 = &control_rings[id - 1];
+static const char *probe_slot(UsbPath path, u32 slots, u32 id, u32 speed_id) {
+    Device *dev = &hc->dma->devices[id - 1];
+    Ring *ep0 = &hc->control_rings[id - 1];
     *ep0 = (Ring){.trb = dev->control, .cycle = 1};
-    dcbaa[id] = (usize)dev->context;
-    clear_context(input, sizeof input);
-    input[1] = 3;
-    input[context_words] = path.route | speed_id << 20 | 1u << 27;
-    input[context_words + 1] = path.root << 16;
+    hc->dma->dcbaa[id] = (usize)dev->context;
+    clear_context(hc->dma->input, sizeof hc->dma->input);
+    hc->dma->input[1] = 3;
+    hc->dma->input[hc->context_words] = path.route | speed_id << 20 | 1u << 27;
+    hc->dma->input[hc->context_words + 1] = path.root << 16;
     // Low/full-speed descendants use the nearest high-speed hub's translator.
-    if (path.speed < USB_HIGH) input[context_words + 2] = path.tt_slot | path.tt_port << 8;
+    if (path.speed < USB_HIGH) {
+        hc->dma->input[hc->context_words + 2] = path.tt_slot | path.tt_port << 8;
+        if (path.multi_tt) hc->dma->input[hc->context_words] |= 1u << 25;
+    }
     u32 initial = path.speed == USB_SUPER ? 512 : path.speed == USB_HIGH ? 64 : 8;
-    endpoint_context(input + 2 * context_words, ep0, 4, initial, 0);
-    if (!command(ADDRESS_DEVICE, (usize)input, id)) return "USB address device failed";
-    if (control(id, 0x80, 6, 0x100, 0, 18) || descriptors[0] != 18 || descriptors[1] != 1)
+    endpoint_context(hc->dma->input + 2 * hc->context_words, ep0, 4, initial, 0);
+    if (!command(ADDRESS_DEVICE, (usize)hc->dma->input, id)) return "USB address device failed";
+    if (control(id, 0x80, 6, 0x100, 0, 18) || hc->dma->descriptors[0] != 18 || hc->dma->descriptors[1] != 1)
         return "USB device descriptor failed";
-    u32 device_class = descriptors[4], protocol = descriptors[6], packet = descriptors[7];
+    u32 device_class = hc->dma->descriptors[4], protocol = hc->dma->descriptors[6], packet = hc->dma->descriptors[7];
     BootUsbInfo info = {
         .route = path.route, .port = (u8)path.root, .speed = (u8)path.speed,
-        .vendor = (u16)(descriptors[8] | (u16)descriptors[9] << 8),
-        .product = (u16)(descriptors[10] | (u16)descriptors[11] << 8),
+        .vendor = (u16)(hc->dma->descriptors[8] | (u16)hc->dma->descriptors[9] << 8),
+        .product = (u16)(hc->dma->descriptors[10] | (u16)hc->dma->descriptors[11] << 8),
+        .bus = hc->pci->bus, .slot = hc->pci->slot, .function = hc->pci->function,
     };
     if (path.speed == USB_SUPER) {
         if (packet != 9) return "invalid SuperSpeed control endpoint packet size";
@@ -667,114 +760,161 @@ static const char *probe_device(UsbPath path, u32 slots) {
     if ((packet != 8 && packet != 16 && packet != 32 && packet != 64 && packet != 512) ||
         (path.speed != USB_FULL && packet != initial)) return "USB control endpoint packet size unsupported";
     if (packet != initial) {
-        input[1] = 2;
-        input[2 * context_words + 1] = 3u << 1 | 4u << 3 | packet << 16;
-        if (!command(EVALUATE_CONTEXT, (usize)input, id)) return "USB control context update failed";
+        hc->dma->input[1] = 2;
+        hc->dma->input[2 * hc->context_words + 1] = 3u << 1 | 4u << 3 | packet << 16;
+        if (!command(EVALUATE_CONTEXT, (usize)hc->dma->input, id)) return "USB control context update failed";
     }
-    if (control(id, 0x80, 6, 0x200, 0, 9) || descriptors[0] != 9 || descriptors[1] != 2 || !descriptors[5])
+    if (control(id, 0x80, 6, 0x200, 0, 9) || hc->dma->descriptors[0] != 9 || hc->dma->descriptors[1] != 2 || !hc->dma->descriptors[5])
         return "USB configuration descriptor failed";
-    if (device_class == USB_HUB && path.speed != USB_SUPER) {
-        u32 previous_keyboard = keyboard_slot;
+    u32 len = (u32)hc->dma->descriptors[2] | (u32)hc->dma->descriptors[3] << 8;
+    if (device_class == USB_HUB && path.speed != USB_SUPER)
+        return scan_hub(id, path, slots, hc->dma->descriptors[5], protocol, len);
 #ifdef UEFI_RTL815X_TEST
-        u32 previous_8152 = rtl[0].slot, previous_8153 = rtl[1].slot;
-#endif
-        const char *failure = scan_hub(id, path, slots, descriptors[5], protocol);
-        if (failure || keyboard_slot != previous_keyboard) return failure;
-#ifdef UEFI_RTL815X_TEST
-        if (rtl[0].slot != previous_8152 || rtl[1].slot != previous_8153) return 0;
-#endif
-    } else {
-        u32 len = (u32)descriptors[2] | (u32)descriptors[3] << 8;
-#ifdef UEFI_RTL815X_TEST
-        if (path.speed >= USB_HIGH && realtek_product(info)) {
-            u32 adapter = info.product == RTL8153_PRODUCT;
-            if (!rtl[adapter].slot) {
-                if (len >= 9 && len <= MAX_DESCRIPTOR && configure_realtek(id, path.speed, len, adapter)) {
-                    rtl[adapter].slot = id;
-                    return 0;
-                }
-                serial_text("kernel: USB Realtek: vendor configuration or bulk endpoints unavailable\n");
+    if (path.speed >= USB_HIGH && realtek_product(info)) {
+        u32 adapter = info.product == RTL8153_PRODUCT;
+        if (!rtl[adapter].slot) {
+            if (len >= 9 && len <= MAX_DESCRIPTOR && configure_realtek(id, path.speed, len, adapter)) {
+                rtl[adapter].slot = id;
+                return 0;
             }
-        } else
-#endif
-        if (!keyboard_slot && path.speed != USB_SUPER) {
-            KeyboardProbe result = configure_keyboard(id, info, len);
-            if (result == PROBE_READY) return 0;
-            if (result == PROBE_ERROR) return "USB keyboard descriptor or setup failed";
+            return "USB Realtek: vendor configuration or bulk endpoints unavailable";
         }
+        return 0;
     }
-    if (!command(DISABLE_SLOT, 0, id)) return "disable unused USB slot failed";
+#endif
+    if (path.speed != USB_SUPER && !scan_complete() && configure_hid(id, info, len) == PROBE_ERROR)
+        return "USB boot HID descriptor or setup failed";
+    return 0;
+}
+
+static void scan_failure(UsbPath path, const char *reason) {
+    serial_text("kernel: USB root ");
+    console_hex(path.root, 2);
+    serial_text(" route 0x");
+    console_hex(path.route, 5);
+    serial_text(": ");
+    serial_text(reason);
+    console_byte('\n');
+}
+
+static const char *probe_device(UsbPath path, u32 slots) {
+    u32 speed_id = 0;
+#ifdef UEFI_RTL815X_TEST
+    if (path.speed == USB_SUPER) speed_id = usb3_speed_id[path.root];
+    else
+#endif
+    speed_id = hc->usb2_speed_ids[path.root][path.speed];
+    if (!speed_id) {
+        scan_failure(path, "unsupported USB speed in xHCI protocol table");
+        return 0;
+    }
+    if (++hc->probes > MAX_PROBES) {
+        hc->scan_fatal = true;
+        return "USB device scan limit exceeded";
+    }
+    u32 id = command_slot(ENABLE_SLOT, 0, 0);
+    if (!id || id > slots) {
+        hc->scan_fatal = true;
+        return "enable USB slot failed";
+    }
+    u32 key = hc->keyboard.slot, mouse = hc->mouse.slot;
+#ifdef UEFI_RTL815X_TEST
+    u32 rtl2 = rtl[0].slot, rtl3 = rtl[1].slot;
+#endif
+    const char *failure = probe_slot(path, slots, id, speed_id);
+    if (hc->scan_fatal) return failure;
+    // A discovered child owns this slot or needs it as its parent hub.
+    bool keep = hc->keyboard.slot != key || hc->mouse.slot != mouse;
+#ifdef UEFI_RTL815X_TEST
+    keep |= rtl[0].slot != rtl2 || rtl[1].slot != rtl3;
+#endif
+    if (failure) scan_failure(path, failure);
+    if (keep) return 0;
+    if (!command(DISABLE_SLOT, 0, id)) {
+        hc->scan_fatal = true;
+        return "disable unused USB slot failed";
+    }
     // Nothing may reuse the slot's DMA buffers until Disable Slot completes.
-    dcbaa[id] = 0;
-    clear_context(dev, sizeof *dev);
+    hc->dma->dcbaa[id] = 0;
+    clear_context(&hc->dma->devices[id - 1], sizeof(Device));
     return 0;
 }
 
 static const char *scan_keyboards(u32 ports, u32 slots, bool serial_only) {
     for (u32 port = 1; port <= ports; port++) {
-        if (!usb2_speed_ids[port][0]) continue;
+        if (!hc->usb2_speed_ids[port][0]) continue;
         usize port_reg = 0x400 + (port - 1) * 16;
-        if (!(get(op, port_reg) & 1)) continue;
+        if (!(get(hc->op, port_reg) & 1)) continue;
         u64 started = boot_stamp_now();
-        put(op, port_reg, PORT_POWER | (1 << 4) | PORT_CHANGE);
-        if (!wait_bits(op, port_reg, 0x13, 3, 1000000000)) return "USB port reset timed out";
-        u32 id = get(op, port_reg) >> 10 & 15, speed = USB_FULL;
-        if (!id) return "missing USB 2 root port speed";
-        while (speed <= USB_HIGH && usb2_speed_ids[port][speed] != id) speed++;
-        if (speed > USB_HIGH) return "unexpected USB 2 root port speed";
-        put(op, port_reg, PORT_POWER | PORT_CHANGE);
+        put(hc->op, port_reg, PORT_POWER | (1 << 4) | PORT_CHANGE);
+        UsbPath path = {.root = port};
+        if (!wait_bits(hc->op, port_reg, 0x13, 3, 1000000000)) {
+            scan_failure(path, "USB root port reset timed out");
+            continue;
+        }
+        u32 id = get(hc->op, port_reg) >> 10 & 15, speed = USB_FULL;
+        while (speed <= USB_HIGH && hc->usb2_speed_ids[port][speed] != id) speed++;
+        if (!id || speed > USB_HIGH) {
+            scan_failure(path, "unrecognized USB 2 root port speed");
+            continue;
+        }
+        put(hc->op, port_reg, PORT_POWER | PORT_CHANGE);
         usb_delay(10000000);
         boot_uefi_add(BOOT_USB_ROOT_RESET_TICKS, started);
-        const char *failure = probe_device((UsbPath){.root = port, .speed = speed}, slots);
+        path.speed = speed;
+        const char *failure = probe_device(path, slots);
         if (failure || scan_complete()) return failure;
     }
 #ifdef UEFI_RTL815X_TEST
     for (u32 port = 1; port <= ports && (!rtl[0].slot || !rtl[1].slot); port++) {
         if (!usb3_speed_id[port]) continue;
         usize reg = 0x400 + (port - 1) * 16;
-        u32 state = get(op, reg);
+        u32 state = get(hc->op, reg);
         if (!(state & 1) || (state >> 10 & 15) != usb3_speed_id[port]) continue;
-        if (!wait_bits(op, reg, 3, 3, 1000000000)) return "SuperSpeed USB port did not enable";
+        if (!wait_bits(hc->op, reg, 3, 3, 1000000000)) return "SuperSpeed USB port did not enable";
         const char *failure = probe_device((UsbPath){.root = port, .speed = USB_SUPER}, slots);
         if (failure) return failure;
     }
 #endif
-    return serial_only || keyboard_slot ? 0 : "no USB 2 boot keyboard found";
+    return serial_only || hc->keyboard.slot || hc->mouse.slot ? 0 : "no USB 2 boot input device found";
 }
 
 static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owned, u32 apic_id, u8 vector,
                                   bool serial_only) {
-    u32 length = cap[0], hcs = get(cap, 4), hcs2 = get(cap, 8), hcc = get(cap, 16);
+    u32 length = hc->cap[0], hcs = get(hc->cap, 4), hcs2 = get(hc->cap, 8), hcc = get(hc->cap, 16);
     u32 ports = hcs >> 24, slots = (u32)min_size(hcs & 255, MAX_SLOTS);
-    u32 db = get(cap, 20) & ~3u, rt = get(cap, 24) & ~31u;
+    u32 db = get(hc->cap, 20) & ~3u, rt = get(hc->cap, 24) & ~31u;
     u32 scratch = ((hcs2 >> 21) & 31u) << 5 | hcs2 >> 27;
     if (length < 0x20 || length % 4 || !ports || !slots ||
-        length + 0x400 + ports * 16 > aperture ||
-        db < length || db > aperture - (slots + 1) * 4 ||
-        rt < length || rt > aperture - 64)
+        length + 0x400 + ports * 16 > hc->aperture ||
+        db < length || db > hc->aperture - (slots + 1) * 4 ||
+        rt < length || rt > hc->aperture - 64)
         return "unsupported controller resources";
     if (scratch > MAX_SCRATCHPADS) return "too many xHCI scratchpads";
     if (!discover_usb2((hcc >> 16) * 4, ports)) return "invalid or unsupported xHCI USB 2 protocols";
-    op = cap + length;
-    intr = cap + rt + 32;
-    bells = cap + db;
-    context_words = hcc & 4 ? 16 : 8;
+    hc->op = hc->cap + length;
+    hc->intr = hc->cap + rt + 32;
+    hc->bells = hc->cap + db;
+    hc->context_words = hcc & 4 ? 16 : 8;
     if (!claim_controller((hcc >> 16) * 4)) return "firmware did not release controller";
     *owned = true;
-    put(op, 0, 0);
-    if (!wait_bits(op, 4, 1, 1, 1000000000)) return "controller halt timed out";
+    put(hc->op, 0, 0);
+    if (!wait_bits(hc->op, 4, 1, 1, 1000000000)) return "controller halt timed out";
     pci_write16(info, 4, pci_cmd);
-    put(op, 0, 2);
-    if (!wait_bits(op, 0, 2, 0, 1000000000) || !wait_bits(op, 4, 1 << 11, 0, 1000000000))
+    put(hc->op, 0, 2);
+    if (!wait_bits(hc->op, 0, 2, 0, 1000000000) || !wait_bits(hc->op, 4, 1 << 11, 0, 1000000000))
         return "controller reset timed out";
-    if (!(get(op, 8) & 1) || (!serial_only && !pci_enable_msi(info, apic_id, vector)))
-        return "4 KiB pages or MSI unavailable";
+    if (!(get(hc->op, 8) & 1)) return "4 KiB controller pages unavailable";
+    if (!serial_only && !(hc->msi_cap = pci_enable_msi(info, apic_id, vector))) return "MSI unavailable";
 
-    if (!dma_buffer(command_trbs, sizeof command_trbs, 64) ||
-        !dma_buffer(keyboard_trbs, sizeof keyboard_trbs, 64) ||
-        !dma_buffer(events, sizeof events, 64) || !dma_buffer(&erst, sizeof erst, 64) ||
-        !dma_buffer(dcbaa, sizeof dcbaa, 64) || !dma_buffer(input, sizeof input, 64) ||
-        !dma_buffer(descriptors, sizeof descriptors, 64) || !dma_buffer(report, sizeof report, 64))
+    if (!dma_buffer(hc->dma->command_trbs, sizeof hc->dma->command_trbs, 64) ||
+        !dma_buffer(hc->dma->keyboard_trbs, sizeof hc->dma->keyboard_trbs, 64) ||
+        !dma_buffer(hc->dma->mouse_trbs, sizeof hc->dma->mouse_trbs, 64) ||
+        !dma_buffer(hc->dma->events, sizeof hc->dma->events, 64) || !dma_buffer(&hc->dma->erst, sizeof hc->dma->erst, 64) ||
+        !dma_buffer(hc->dma->dcbaa, sizeof hc->dma->dcbaa, 64) || !dma_buffer(hc->dma->input, sizeof hc->dma->input, 64) ||
+        !dma_buffer(hc->dma->descriptors, sizeof hc->dma->descriptors, 64) ||
+        !dma_buffer(hc->dma->key_report, sizeof hc->dma->key_report, 64) ||
+        !dma_buffer(hc->dma->mouse_report, sizeof hc->dma->mouse_report, 64))
         return "invalid DMA buffer layout";
 #ifdef UEFI_RTL815X_TEST
     if (!dma_buffer(bulk_buffer, sizeof bulk_buffer, RTL815X_BULK_BYTES))
@@ -789,39 +929,40 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
         if (!dma_buffer(rx_buffer[i], sizeof rx_buffer[i], RTL815X_BULK_BYTES)) return "invalid RTL8153 RX DMA buffer";
 #endif
     for (u32 i = 0; i < slots; i++)
-        if (!dma_buffer(devices[i].control, sizeof devices[i].control, 64) ||
-            !dma_buffer(devices[i].context, sizeof devices[i].context, 64))
+        if (!dma_buffer(hc->dma->devices[i].control, sizeof hc->dma->devices[i].control, 64) ||
+            !dma_buffer(hc->dma->devices[i].context, sizeof hc->dma->devices[i].context, 64))
             return "invalid USB slot DMA layout";
     if (scratch) {
-        if (!dma_buffer(scratchpad_table, sizeof scratchpad_table, 64)) return "invalid scratchpad table";
+        if (!dma_buffer(hc->dma->scratchpad_table, sizeof hc->dma->scratchpad_table, 64)) return "invalid scratchpad table";
         for (u32 i = 0; i < scratch; i++) {
-            if (!dma_buffer(scratchpads[i], sizeof scratchpads[i], 4096)) return "invalid xHCI scratchpad page";
-            scratchpad_table[i] = (usize)scratchpads[i];
+            if (!dma_buffer(hc->dma->scratchpads[i], sizeof hc->dma->scratchpads[i], 4096)) return "invalid xHCI scratchpad page";
+            hc->dma->scratchpad_table[i] = (usize)hc->dma->scratchpads[i];
         }
-        dcbaa[0] = (usize)scratchpad_table;
+        hc->dma->dcbaa[0] = (usize)hc->dma->scratchpad_table;
     }
-    commands = (Ring){.trb = command_trbs, .cycle = 1};
-    keyboard = (Ring){.trb = keyboard_trbs, .cycle = 1};
-    erst = (Erst){(usize)events, RING_SIZE, 0};
+    hc->commands = (Ring){.trb = hc->dma->command_trbs, .cycle = 1};
+    hc->keyboard.ring = (Ring){.trb = hc->dma->keyboard_trbs, .cycle = 1};
+    hc->mouse.ring = (Ring){.trb = hc->dma->mouse_trbs, .cycle = 1};
+    hc->dma->erst = (Erst){(usize)hc->dma->events, RING_SIZE, 0};
     /* The controller may fetch the segment table as soon as ERSTBA is written. */
     pci_write16(info, 4, (u16)(pci_cmd | 4));
-    put64(op, 0x30, (usize)dcbaa);
-    put64(op, 0x18, (usize)commands.trb | 1);
-    put(op, 0x38, slots);
-    put(intr, ERSTSZ, 1);
-    put64(intr, ERDP, (usize)events);
-    put64(intr, ERSTBA, (usize)&erst);
-    put(op, 0, 1);
-    if (!wait_bits(op, 4, 1, 0, 1000000000)) return "controller start timed out";
+    put64(hc->op, 0x30, (usize)hc->dma->dcbaa);
+    put64(hc->op, 0x18, (usize)hc->commands.trb | 1);
+    put(hc->op, 0x38, slots);
+    put(hc->intr, ERSTSZ, 1);
+    put64(hc->intr, ERDP, (usize)hc->dma->events);
+    put64(hc->intr, ERSTBA, (usize)&hc->dma->erst);
+    put(hc->op, 0, 1);
+    if (!wait_bits(hc->op, 4, 1, 0, 1000000000)) return "controller start timed out";
     bool powered = false;
     for (u32 port = 1; port <= ports; port++) {
         usize reg = 0x400 + (port - 1) * 16;
-        bool supported = usb2_speed_ids[port][0] != 0;
+        bool supported = hc->usb2_speed_ids[port][0] != 0;
 #ifdef UEFI_RTL815X_TEST
         supported |= usb3_speed_id[port] != 0;
 #endif
-        if (supported && !(get(op, reg) & PORT_POWER)) {
-            put(op, reg, PORT_POWER);
+        if (supported && !(get(hc->op, reg) & PORT_POWER)) {
+            put(hc->op, reg, PORT_POWER);
             powered = true;
         }
     }
@@ -838,40 +979,67 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     if (!run_realtek_test()) return "could not disable Realtek USB slot";
 #endif
     if (serial_only) return 0;
-    ready = true;
     acknowledge_events(true);
-    put(op, 0, 5);
-    arm_report();
+    put(hc->op, 0, 5);
+    if (hc->keyboard.slot) {
+        key_host = hc;
+        arm_report(&hc->keyboard, hc->dma->key_report);
+    }
+    if (hc->mouse.slot) {
+        mouse_host = hc;
+        arm_report(&hc->mouse, hc->dma->mouse_report);
+    }
     return 0;
 #endif
 }
 
+static void stop_host(void) {
+    if (!hc->pci) return;
+    if (key_host == hc) key_host = 0;
+    if (mouse_host == hc) mouse_host = 0;
+#ifdef EMU_RTL8153_NET
+    rx_interrupts = false;
+#endif
+    put(hc->op, 0, 0);
+    put(hc->intr, IMAN, 1);
+    if (hc->msi_cap) pci_disable_msi(hc->pci, hc->msi_cap);
+    pci_write16(hc->pci, 4, hc->stopped_command);
+    if (!wait_bits(hc->op, 4, 1, 1, 1000000000) || (pci_read32(hc->pci, 4) & 4))
+        serial_text("kernel: USB controller stop could not be confirmed; DMA buffers retained\n");
+    hc->pci = 0;
+}
+
 static const char *start(const PciDevice *info, volatile void *bar, usize size,
                          u32 apic_id, u8 vector, bool serial_only) {
-    cap = bar;
-    aperture = size;
+    hc->cap = bar;
+    hc->aperture = size;
     u16 original = (u16)pci_read32(info, 4);
     u16 command = (u16)((original & ~4u) | 0x402u);
 #ifdef EMU_RTL8153_NET
     command &= (u16)~0x400u;
 #endif
     bool owned = false;
+    hc->pci = info;
+    hc->stopped_command = (u16)(command | 0x400u);
     if (!(original & 2)) pci_write16(info, 4, (u16)(original | 2u));
     const char *failure = start_keyboard(info, command, &owned, apic_id, vector, serial_only);
     if (owned) {
-        controller = info;
-        stopped_command = (u16)(command | 0x400u);
         if (failure
 #ifndef EMU_RTL8153_NET
             || serial_only
 #endif
-        ) xhci_keyboard_stop();
-    } else if (!(original & 2)) pci_write16(info, 4, original);
+        ) stop_host();
+    } else {
+        if (!(original & 2)) pci_write16(info, 4, original);
+        hc->pci = 0;
+    }
     return failure;
 }
 
-const char *xhci_keyboard_start(const PciDevice *info, volatile void *bar, usize size,
-                                u32 apic_id, u8 vector) {
+const char *xhci_input_start(u32 index, const PciDevice *info, volatile void *bar, usize size,
+                             u32 apic_id, u8 vector) {
+    if (index >= XHCI_CONTROLLERS || !hosts[index].dma) return "no controller DMA buffers";
+    hc = &hosts[index];
     return start(info, bar, size, apic_id, vector, false);
 }
 
@@ -882,15 +1050,11 @@ const char *xhci_emu_test(const PciDevice *info, volatile void *bar, usize size)
 #endif
 
 void xhci_keyboard_stop(void) {
-    if (!controller) return;
-    ready = false;
-#ifdef EMU_RTL8153_NET
-    rx_interrupts = false;
-#endif
-    put(op, 0, 0);
-    put(intr, IMAN, 1);
-    pci_write16(controller, 4, stopped_command);
-    controller = 0;
+    for (u32 i = 0; i < XHCI_CONTROLLERS; i++) {
+        hc = &hosts[i];
+        stop_host();
+    }
+    hc = &hosts[0];
 }
 
 static u8 ascii(u8 key, u8 modifiers) {
@@ -932,10 +1096,10 @@ static void queue_key(u8 key, u8 modifiers) {
         for (usize i = 0; i < len; i++) keys[write_at++ % sizeof keys] = (u8)sequence[i];
 }
 
-static void decode_report(void) {
-    for (usize i = 2; i < sizeof report; i++)
+static void decode_report(const u8 *report) {
+    for (usize i = 2; i < 8; i++)
         if (report[i] && report[i] < 4) return; /* Rollover is not a release. */
-    for (usize i = 2; i < sizeof report; i++) {
+    for (usize i = 2; i < 8; i++) {
         u8 key = report[i];
         bool held = false;
         for (usize j = 0; j < sizeof previous; j++) if (previous[j] == key) held = true;
@@ -946,23 +1110,72 @@ static void decode_report(void) {
     for (usize i = 0; i < sizeof previous; i++) previous[i] = report[i + 2];
 }
 
-int xhci_keyboard_read(void) {
-    if (!ready) return -1;
+static bool report_for(HidInput *hid, Trb event) {
+    return hid->slot && event.ptr == hid->pending && (event.control >> 24) == hid->slot &&
+           (event.control >> 16 & 31) == hid->endpoint;
+}
+
+static void poll_input(void) {
     Trb event;
     bool consumed = false;
     for (u32 n = 0; n < RING_SIZE && next_event(&event); n++) {
         consumed = true;
-        if ((event.control >> 10 & 63) != TRANSFER_EVENT || event.ptr != pending_report ||
-            (event.control >> 24) != keyboard_slot || (event.control >> 16 & 31) != endpoint) continue;
-        u32 code = event.status >> 24;
-        if (code != 1 && code != 13) {
-            ready = false;
-            acknowledge_events(false);
-            return -2;
+        if ((event.control >> 10 & 63) != TRANSFER_EVENT) continue;
+        u32 code = event.status >> 24, rest = event.status & 0xffffffu;
+        bool ok = code == 1 || code == 13;
+        if (key_host == hc && report_for(&hc->keyboard, event)) {
+            if (!ok) {
+                key_host = 0;
+                serial_text("kernel: USB keyboard transfer failed\n");
+                continue;
+            }
+            if (!rest) decode_report(hc->dma->key_report);
+            arm_report(&hc->keyboard, hc->dma->key_report);
+        } else if (mouse_host == hc && report_for(&hc->mouse, event)) {
+            if (!ok) {
+                mouse_host = 0;
+                serial_text("kernel: USB mouse transfer failed\n");
+                continue;
+            }
+            if (rest <= hc->mouse.bytes - 3) {
+                const u8 *report = hc->dma->mouse_report;
+                mouse_buttons = report[0] & 7;
+                mouse_x += (signed char)report[1];
+                mouse_y += (signed char)report[2];
+                mouse_reports++;
+            }
+            arm_report(&hc->mouse, hc->dma->mouse_report);
         }
-        if (!(event.status & 0xffffffu)) decode_report();
-        arm_report();
     }
-    if (consumed) acknowledge_events(true);
+    if (consumed) acknowledge_events(key_host == hc || mouse_host == hc);
+}
+
+static void poll_hosts(void) {
+    Xhci *polled = key_host;
+    if (polled) { hc = polled; poll_input(); }
+    if (mouse_host && mouse_host != polled) { hc = mouse_host; poll_input(); }
+    hc = &hosts[0];
+}
+
+int xhci_keyboard_read(void) {
+    poll_hosts();
     return read_at != write_at ? keys[read_at++ % sizeof keys] : -1;
+}
+
+void xhci_input_info(BootUsbInput *out) {
+    poll_hosts();
+    *out = (BootUsbInput){
+        .keyboard = key_host ? key_host->keyboard.info : (BootUsbInfo){0},
+        .mouse = mouse_host ? mouse_host->mouse.info : (BootUsbInfo){0},
+        .mouse_reports = mouse_reports, .mouse_x = mouse_x, .mouse_y = mouse_y,
+        .mouse_buttons = mouse_buttons,
+    };
+}
+
+bool xhci_claims(u8 bus, u8 slot, u8 function) {
+    for (u32 i = 0; i < XHCI_CONTROLLERS; i++) {
+        const PciDevice *dev = hosts[i].pci;
+        if (dev && dev->bus == bus && dev->slot == slot && dev->function == function) return true;
+    }
+    return false;
 }

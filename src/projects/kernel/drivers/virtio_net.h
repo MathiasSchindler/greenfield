@@ -2,12 +2,12 @@
 #define GREENFIELD_KERNEL_VIRTIO_NET_H
 
 #include "base.h"
+#include "../net.h"
 
 enum { NET_FRAME_MAX = 1514 };
 bool virtio_net_open(u8 *mac);
 i64 virtio_net_write(const u8 *frame, usize size);
 i64 virtio_net_queue(const u8 *frame, usize size);
-typedef struct NetDmaSpan { u64 addr; u32 len; } NetDmaSpan;
 i64 virtio_net_queue_loan(const u8 *head, usize len, const NetDmaSpan *parts, u32 count, const void *owner);
 bool virtio_net_service(u64 now);
 void virtio_net_end(const void *owner);

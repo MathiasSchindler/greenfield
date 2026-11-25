@@ -3,6 +3,8 @@
 
 #include "base.h"
 
+enum { AMDVI_MAX_DOMAINS = 4 };
+
 typedef struct AmdDmaRegion {
     const u8 *start, *end;
     bool write;

@@ -269,7 +269,6 @@ static int console_input_byte(void) {
 #ifdef GREENFIELD_UEFI
     int byte = xhci_keyboard_read();
     if (byte >= 0) return byte;
-    if (byte == -2) serial_text("kernel: USB keyboard transfer failed\n");
     if (efi_booted && !serial_present) return -1;
 #endif
     return (in8(COM1 + 5) & 1) ? in8(COM1) : -1;
@@ -352,9 +351,7 @@ static u8 pci_driver(const BootPciInfo *dev) {
         dev->function == rtl8168_pci.function) return BOOT_PCI_RTL8168;
 #endif
 #ifdef GREENFIELD_UEFI
-    BootUsbInfo keyboard;
-    if (uefi_usb_info(&keyboard) && dev->bus == keyboard.bus && dev->slot == keyboard.slot &&
-        dev->function == keyboard.function) return BOOT_PCI_XHCI;
+    if (xhci_claims(dev->bus, dev->slot, dev->function)) return BOOT_PCI_XHCI;
 #endif
     if (!dev->bus && !dev->function) {
         if (dev->slot == virtio_net_slot()) return BOOT_PCI_VIRTIO_NET;
@@ -1138,11 +1135,15 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         }
         return frame;
     case BOOT_USB_INFO:
-        if (cpu != &boot_cpu || len != sizeof(BootUsbInfo) || arg % _Alignof(BootUsbInfo) ||
+        if (cpu != &boot_cpu || len != sizeof(BootUsbInput) || arg % _Alignof(BootUsbInput) ||
             !user_range(&current->vm, arg, len, true)) break;
         frame->rax = (u64)BOOT_NOT_FOUND;
 #ifdef GREENFIELD_UEFI
-        if (uefi_usb_info((BootUsbInfo *)arg)) frame->rax = 0;
+        if (efi_booted) {
+            BootUsbInput *out = (BootUsbInput *)arg;
+            xhci_input_info(out);
+            if (out->keyboard.port || out->mouse.port) frame->rax = 0;
+        }
 #endif
         return frame;
     case BOOT_RTL8168_INFO: {

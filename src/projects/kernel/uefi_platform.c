@@ -9,24 +9,37 @@
 #include "drivers/amdvi.h"
 #endif
 
-enum { FB_PAGES = UEFI_GOP_APERTURE / PAGE };
+enum {
+    FB_PAGES = UEFI_GOP_APERTURE / PAGE,
+    XHCI_CPU_APERTURE = MiB, XHCI_MMIO_BYTES = XHCI_CONTROLLERS * XHCI_CPU_APERTURE,
+    AMDVI_APERTURE = 16 * KiB, USB_MMIO_TABLES = (XHCI_MMIO_BYTES + AMDVI_APERTURE + LARGE_PAGE - 1) / LARGE_PAGE,
+};
 #define FB_VIRTUAL (1ull << 39)
 #define XHCI_VIRTUAL (2ull << 39)
 #define ECAM_VIRTUAL (3ull << 39)
 enum { RTL8168_PD_SLOT = 256 * MiB / LARGE_PAGE };
 #define RTL8168_VIRTUAL (ECAM_VIRTUAL + RTL8168_PD_SLOT * LARGE_PAGE)
 static _Alignas(PAGE) u64 fb_pdpt[512], fb_pd[512], fb_pt[FB_PAGES];
-static _Alignas(PAGE) u64 usb_pdpt[512], usb_pd[512], usb_pt[512];
+static _Alignas(PAGE) u64 usb_pdpt[512], usb_pd[512], usb_pt[USB_MMIO_TABLES][512];
 static _Alignas(PAGE) u64 ecam_pdpt[512], ecam_pd[512], ecam_edge[2][512];
 static _Alignas(PAGE) u64 rtl8168_pt[512];
 static const AcpiInfo *uefi_devices;
-static PciDevice uefi_xhci;
+static PciDevice uefi_xhci[XHCI_CONTROLLERS];
+static u32 uefi_xhci_count;
 static const PciDevice *rtl8168_pci;
 static const bool *rtl8168_ambiguous;
 static bool efi_qemu;
 static void (*record_pci)(const PciDevice *);
 #ifdef UEFI_LENOVO_XHCI
-static u32 iommu_pci_count, lenovo_xhci_count;
+static u32 iommu_pci_count;
+
+static bool lenovo_xhci_matches(const PciDevice *dev) {
+    if (dev->class_code != 0x0c0330 || dev->vendor != 0x1022) return false;
+    bool chipset = dev->device == 0x43ef && dev->bus == 1 && !dev->slot && !dev->function;
+    bool cpu = dev->device == 0x1639 && dev->bus == 0x0b && !dev->slot &&
+               (dev->function == 3 || dev->function == 4) && !dev->revision;
+    return (chipset || cpu) && pci_read32(dev, 0x2c) == 0x372817aau;
+}
 #endif
 #if defined(UEFI_RTL8168_TEST) || defined(UEFI_RTL8168_NET)
 static bool efi_iommu_pci;
@@ -77,17 +90,12 @@ static void uefi_record_pci(const PciDevice *dev) {
     console_hex(dev->revision, 2);
     console_byte('\n');
 #endif
-    if (!uefi_xhci.config && dev->class_code == 0x0c0330 &&
-        efi_qemu && dev->vendor == 0x1b36 && dev->device == 0x000d)
-        uefi_xhci = *dev;
+    bool xhci = efi_qemu && dev->class_code == 0x0c0330 && dev->vendor == 0x1b36 && dev->device == 0x000d;
 #ifdef UEFI_LENOVO_XHCI
     if (dev->class_code >> 8 == 0x0806) iommu_pci_count++;
-    if (!efi_qemu && dev->class_code == 0x0c0330 && dev->vendor == 0x1022 &&
-        dev->device == 0x43ef && pci_read32(dev, 0x2c) == 0x372817aau) {
-        lenovo_xhci_count++;
-        uefi_xhci = *dev;
-    }
+    xhci |= !efi_qemu && lenovo_xhci_matches(dev);
 #endif
+    if (xhci && uefi_xhci_count < XHCI_CONTROLLERS) uefi_xhci[uefi_xhci_count++] = *dev;
 }
 
 void uefi_pci_init(const AcpiInfo *info, bool qemu, void (*record)(const PciDevice *),
@@ -129,11 +137,22 @@ void uefi_pci_init(const AcpiInfo *info, bool qemu, void (*record)(const PciDevi
     pci_enumerate((volatile u8 *)ECAM_VIRTUAL, range, uefi_record_pci);
 }
 
-static volatile u8 *uefi_rtl8168_map(u64 bar, bool write) {
+static bool uefi_device_mmio_range(u64 bar, usize size) {
     const PciEcam *range = &uefi_devices->ecam;
     u64 first = range->base + ((u64)range->first_bus << 20);
     u64 end = range->base + (((u64)range->last_bus + 1) << 20);
-    if (bar >= (1ull << 32) || !vm_mmio_range(bar, PAGE) || (bar >= first && bar < end)) return 0;
+    if (!vm_mmio_range(bar, size) || (bar < end && first < bar + size)) return false;
+    for (usize table = 0; table < USB_MMIO_TABLES; table++)
+        for (usize page = 0; page < 512; page++) {
+            u64 mapped = usb_pt[table][page];
+            u64 address = mapped & PTE_ADDR;
+            if ((mapped & PTE_PRESENT) && address >= bar && address < bar + size) return false;
+        }
+    return true;
+}
+
+static volatile u8 *uefi_rtl8168_map(u64 bar, bool write) {
+    if (bar >= (1ull << 32) || !uefi_device_mmio_range(bar, PAGE)) return 0;
     rtl8168_pt[0] = bar | PTE_PRESENT | PTE_NX | PTE_UNCACHED | (write ? PTE_WRITE : 0);
     __asm__ volatile("invlpg (%0)" :: "r"(RTL8168_VIRTUAL) : "memory");
     return (volatile u8 *)RTL8168_VIRTUAL;
@@ -175,14 +194,18 @@ i64 uefi_rtl8168_test(BootRtl8168Load *load) {
 }
 #endif
 
-static void uefi_map_usb(u64 address, usize size, bool write) {
+static volatile u8 *uefi_map_usb(usize offset, u64 address, usize size, bool write) {
     vm_set_kernel_slot(2, (u64)usb_pdpt | PTE_WRITE | PTE_PRESENT);
     usb_pdpt[0] = (u64)usb_pd | PTE_WRITE | PTE_PRESENT;
-    usb_pd[0] = (u64)usb_pt | PTE_WRITE | PTE_PRESENT;
-    for (usize i = 0; i < XHCI_LENOVO_APERTURE / PAGE; i++)
-        usb_pt[i] = i < size / PAGE ? (address + i * PAGE) |
+    for (usize i = 0; i < USB_MMIO_TABLES; i++)
+        usb_pd[i] = (u64)usb_pt[i] | PTE_WRITE | PTE_PRESENT;
+    for (usize i = 0; i < size; i += PAGE) {
+        usize at = offset + i;
+        usb_pt[at / LARGE_PAGE][at % LARGE_PAGE / PAGE] = address ? (address + i) |
             (write ? PTE_WRITE : 0) | PTE_PRESENT | PTE_NX | PTE_UNCACHED : 0;
+    }
     vm_activate_kernel();
+    return (volatile u8 *)(XHCI_VIRTUAL + offset);
 }
 
 #ifdef UEFI_LENOVO_XHCI
@@ -235,48 +258,53 @@ static bool quiesce_requester(const PciDevice *dev) {
 }
 
 static const char *check_amd_dma_units(void) {
+    _Static_assert(XHCI_CONTROLLERS + 1 <= AMDVI_MAX_DOMAINS, "USB controllers plus one NIC");
     const AcpiInfo *info = uefi_devices;
     if (info->other_iommu_present || !info->ivrs_units_valid || info->iommu_count != 1 || iommu_pci_count != 1)
         return "isolation requires one verified AMD-Vi unit";
-    enum { APERTURE = 16 * KiB, SLOT = XHCI_LENOVO_APERTURE / PAGE };
     u64 addr = amd_dma_base(&info->iommu[0]);
     u64 ecam_first = info->ecam.base + (u64)info->ecam.first_bus * MiB;
     u64 ecam_end = info->ecam.base + ((u64)info->ecam.last_bus + 1) * MiB;
-    if (!addr || !vm_mmio_range(addr, APERTURE) ||
-        (addr < ecam_end && ecam_first < addr + APERTURE))
+    if (!addr || !vm_mmio_range(addr, AMDVI_APERTURE) ||
+        (addr < ecam_end && ecam_first < addr + AMDVI_APERTURE))
         return "unverified AMD-Vi MMIO aperture";
-    if ((!efi_qemu && (!rtl8168_pci->config || lenovo_xhci_count != 1)) ||
-        *rtl8168_ambiguous || !uefi_xhci.config)
+    if ((!efi_qemu && !rtl8168_pci->config) || *rtl8168_ambiguous || !uefi_xhci_count)
         return "missing or ambiguous isolation requester";
 
     extern const u8 __rtl_dma_start[], __rtl_dma_end[], __rtl_tx_start[], __rtl_tx_end[];
-    extern const u8 __xhci_dma_start[], __xhci_dma_end[];
-    const PciDevice *pci[2] = {&uefi_xhci, rtl8168_pci};
-    AmdDmaDevice domain[2] = {
-        {pci_requester(pci[0]), 1, {{__xhci_dma_start, __xhci_dma_end, true}}},
-        {pci_requester(pci[1]), 2, {{__rtl_dma_start, __rtl_dma_end, true}, {__rtl_tx_start, __rtl_tx_end, false}}},
-    };
-    usize count = rtl8168_pci->config ? 2 : 1;
+    const PciDevice *pci[AMDVI_MAX_DOMAINS];
+    AmdDmaDevice domain[AMDVI_MAX_DOMAINS];
+    for (u32 i = 0; i < uefi_xhci_count; i++) {
+        if (!xhci_prepare(i)) return "no low memory for xHCI DMA buffers";
+        pci[i] = &uefi_xhci[i];
+        domain[i] = (AmdDmaDevice){.requester = pci_requester(pci[i]), .regions = 1};
+        AmdDmaRegion *region = &domain[i].region[0];
+        xhci_dma_range(i, &region->start, &region->end);
+        region->write = true;
+    }
+    usize count = uefi_xhci_count;
+    if (rtl8168_pci->config) {
+        pci[count] = rtl8168_pci;
+        domain[count++] = (AmdDmaDevice){pci_requester(rtl8168_pci), 2,
+            {{__rtl_dma_start, __rtl_dma_end, true}, {__rtl_tx_start, __rtl_tx_end, false}}};
+    }
     u8 flags = 0;
     for (usize i = 0; i < count; i++) {
         u8 policy;
         if (!acpi_dma_scope(info, domain[i].requester, &policy))
             return "AMD-Vi requester scope, alias, or reserved-memory policy is unsupported";
+        if (i && policy != flags) return "AMD-Vi requester policies are inconsistent";
         flags = policy;
     }
-    uefi_map_usb(0, 0, false);
-    for (usize i = 0; i < APERTURE / PAGE; i++)
-        usb_pt[SLOT + i] = (addr + i * PAGE) | PTE_WRITE | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
-    vm_activate_kernel();
-    volatile u8 *mmio = (volatile u8 *)(XHCI_VIRTUAL + SLOT * PAGE);
+    volatile u8 *mmio = uefi_map_usb(XHCI_MMIO_BYTES, addr, AMDVI_APERTURE, true);
     const char *failure = amdvi_preflight(mmio);
     if (failure) return failure;
     for (usize i = 0; i < count; i++)
         if (!quiesce_requester(pci[i])) return "could not quiesce AMD-Vi requester";
     failure = amdvi_start(mmio, flags, domain, count);
     if (failure) return failure;
-    serial_text(count == 2 ? "kernel: AMD-Vi isolates RTL8168H and xHCI; other requesters passthrough\n" :
-                             "kernel: AMD-Vi isolates xHCI; other requesters passthrough\n");
+    serial_text(rtl8168_pci->config ? "kernel: AMD-Vi isolates RTL8168H and xHCI; other requesters passthrough\n" :
+                                    "kernel: AMD-Vi isolates xHCI; other requesters passthrough\n");
     return 0;
 }
 #else
@@ -290,9 +318,9 @@ static const char *check_amd_dma_units(void) {
         const AmdIommu *unit = &info->iommu[i];
         u64 base = amd_dma_base(unit);
         if (!base || !vm_mmio_range(base, PAGE)) return "AMD-Vi PCI capability or MMIO range does not match IVRS";
-        uefi_map_usb(base, PAGE, false);
-        u64 control = *(const volatile u64 *)(XHCI_VIRTUAL + 0x18);
-        uefi_map_usb(0, 0, false);
+        volatile u8 *mmio = uefi_map_usb(XHCI_MMIO_BYTES, base, PAGE, false);
+        u64 control = *(const volatile u64 *)(mmio + 0x18);
+        uefi_map_usb(XHCI_MMIO_BYTES, 0, PAGE, false);
         if (control & 1) return "AMD-Vi is active; identity DMA is unsafe";
     }
     return 0;
@@ -364,55 +392,56 @@ void uefi_keyboard_init(void) {
         return;
     }
 #endif
-    if (!uefi_xhci.config) {
+    if (!uefi_xhci_count) {
         serial_text(efi_qemu ? "kernel: USB keyboard unavailable: QEMU xHCI not found\n" :
-                    "kernel: USB keyboard unavailable: AMD 1022:43ef xHCI with Lenovo subsystem not found\n");
+                    "kernel: USB keyboard unavailable: no supported Lenovo xHCI controller found\n");
         return;
     }
-    const char *failure = 0;
 #ifdef UEFI_LENOVO_XHCI
-    if (!efi_qemu && lenovo_xhci_count != 1) failure = "ambiguous Lenovo xHCI controller";
-    else failure = check_amd_dma();
-    if (!failure)
-        serial_text("kernel: experimental xHCI DMA preflight passed\n");
-#endif
-    u64 bar = 0;
-    usize size = efi_qemu ? XHCI_QEMU_APERTURE : XHCI_LENOVO_APERTURE;
-    if (!failure) {
-        // Use the firmware assignment for the allowlisted controller without resizing BAR0.
-        if (!pci_assigned_memory_bar0(&uefi_xhci, &bar) || bar % size || !vm_mmio_range(bar, size))
-            failure = "unsupported xHCI BAR0 assignment";
-        else {
-            uefi_map_usb(bar, size, true);
-#ifdef UEFI_LENOVO_XHCI
-            if (!efi_qemu) {
-                serial_text("kernel: attempting AMD 1022:43ef xHCI (Lenovo subsystem) at BAR0=0x");
-                console_hex(bar, 16);
-                console_byte('\n');
-            }
-#endif
-            failure = xhci_keyboard_start(&uefi_xhci, (volatile void *)XHCI_VIRTUAL, size,
-                                         *(const volatile u32 *)((usize)LAPIC_BASE + 0x20) >> 24,
-                                         XHCI_VECTOR);
-        }
-    }
-    if (failure) {
+    const char *dma_failure = check_amd_dma();
+    if (dma_failure) {
         serial_text("kernel: USB keyboard unavailable: ");
-        serial_text(failure);
+        serial_text(dma_failure);
         console_byte('\n');
-    } else {
+        return;
+    }
+    serial_text("kernel: experimental xHCI DMA preflight passed\n");
+#endif
+    BootUsbInput devices = {0};
+    const u32 apic = *(const volatile u32 *)((usize)LAPIC_BASE + 0x20) >> 24;
+    for (u32 i = 0; i < uefi_xhci_count && !(devices.keyboard.port && devices.mouse.port); i++) {
+        const PciDevice *dev = &uefi_xhci[i];
+        const char *failure;
+        u64 bar;
+        usize size = efi_qemu ? XHCI_QEMU_APERTURE :
+                     dev->device == 0x1639 ? XHCI_CPU_APERTURE : XHCI_LENOVO_APERTURE;
+        serial_text("kernel: probing USB xHCI ");
+        console_hex(dev->bus, 2);
+        console_byte(':');
+        console_hex(dev->slot, 2);
+        console_byte('.');
+        console_hex(dev->function, 1);
+        console_byte('\n');
+        if (!pci_assigned_memory_bar0(dev, &bar) || bar % size || !uefi_device_mmio_range(bar, size))
+            failure = "unsupported xHCI BAR0 assignment";
+        else if (!xhci_prepare(i)) failure = "no low memory for xHCI DMA buffers";
+        else {
+            volatile u8 *mmio = uefi_map_usb(i * XHCI_CPU_APERTURE, bar, size, true);
+            failure = xhci_input_start(i, dev, mmio, size, apic, XHCI_VECTOR);
+        }
+        if (failure) {
+            serial_text("kernel: USB xHCI: ");
+            serial_text(failure);
+            console_byte('\n');
+        }
+        xhci_input_info(&devices);
+    }
+    if (devices.keyboard.port) {
         boot_uefi_mark(BOOT_USB_READY);
         serial_text("kernel: USB HID boot keyboard ready\n");
-    }
+    } else serial_text("kernel: USB keyboard unavailable: no USB 2 boot keyboard found\n");
+    if (devices.mouse.port) serial_text("kernel: USB HID boot mouse ready\n");
 #ifdef UEFI_AMDVI
     amdvi_report_events();
 #endif
-}
-
-bool uefi_usb_info(BootUsbInfo *out) {
-    if (!xhci_keyboard_info(out)) return false;
-    out->bus = uefi_xhci.bus;
-    out->slot = uefi_xhci.slot;
-    out->function = uefi_xhci.function;
-    return true;
 }

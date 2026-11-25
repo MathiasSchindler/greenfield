@@ -454,10 +454,16 @@ static void boot_docs_benchmark(void) {
                 return;
             }
             BOOT_PRINT("docs benchmark (" GREENFIELD_DOCS_BENCH_PROFILE "): wait for the peer to finish.\n");
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+            BOOT_PRINT("Allow at least 75 seconds for two 30-second phases.\n");
+            BOOT_PRINT("After the peer finishes, type reboot and select the next\n");
+            BOOT_PRINT("MSI trace entry in GRUB, or Linux after the last run.\n");
+#else
             BOOT_PRINT("Allow about 45 seconds for the standard 0/100 Mb/s run.\n");
             BOOT_PRINT("Then type reboot and select the next queued image in GRUB,\n");
             BOOT_PRINT("following polling -> MSI -> polling -> MSI for the comparison,\n");
             BOOT_PRINT("or select Linux after the last run.\n");
+#endif
             return;
         }
         if (attempt == 9 || boot_call(BOOT_SLEEP, 1000, 0)) break;

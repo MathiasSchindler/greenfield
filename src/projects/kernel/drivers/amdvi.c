@@ -58,7 +58,7 @@ const char *amdvi_preflight(volatile u8 *mmio) {
 }
 
 const char *amdvi_start(volatile u8 *mmio, u8 flags, const AmdDmaDevice *devices, usize count) {
-    if (!count || count > 2) return "invalid AMD-Vi domain count";
+    if (!count || count > AMDVI_MAX_DOMAINS) return "invalid AMD-Vi domain count";
 
     /* Each driver's image is at most 2 MiB and can span two 2 MiB page-table windows. */
     const usize pages = DEVICE_PAGES + 2 + EVENT_PAGES + 3 * count;

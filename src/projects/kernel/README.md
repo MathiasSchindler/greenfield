@@ -196,33 +196,49 @@ it also carries the kernel log at 115200 baud, 8N1.
 If an exception occurs, record the full `exception` line (including RIP
 and error code) and the `page fault address` line if present.
 
-#### Experimental Lenovo keyboard
+#### Lenovo USB 2 keyboard and mouse
 
-After the normal smoke boot works, build the separate optional image:
+Use the same Lenovo profile whether the input devices are plugged directly
+into the machine or into a USB 2 hub:
 
 ```sh
-make kernel KERNEL_BOOT=uefi KERNEL_UEFI_LENOVO_XHCI=1
+make kernel KERNEL_PROFILE=lenovo
 ```
 
-Copy `build/kernel/x86_64/uefi/lenovo-xhci/esp/EFI/BOOT/BOOTX64.EFI`
-to `EFI/BOOT/BOOTX64.EFI` on removable media. The only physical
-controller enabled by this build is AMD `1022:43ef` with Lenovo
-subsystem `17aa:3728`, the one that had the keyboard in the capture.
-The Renoir `1022:1639` controllers are not enabled. Plug just the
-keyboard into the port the old capture used if known, and keep the
-normal diagnostic image available.
+Copy `build/kernel/x86_64/uefi/lenovo-xhci/rtl8168-net/esp/EFI/BOOT/BOOTX64.EFI`
+to `EFI/BOOT/BOOTX64.EFI` on removable media. Keep the normal diagnostic
+image available. At boot Greenfield searches the allowlisted chipset
+controller (`01:00.0`, AMD `1022:43ef`) and both CPU controllers (`0b:00.3`
+and `0b:00.4`, AMD `1022:1639` rev 00), all with Lenovo subsystem
+`17aa:3728`. It can use a keyboard and mouse on different controllers.
+
+The scan supports boot-protocol keyboards and mice behind full-speed
+hubs and high-speed USB 2 hubs with single or multiple transaction
+translators. The VIA VL813's USB 2 side (`2109:2813`) uses a single
+translator for the attached low-speed input devices. QEMU checks typing
+and mouse reports behind full-speed hubs, including across two controllers;
+the physical hub and its split transactions still need a bare-metal boot.
+The profile does not enumerate the hub's SuperSpeed side or USB Ethernet,
+handle hotplug, or provide a mouse cursor or wheel input.
 
 The experimental image verifies AMD-Vi state using IVRS and PCI
 configuration, and leaves USB disabled if remapping is active or cannot
 be verified. It does not change IOMMU settings. It also requires
 firmware ownership handoff, a valid BAR0, MSI, 4 KiB controller pages,
-and at most 32 scratchpads. A successful boot prints `USB HID boot
-keyboard ready`; otherwise record the reason printed after `USB
-keyboard unavailable`. This path is not yet validated on the Lenovo.
+and at most 32 scratchpads per controller. Look for `USB HID boot
+keyboard ready` and `USB HID boot mouse ready`. Run `lsusb`, move the
+mouse and hold a button, then run `lsusb` again. The report count and
+signed cumulative `dx`/`dy` should change; the button mask is left=1,
+right=2, middle=4. To check a different controller, move the keyboard
+while powered off and boot the same image again.
 
 With the same build flags, `KERNEL_UEFI_XHCI_AMDVI=inactive` runs
 the UEFI test against inactive emulated AMD-Vi, and `active` verifies
 that takeover is refused while the serial shell remains usable.
+`KERNEL_UEFI_USB_HUB=1` checks both devices behind hubs, and `split`
+places them on separate controllers with an empty controller between
+them. Use `KERNEL_PROFILE=lenovo-amdvi`
+for the separate, explicit per-requester AMD-Vi isolation profile.
 
 The shell also has four built-in userland programs for inspecting the machine:
 
@@ -230,7 +246,7 @@ The shell also has four built-in userland programs for inspecting the machine:
 | --- | --- |
 | `lspci` | PCI address, vendor/device IDs, class, revision, and the Greenfield driver that claimed the function, if any. It uses ECAM on UEFI and scans legacy PCI configuration space on Multiboot. |
 | `rtl8168` | Read-only PCI and, on supported UEFI hardware, register diagnostics for the Realtek Ethernet controller. It does not claim or configure the device. |
-| `lsusb` | The PCI controller → root port → any hub ports → configured boot keyboard path, with descriptor IDs, speed, and interface codes. It does not list unconfigured devices or support hotplug. |
+| `lsusb` | PCI controller, root and hub ports, and descriptor IDs, speed, and interface codes for the configured boot keyboard and mouse. Also shows mouse report count, cumulative relative motion, and button mask. It does not list unconfigured devices or support hotplug. |
 | `meminfo` | Total, free, and used physical memory tracked by Greenfield's allocator, and the tracked portion above 4 GiB. This is not the installed DIMM capacity. |
 | `cpuinfo` | CPUID identity and address widths, CPUs brought online by Greenfield, and the firmware CPU count when available. |
 | `ps [PID]` | A process snapshot, or details for one PID. Includes parent, job, CPU, state, memory, and exit status where applicable. |

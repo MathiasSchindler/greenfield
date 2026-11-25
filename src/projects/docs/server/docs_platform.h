@@ -11,5 +11,9 @@ void docs_tls_paths(int argc, char **argv, int *index, const char **chain, const
 void docs_prepare_tls(Ctx *ctx);
 void docs_platform_health(Out *out);
 bool docs_platform_net_metrics(Out *out, const u8 *path, usize size);
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+void docs_platform_dispatch(u64 received_at);
+void docs_platform_probe_header(Out *out, u64 handle, u32 id, u64 received_at, u64 dispatched_at);
+#endif
 
 #endif
