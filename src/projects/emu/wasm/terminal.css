@@ -42,6 +42,8 @@ button {
     overflow: hidden;
 }
 
+.console:focus-within { border-color: #83b7a4; }
+
 .console header {
     display: flex;
     flex-wrap: wrap;
@@ -78,3 +80,6 @@ button {
 }
 
 #command:focus-visible { outline: 1px solid #577770; }
+
+details { margin-top: 1rem; }
+summary { cursor: pointer; }

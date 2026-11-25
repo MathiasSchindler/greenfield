@@ -1,8 +1,8 @@
-export const state = Object.freeze({ more: 0, input: 1, exit: 2, error: 3 });
+export const state = Object.freeze({ more: 0, input: 1, exit: 2, error: 3, usb: 4 });
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-export async function createEmulator(wasm, image) {
+export async function createEmulator(wasm, image, usb = false) {
     let output = '';
     let diagnostic = '';
     const serialDecoder = new TextDecoder();
@@ -16,7 +16,7 @@ export async function createEmulator(wasm, image) {
     function view(offset, size) { return new Uint8Array(core.memory.buffer, offset, size); }
     if (!image.byteLength || image.byteLength > core.image_capacity()) throw new Error('Unsupported guest image size');
     view(core.image_offset(), image.byteLength).set(image);
-    if (!core.boot(image.byteLength)) throw new Error(diagnostic);
+    if (!core.boot(image.byteLength, usb)) throw new Error(diagnostic);
     let status = state.more;
 
     return {
@@ -39,6 +39,20 @@ export async function createEmulator(wasm, image) {
             if (!bytes.length || bytes.length > core.input_capacity()) throw new Error('Serial input must be 1–1024 bytes');
             view(core.input_offset(), bytes.length).set(bytes);
             if (!core.serial_input(bytes.length)) throw new Error('Guest rejected serial input');
+            status = state.more;
+        },
+        usbRequest() {
+            if (status !== state.usb) throw new Error('Guest has no pending USB transfer');
+            const pipe = core.usb_pipe(), size = core.usb_size(), input = !!(pipe & 0x80);
+            return { kind: core.usb_kind(), setup: core.usb_setup(), endpoint: pipe & 15, size, input,
+                data: input ? null : view(core.usb_buffer(), size).slice() };
+        },
+        usbComplete({ result, size, data }) {
+            if (status !== state.usb || !Number.isInteger(size) || size < 0 || size > core.usb_size() ||
+                ((core.usb_pipe() & 0x80) ? (data?.byteLength ?? 0) !== size : !!data))
+                throw new Error('Invalid USB completion');
+            if (data) view(core.usb_buffer(), size).set(data);
+            if (!core.usb_complete(result, size)) throw new Error('Virtual xHCI rejected the USB completion');
             status = state.more;
         },
     };

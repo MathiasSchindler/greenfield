@@ -1,0 +1,9 @@
+#ifndef GREENFIELD_EMU_XHCI_H
+#define GREENFIELD_EMU_XHCI_H
+
+enum {
+    EMU_XHCI_BAR = 0xfeb00000u, EMU_XHCI_SIZE = 0x4000,
+    EMU_XHCI_PCI_ID = 0x00011d1du, EMU_XHCI_PCI_SLOT = 3,
+};
+
+#endif

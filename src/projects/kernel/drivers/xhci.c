@@ -481,7 +481,11 @@ static bool run_realtek_test(void) {
     }
     serial_text("kernel: USB Realtek cable test: ");
     serial_text(failure ? failure : !disabled ? "could not disable USB slot" :
+#ifdef EMU_RTL8152
+                "matched ARP reply from 192.0.2.2");
+#else
                 pair ? "bidirectional traffic verified" : "matched Ethernet reply");
+#endif
     console_byte('\n');
     return disabled;
 }
@@ -647,7 +651,7 @@ static const char *probe_device(UsbPath path, u32 slots) {
     return 0;
 }
 
-static const char *scan_keyboards(u32 ports, u32 slots) {
+static const char *scan_keyboards(u32 ports, u32 slots, bool serial_only) {
     for (u32 port = 1; port <= ports; port++) {
         if (!usb2_speed_ids[port][0]) continue;
         usize port_reg = 0x400 + (port - 1) * 16;
@@ -676,10 +680,11 @@ static const char *scan_keyboards(u32 ports, u32 slots) {
         if (failure) return failure;
     }
 #endif
-    return keyboard_slot ? 0 : "no USB 2 boot keyboard found";
+    return serial_only || keyboard_slot ? 0 : "no USB 2 boot keyboard found";
 }
 
-static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owned, u32 apic_id, u8 vector) {
+static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owned, u32 apic_id, u8 vector,
+                                  bool serial_only) {
     u32 length = cap[0], hcs = get(cap, 4), hcs2 = get(cap, 8), hcc = get(cap, 16);
     u32 ports = hcs >> 24, slots = (u32)min_size(hcs & 255, MAX_SLOTS);
     u32 db = get(cap, 20) & ~3u, rt = get(cap, 24) & ~31u;
@@ -703,7 +708,8 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     put(op, 0, 2);
     if (!wait_bits(op, 0, 2, 0, 1000000000) || !wait_bits(op, 4, 1 << 11, 0, 1000000000))
         return "controller reset timed out";
-    if (!(get(op, 8) & 1) || !msi_program(info, apic_id, vector)) return "4 KiB pages or MSI unavailable";
+    if (!(get(op, 8) & 1) || (!serial_only && !msi_program(info, apic_id, vector)))
+        return "4 KiB pages or MSI unavailable";
 
     if (!dma_buffer(command_trbs, sizeof command_trbs, 64) ||
         !dma_buffer(keyboard_trbs, sizeof keyboard_trbs, 64) ||
@@ -759,12 +765,13 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     if (powered) usb_delay(100000000);
 
     boot_uefi_mark(BOOT_USB_CONTROLLER_READY);
-    const char *failure = scan_keyboards(ports, slots);
+    const char *failure = scan_keyboards(ports, slots, serial_only);
     if (failure) return failure;
 #ifdef UEFI_RTL815X_TEST
     // Finish the polled USB cable test before posting the first keyboard transfer.
     if (!run_realtek_test()) return "could not disable Realtek USB slot";
 #endif
+    if (serial_only) return 0;
     ready = true;
     acknowledge_events(true);
     put(op, 0, 5);
@@ -772,22 +779,33 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     return 0;
 }
 
-const char *xhci_keyboard_start(const PciDevice *info, volatile void *bar, usize size,
-                                u32 apic_id, u8 vector) {
+static const char *start(const PciDevice *info, volatile void *bar, usize size,
+                         u32 apic_id, u8 vector, bool serial_only) {
     cap = bar;
     aperture = size;
     u16 original = (u16)pci_read32(info, 4);
     u16 command = (u16)((original & ~4u) | 0x402u);
     bool owned = false;
     if (!(original & 2)) pci_write16(info, 4, (u16)(original | 2u));
-    const char *failure = start_keyboard(info, command, &owned, apic_id, vector);
+    const char *failure = start_keyboard(info, command, &owned, apic_id, vector, serial_only);
     if (owned) {
         controller = info;
         stopped_command = command;
-        if (failure) xhci_keyboard_stop();
+        if (failure || serial_only) xhci_keyboard_stop();
     } else if (!(original & 2)) pci_write16(info, 4, original);
     return failure;
 }
+
+const char *xhci_keyboard_start(const PciDevice *info, volatile void *bar, usize size,
+                                u32 apic_id, u8 vector) {
+    return start(info, bar, size, apic_id, vector, false);
+}
+
+#ifdef EMU_RTL8152
+const char *xhci_emu_test(const PciDevice *info, volatile void *bar, usize size) {
+    return start(info, bar, size, 0, 0, true);
+}
+#endif
 
 void xhci_keyboard_stop(void) {
     if (!controller) return;

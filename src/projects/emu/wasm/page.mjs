@@ -1,3 +1,6 @@
+import { openRealtek, probeRealtek } from './usb-probe.mjs';
+import { usbTransfer } from './usb-realtek.mjs';
+
 const image = document.querySelector('#image');
 const selectedImage = document.querySelector('#selected-image');
 const resetImage = document.querySelector('#reset-image');
@@ -7,6 +10,16 @@ const terminal = document.querySelector('#terminal');
 const serial = document.querySelector('#serial');
 const command = document.querySelector('#command');
 let worker;
+let attached;
+
+async function releaseUsb() {
+    const usb = attached;
+    if (!usb) return;
+    attached = null;
+    try { await usb.device.close(); }
+    catch (error) { usbStatus.textContent = `Could not close the USB adapter: ${error.message}`; }
+    finally { setUsbButtons(false); }
+}
 
 function enableInput(enabled) {
     command.disabled = !enabled;
@@ -28,7 +41,20 @@ resetImage.addEventListener('click', () => {
 });
 updateImage();
 
+terminal.closest('.console').addEventListener('click', event => {
+    if (command.disabled || event.target === command) return;
+    const selection = document.getSelection();
+    if (selection && !selection.isCollapsed &&
+        (terminal.contains(selection.anchorNode) || terminal.contains(selection.focusNode))) return;
+    command.focus();
+});
+
 boot.addEventListener('click', () => {
+    void releaseUsb();
+    startBoot();
+});
+
+function startBoot(usb) {
     worker?.terminate();
     serial.textContent = '';
     command.value = '';
@@ -41,20 +67,37 @@ boot.addEventListener('click', () => {
     } catch (error) {
         worker = undefined;
         status.textContent = `Could not start the emulator worker: ${error.message}`;
+        if (usb) void releaseUsb();
         return;
     }
     worker = active;
-    active.onmessage = ({ data }) => {
+    active.onmessage = async ({ data }) => {
         if (worker !== active) return;
+        if (data.usbRequest) {
+            let completion;
+            try {
+                if (!usb || attached !== usb) throw new Error('No RTL8152 is attached');
+                completion = await usbTransfer(usb, data.usbRequest);
+            } catch (error) {
+                if (worker !== active) return;
+                usbStatus.textContent = `USB transfer failed: ${error.message}`;
+                void releaseUsb();
+                completion = { result: 2, size: 0 };
+            }
+            if (worker === active) active.postMessage({ usbComplete: completion });
+            return;
+        }
         if (data.output) serial.append(document.createTextNode(data.output));
         if (data.status) status.textContent = data.status;
         if (data.input) enableInput(true);
+        if (usb && (data.input || data.finished)) void releaseUsb();
         terminal.scrollTop = terminal.scrollHeight;
     };
     active.onerror = async event => {
         if (worker !== active) return;
         active.terminate();
         enableInput(false);
+        if (usb) void releaseUsb();
         if (event.message) {
             status.textContent = `Emulator worker failed: ${event.message}`;
             return;
@@ -68,8 +111,8 @@ boot.addEventListener('click', () => {
         }
         if (worker === active) status.textContent = detail;
     };
-    active.postMessage({ boot: true, image: image.files[0] });
-});
+    active.postMessage({ boot: true, image: usb ? undefined : image.files[0], usb: !!usb });
+}
 
 command.addEventListener('keydown', event => {
     if (event.key !== 'Enter' || event.isComposing || command.disabled) return;
@@ -82,4 +125,42 @@ command.addEventListener('keydown', event => {
     command.value = '';
     enableInput(false);
     worker.postMessage({ text });
+});
+
+const probeButton = document.querySelector('#probe-usb');
+const bootUsb = document.querySelector('#boot-usb');
+const usbStatus = document.querySelector('#usb-status');
+
+function setUsbButtons(busy) {
+    probeButton.disabled = bootUsb.disabled = busy || !navigator.usb;
+}
+
+if (!navigator.usb) {
+    setUsbButtons(false);
+    usbStatus.textContent = 'WebUSB is unavailable. Use a supported browser on localhost or HTTPS.';
+}
+probeButton.addEventListener('click', async () => {
+    setUsbButtons(true);
+    usbStatus.textContent = 'Select the Realtek USB adapter to check.';
+    try {
+        const { model, xid, bulkIn, bulkOut } = await probeRealtek(navigator.usb);
+        usbStatus.textContent = `${model}: XID 0x${xid.toString(16).padStart(4, '0')}, bulk IN ${bulkIn}, bulk OUT ${bulkOut}. Probe passed; USB handle closed.`;
+    } catch (error) {
+        usbStatus.textContent = `${error.name === 'NotFoundError' ? 'No Realtek adapter selected or available' : 'WebUSB check failed'}: ${error.message}`;
+    } finally {
+        setUsbButtons(false);
+    }
+});
+
+bootUsb.addEventListener('click', async () => {
+    setUsbButtons(true);
+    usbStatus.textContent = 'Select the RTL8152 for the guest cable test.';
+    try {
+        attached = await openRealtek(navigator.usb, true);
+        usbStatus.textContent = 'RTL8152 attached for the boot-time cable test. See the serial output for the result.';
+        startBoot(attached);
+    } catch (error) {
+        usbStatus.textContent = `Could not attach RTL8152: ${error.message}`;
+        setUsbButtons(false);
+    }
 });

@@ -1,7 +1,8 @@
 #include "pc.h"
+#include "usb_xhci.h"
 
 enum { RAM_BYTES = 64 * MiB, IMAGE_BYTES = 8 * MiB, INPUT_BYTES = 1024, MAX_SLICE = 1000000 };
-enum { WASM_MORE, WASM_INPUT, WASM_EXIT, WASM_ERROR };
+enum { WASM_MORE, WASM_INPUT, WASM_EXIT, WASM_ERROR, WASM_USB };
 static u8 ram[RAM_BYTES], image[IMAGE_BYTES], input[INPUT_BYTES];
 static X86 cpu;
 static Pc pc;
@@ -66,7 +67,7 @@ EXPORT(input_offset) u32 input_offset(void) { return (u32)(usize)input; }
 EXPORT(input_capacity) u32 input_capacity(void) { return INPUT_BYTES; }
 EXPORT(retired) u64 retired(void) { return cpu.retired; }
 
-EXPORT(boot) bool boot(u32 size) {
+EXPORT(boot) bool boot(u32 size, bool usb) {
     if (started || !size || size > sizeof image) {
         report("invalid image size or instance already booted");
         return false;
@@ -77,6 +78,10 @@ EXPORT(boot) bool boot(u32 size) {
         return false;
     }
     pc_init(&pc, &cpu);
+    if (usb && !usb_xhci_attach(&cpu)) {
+        report("could not attach virtual xHCI");
+        return false;
+    }
     started = true;
     return true;
 }
@@ -100,10 +105,12 @@ EXPORT(step) u32 step(u32 budget) {
         return WASM_ERROR;
     }
     u64 left = budget;
+    if (usb_xhci_pending()) return WASM_USB;
     while (left) {
         u64 before = cpu.ticks;
         X86Stop state = x86_run(&cpu, left, 0);
         left -= cpu.ticks - before;
+        if (usb_xhci_pending()) return WASM_USB;
         if (state == X86_LIMIT) return WASM_MORE;
         if (state == X86_EXITED && pc.exit_code == 0x10) {
             stopped = true;

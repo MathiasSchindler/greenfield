@@ -90,12 +90,24 @@ static const char *start_mac(u32 slot, u16 xid) {
 }
 
 static bool matches(const u8 *reply, const u8 *request) {
+#ifdef EMU_RTL8152
+    // Match the ARP reply's Ethernet and protocol addresses, not just its operation.
+    if (!unicast(reply + 6) || reply[20] || reply[21] != 2) return false;
+    for (u32 i = 0; i < 6; i++)
+        if (reply[i] != request[i + 6] || reply[22 + i] != reply[6 + i] ||
+            reply[32 + i] != request[22 + i]) return false;
+    for (u32 i = 12; i < 20; i++) if (reply[i] != request[i]) return false;
+    for (u32 i = 0; i < 4; i++)
+        if (reply[28 + i] != request[38 + i] || reply[38 + i] != request[28 + i]) return false;
+    return true;
+#else
     if (!unicast(reply + 6) || reply[20] != 2) return false;
     for (u32 i = 0; i < 6; i++)
         if (reply[i] != request[i + 6]) return false;
     for (u32 i = 12; i < FRAME_BYTES; i++)
         if (i != 20 && reply[i] != request[i]) return false;
     return true;
+#endif
 }
 
 static const char *exchange(u32 slot, const u8 *mac) {
@@ -103,9 +115,17 @@ static const char *exchange(u32 slot, const u8 *mac) {
     u8 *frame = tx + TX_HEADER;
     for (u32 i = 0; i < 6; i++) frame[i] = 0xff;
     memcpy(frame + 6, mac, 6);
+#ifdef EMU_RTL8152
+    // ARP lets an ordinary Windows adapter answer on the isolated cable.
+    memcpy(frame + 12, "\x08\x06\x00\x01\x08\x00\x06\x04\x00\x01", 10);
+    memcpy(frame + 22, mac, 6);
+    memcpy(frame + 28, "\xc0\x00\x02\x01", 4);
+    memcpy(frame + 38, "\xc0\x00\x02\x02", 4);
+#else
     memcpy(frame + 12, "\x88\xb5" "GFRTL1\x01", 9);
     u64 nonce = clock_ns();
     for (u32 i = 0; i < 8; i++) frame[21 + i] = (u8)(nonce >> (i * 8));
+#endif
 
     if (xhci_rtl815x_send(slot, tx, sizeof tx, 1000000000) != (int)sizeof tx)
         return "Realtek bulk TX failed";
@@ -121,7 +141,12 @@ static const char *exchange(u32 slot, const u8 *mac) {
             u32 status = le32(rx + offset), wire_len = status & 0x7fff;
             if (wire_len < 14 + FCS_BYTES || wire_len > len - offset - RX_HEADER)
                 return "invalid Realtek RX length";
-            if (!(status & 0x8000) && wire_len == FRAME_BYTES + FCS_BYTES &&
+            if (!(status & 0x8000) &&
+#ifdef EMU_RTL8152
+                wire_len >= 42 + FCS_BYTES &&
+#else
+                wire_len == FRAME_BYTES + FCS_BYTES &&
+#endif
                 matches(rx + offset + RX_HEADER, frame))
                 return 0;
             offset = (offset + RX_HEADER + wire_len + 7) & ~(usize)7;

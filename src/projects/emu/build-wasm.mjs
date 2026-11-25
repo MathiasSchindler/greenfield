@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const out = 'build/wasm64/emu/emu.wasm';
 const clang = process.env.WASM_CC || 'clang';
-const sources = ['wasm', 'wasm_wide', 'x86', 'x86_crypto', 'pc', 'multiboot', 'disk', 'net'];
+const sources = ['wasm', 'wasm_wide', 'x86', 'x86_crypto', 'pc', 'multiboot', 'disk', 'net', 'usb_xhci'];
 mkdirSync(new URL('../../../build/wasm64/emu/', import.meta.url), { recursive: true });
 
 execFileSync(clang, [

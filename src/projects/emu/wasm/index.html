@@ -20,6 +20,14 @@
       <header><span>COM1 / Greenfield</span><span id="status" role="status">Ready to boot.</span></header>
       <div id="terminal" class="terminal"><span id="serial" aria-label="Guest serial output"></span><input id="command" type="text" size="1" aria-label="Guest command" autocomplete="off" autocapitalize="off" spellcheck="false" disabled hidden></div>
     </section>
+    <details>
+      <summary>WebUSB NIC check</summary>
+      <p>Checks whether the browser can claim a Realtek RTL8152 or RTL8153 and read its silicon ID. This does not attach it to the guest or send Ethernet traffic.</p>
+      <button id="probe-usb">Check USB NIC</button>
+      <button id="boot-usb">Boot with RTL8152</button>
+      <p>Boot with RTL8152 runs one guest ARP test. Connect it to an isolated Ethernet peer configured at <code>192.0.2.2/24</code>.</p>
+      <p id="usb-status" role="status"></p>
+    </details>
   </main>
 </body>
 </html>

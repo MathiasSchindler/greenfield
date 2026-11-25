@@ -39,6 +39,12 @@ KERNEL_GND_RAM ?= 2G
 KERNEL_UEFI_LENOVO_XHCI ?= 0
 KERNEL_UEFI_RTL8168_TEST ?= 0
 KERNEL_UEFI_RTL815X_TEST ?= 0
+KERNEL_EMU_RTL8152 ?= 0
+ifneq ($(KERNEL_EMU_RTL8152),0)
+ifneq ($(KERNEL_BOOT):$(KERNEL_EMU_RTL8152),multiboot:1)
+$(error KERNEL_EMU_RTL8152=1 requires Multiboot)
+endif
+endif
 KERNEL_UEFI_RTL8168_NET ?= 0
 KERNEL_UEFI_AMDVI ?= 0
 ifneq ($(KERNEL_UEFI_RTL815X_TEST),0)
@@ -148,6 +154,7 @@ BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(i
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),/rtl8168-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),/rtl815x-test)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_EMU_RTL8152)),/emu-rtl8152)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),/rtl8168-net)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),/amdvi)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
@@ -198,6 +205,10 @@ KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_AP_READY)),-DGREENFIELD_AP_READY)
 KERNEL_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_FAST_BOOT)),-DGREENFIELD_FAST_BOOT)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
+ifeq ($(KERNEL_EMU_RTL8152),1)
+OBJECTS += $(addprefix $(BUILD)/,xhci.o rtl8152.o rtl8153.o rtl815x.o)
+KERNEL_FLAGS += -DEMU_RTL8152 -DUEFI_RTL815X_TEST
+endif
 BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
 programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)
 USER_COMMANDS := $(call programs,$$3 == "tool")
@@ -381,7 +392,7 @@ $(BUILD)/entry.o: cpu_offsets.h
 
 KERNEL_PRIVATE_HEADERS := kernel.h net.h vm.h process.h scheduler.h query.h cpu.h cpu_offsets.h elf.h $(SHARED)/base.h $(BOOT_HEADER) $(if $(KERNEL_FLAGS),$(SHARED)/uefi_boot.h)
 
-$(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/rtl8168_info.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h drivers/xhci.h uefi_platform.h $(SHARED)/uefi_boot.h) | $(BUILD)
+$(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/rtl8168_info.h $(SHARED)/emu_xhci.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h drivers/xhci.h uefi_platform.h $(SHARED)/uefi_boot.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/kernel.o: drivers/virtio_blk.h

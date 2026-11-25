@@ -1,4 +1,7 @@
 #include "pc.h"
+#ifdef __wasm64__
+#include "usb_xhci.h"
+#endif
 
 enum { QUEUE = 256, DESC_BYTES = 16, VNET_HEADER = 10, IO_PORT = 0xc000 };
 enum { MAC = 1u << 5, LINK = 1u << 16, NEXT = 1, DEVICE_WRITE = 2 };
@@ -157,6 +160,9 @@ bool pc_net_register(Pc *pc, u32 offset, u32 width, bool write, u32 *value) {
 }
 
 bool pc_pci_config(Pc *pc, u32 byte, u32 width, bool write, u32 *value) {
+#ifdef __wasm64__
+    if (pc->pci_mode && usb_xhci_pci(pc->pci_address, byte, width, write, value)) return true;
+#endif
     VirtioNet *net = &pc->net;
     u32 mask = width == 4 ? 0xffffffffu : (1u << (8 * width)) - 1;
     u32 shift = byte * 8, address = pc->pci_address;

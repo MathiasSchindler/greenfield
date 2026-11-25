@@ -29,16 +29,56 @@ example, `python -m http.server 8000 --bind 127.0.0.1`) and open
 `http://127.0.0.1:8000/src/projects/emu/wasm/` in a Memory64 browser.
 Choose **Boot** to load the default `build/kernel/x86_64/kernel.bin`, or
 select a custom Multiboot image first. Type at the serial prompt inside
-the terminal and press **Enter**. The guest runs in a Web Worker; custom
-images stay local.
+the terminal and press **Enter**. Click the terminal to return focus to
+the prompt. The guest runs in a Web Worker; custom images stay local.
 Keep the HTTP server running while using the page: the worker and WASM
 module are loaded when you choose **Boot**, not when the page first opens.
 
 This initial port supports one vCPU, 64 MiB of guest RAM and a flat
 Multiboot 1 image up to 8 MiB. SSE floating-point arithmetic stops with
 an explicit diagnostic rather than approximating the guest's rounding
-or exception flags. UEFI, WebUSB, and guest networking are not exposed
-by the browser build.
+or exception flags. UEFI and general guest networking are not exposed by
+the browser build.
+
+The page's **WebUSB NIC check** is a host-side prerequisite test, not
+passthrough. It requests a Realtek `0bda:8152` or `0bda:8153`, verifies the
+vendor interface and bulk endpoints, reads the silicon XID, and closes
+the handle. It does not reset the adapter or send Ethernet frames. On
+Windows, the adapter normally needs to be bound to WinUSB rather than the
+Realtek network driver; changing that binding takes it away from Windows
+networking. Use only a spare adapter on an isolated cable. A successful
+check does not verify bulk transfers, guest enumeration, or guest-driver
+operation.
+
+#### Experimental guest RTL8152 cable test
+
+Build the separate Multiboot test image and the browser emulator:
+
+```sh
+make kernel KERNEL_BOOT=multiboot KERNEL_EMU_RTL8152=1
+node src/projects/emu/build-wasm.mjs
+node src/projects/emu/tests/check-wasm-usb.mjs
+```
+
+In standalone Chrome or Edge, open **WebUSB NIC check** and choose
+**Boot with RTL8152**. This loads `build/kernel/x86_64/emu-rtl8152/kernel.bin`
+instead of the normal image. Use only a spare `0bda:8152` adapter bound to
+WinUSB on Windows. Set the other end of the isolated cable (for example
+the host-owned RTL8153) to `192.0.2.2/24`, without a gateway or DNS. No raw
+socket program is needed: the host answers an ordinary ARP request.
+
+Greenfield discovers a polled virtual xHCI controller on PCI, enumerates
+the RTL8152, runs its Realtek initialization, and uses the physical NIC
+to send an ARP request from `192.0.2.1`. Success prints
+`matched ARP reply from 192.0.2.2` on COM1. The test stops the NIC and
+disables the slot before the shell starts; the browser then closes its
+USB handle. If the test fails, inspect the USB status and COM1 output.
+
+The browser forwards the supported USB transfers, not Ethernet frames.
+The controller models one USB 2 root port and one device slot, without
+MSI, hubs, hotplug, a physical USB reset, or generic USB passthrough. The
+included check exercises the actual kernel and optional controller against
+a simulated WebUSB adapter; it is not evidence of physical cable traffic.
 
 ### Native Windows ARM64
 

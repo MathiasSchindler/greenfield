@@ -14,6 +14,10 @@
 #include "cpu.h"
 #include "port.h"
 #include "pci.h"
+#ifdef EMU_RTL8152
+#include "emu_xhci.h"
+#include "drivers/xhci.h"
+#endif
 #ifdef GREENFIELD_UEFI
 #include "framebuffer.h"
 #include "drivers/xhci.h"
@@ -1172,6 +1176,31 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     return frame;
 }
 
+#ifdef EMU_RTL8152
+static void emu_usb_test(void) {
+    static _Alignas(PAGE) u64 pdpt[512], pd[512], pt[512];
+    static const PciDevice dev = {.slot = EMU_XHCI_PCI_SLOT};
+    u64 bar;
+    if (pci_read32(&dev, 0) != EMU_XHCI_PCI_ID || pci_read32(&dev, 8) >> 8 != 0x0c0330 ||
+        !pci_assigned_memory_bar0(&dev, &bar) || bar != EMU_XHCI_BAR) {
+        serial_text("kernel: virtual USB controller not found\n");
+        return;
+    }
+    pdpt[0] = (u64)pd | PTE_WRITE | PTE_PRESENT;
+    pd[0] = (u64)pt | PTE_WRITE | PTE_PRESENT;
+    for (usize i = 0; i < EMU_XHCI_SIZE / PAGE; i++)
+        pt[i] = (bar + i * PAGE) | PTE_PRESENT | PTE_WRITE | PTE_NX | PTE_UNCACHED;
+    vm_set_kernel_slot(2, (u64)pdpt | PTE_WRITE | PTE_PRESENT);
+    vm_activate_kernel();
+    const char *failure = xhci_emu_test(&dev, (volatile void *)(2ull << 39), EMU_XHCI_SIZE);
+    if (failure) {
+        serial_text("kernel: virtual USB test failed: ");
+        serial_text(failure);
+        console_byte('\n');
+    }
+}
+#endif
+
 static _Noreturn void kernel_start(void) {
     boot_cpu.syscall_stack = (usize)__kernel_stack_top;
     boot_cpu.trap_stack = (usize)__trap_stack_top;
@@ -1202,6 +1231,9 @@ static _Noreturn void kernel_start(void) {
     if (efi_booted && !usb_overlapped) uefi_keyboard_init();
 #else
     (void)usb_overlapped;
+#endif
+#ifdef EMU_RTL8152
+    emu_usb_test();
 #endif
     boot_mark(BOOT_CPU_READY);
     check_page_reuse();

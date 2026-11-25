@@ -11,6 +11,12 @@ u32 pci_read32(const PciDevice *dev, usize offset) {
 }
 
 void pci_write16(const PciDevice *dev, usize offset, u16 value) {
+    if (!dev->config) {
+        out32(0xcf8, 0x80000000u | (u32)dev->bus << 16 | (u32)dev->slot << 11 |
+            (u32)dev->function << 8 | ((u32)offset & ~3u));
+        out16((u16)(0xcfc + (offset & 3)), value);
+        return;
+    }
     *(volatile u16 *)(dev->config + offset) = value;
 }
 
