@@ -930,6 +930,27 @@ only `msi-trace` and `msi-fair-tx-trace` with the same base flags and
 the normal 30-second phases at 0 and 100 Mb/s. Use six asset clients and
 count skipped health probes against the sub-1 ms target.
 
+The first bare-metal pair (control then fair TX, two 30-second phases
+each) did not reproduce the QEMU tail improvement. The 100 Mb/s phase
+received 100 Mb/s in both runs. All submitted requests passed and asset
+hashes matched. Health p99 uses completed probes; the sub-1 ms column
+includes all 6,000 scheduled slots per phase.
+
+| UDP Mb/s | Asset Mb/s (control → fair) | Health p99, µs (control → fair) | Health <1 ms (control → fair) | Guest RX-to-TX enqueue ≤50 µs (control → fair) |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 204.33 → 205.78 | 8,830 → 8,823 | 235 → 217 | 83.9% → 93.7% |
+| 100 | 274.21 → 274.94 | 7,842 → 7,951 | 454 → 471 | 93.0% → 94.5% |
+
+Both profiles kept every sampled guest RX-to-enqueue interval at or
+below 1 ms. The loaded phase recorded no NIC IRQ samples in either
+build, so it does not compare IRQ-to-endpoint timing under that load.
+Peer launch lateness alone reached about 4 ms at p99. Percentiles from
+different stages cannot be subtracted to locate the remaining delay.
+Keep plain MSI as the default; the next useful measurement is to
+separate peer launch and socket wakeups from wire timing, and extend
+the guest trace from TX enqueue to descriptor completion. Raw peer
+results are under `~/greenfield-reflector/results/fair-tx-ab/`.
+
 `KERNEL_DOCS_TLS_TX_LOAN=1` is separate and currently applies only to
 the Multiboot TLS build. The immutable asset is encrypted into the
 existing bounded per-connection record buffer; TCP borrows qualifying
