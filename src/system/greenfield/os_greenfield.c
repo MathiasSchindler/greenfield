@@ -56,7 +56,34 @@ int platform_random_bytes(u8 *out, usize len) {
             for (usize i = 0; i < written; i++) ((volatile u8 *)out)[i] = 0;
             return -1;
         }
+
         written += n;
     }
     return 0;
+}
+
+u32 platform_width(void) {
+    BootCpuInfo info;
+    if (boot_call(BOOT_CPU_INFO, (usize)&info, sizeof info) ||
+        !info.online || info.online > BOOT_MAX_CPUS) die("guest CPU topology unavailable");
+    return info.online;
+}
+
+bool thread_start(void (*entry)(void *), void *arg) {
+    BootThread request = {.entry = (usize)entry, .arg = (usize)arg, .cpu = BOOT_THREAD_ANY};
+    return boot_call(BOOT_THREAD_START, (usize)&request, sizeof request) == 0;
+}
+
+void wait32(u32 *addr, u32 expected) { (void)boot_call(BOOT_WAIT32, (usize)addr, expected); }
+void wake_one(u32 *addr) { (void)boot_call(BOOT_WAKE_ONE, (usize)addr, 0); }
+void wake_all(u32 *addr) { (void)boot_call(BOOT_WAKE_ALL, (usize)addr, 0); }
+
+void sleep_ns(u64 ns) {
+    if (!ns) return;
+    u64 ms = ns / 1000000 + (ns % 1000000 != 0);
+    while (ms) {
+        u64 step = min_size(ms, 5000);
+        if (boot_call(BOOT_SLEEP, step, 0)) die("guest sleep failed");
+        ms -= step;
+    }
 }

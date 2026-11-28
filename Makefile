@@ -478,8 +478,8 @@ docs docs-bench docs-browser-check docs-check docs-smoke docs-tls-check:
 	@echo '$@ currently requires LTO=0.' >&2; exit 2
 endif
 
-.PHONY: kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-churn-check kernel-boot-bench kernel-docs-check kernel-memory-check kernel-rtl8168-check
-kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-churn-check kernel-boot-bench kernel-docs-check kernel-memory-check kernel-rtl8168-check:
+.PHONY: kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-churn-check kernel-boot-bench kernel-docs-check kernel-memory-check kernel-smp-check kernel-rtl8168-check
+kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-churn-check kernel-boot-bench kernel-docs-check kernel-memory-check kernel-smp-check kernel-rtl8168-check:
 	$(MAKE) -C src/projects/kernel $@
 
 .PHONY: kernel-rtl815x-check

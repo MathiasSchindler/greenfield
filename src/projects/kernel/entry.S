@@ -214,6 +214,17 @@ user_copy_raw:
     clac
 1:  ret
 
+.globl user_read_word
+user_read_word:
+    cmpb $0, %gs:CPU_SMAP
+    je .Lread_word
+    stac
+.Lread_word:
+    mov (%rsi), %eax
+    mov %eax, (%rdi)
+    mov $1, %eax
+    jmp .Lcopy_return
+
 .globl smap_test_read
 smap_test_read:
 .Lsmap_test:
@@ -455,6 +466,27 @@ quantum_entry:
 .Lquantum_user:
     user_irq 0xf2
 
+.globl tlb_entry
+tlb_entry:
+    testb $3, 8(%rsp)
+    jz 1f
+    swapgs
+1:  push %rax
+    mov %cr3, %rax
+    mov %rax, %cr3
+    movl $0, %gs:CPU_TLB_PENDING
+    pop %rax
+    testb $3, 8(%rsp)
+    jz .Llapic_eoi
+    swapgs
+    jmp .Llapic_eoi
+
+.globl thread_entry
+thread_entry:
+    testb $3, 8(%rsp)
+    jz .Llapic_eoi
+    user_irq THREAD_VECTOR
+
 .globl lapic_spurious_entry
 lapic_spurious_entry:
     iretq
@@ -519,6 +551,7 @@ device_irq_entries:
 .noaltmacro
 .Lexception_table:
     .quad .Lcopy, .Lcopy_fixup
+    .quad .Lread_word, .Lcopy_fixup
     .quad .Lsmap_test, .Lsmap_test_fixup
 .Lexception_table_end:
 .globl trap_entries

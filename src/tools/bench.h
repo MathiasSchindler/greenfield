@@ -35,7 +35,9 @@ static inline void bench_header(const char *name) {
 #endif
     out_text(&o, " profile=" RT_PROFILE " requested_workers=");
     out_u64(&o, executor_requested_width());
-#if defined(__APPLE__)
+#if defined(GREENFIELD_GUEST)
+    out_text(&o, " clock=guest_tsc\n");
+#elif defined(__APPLE__)
     out_text(&o, " clock=cntvct_el0\n");
 #else
     out_text(&o, " clock=CLOCK_MONOTONIC_RAW\n");

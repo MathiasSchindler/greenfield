@@ -45,8 +45,9 @@ typedef struct Pair {
     VirtioQueue receive, transmit;
     u8 buffers[RX_BUFFERS][PACKET], send_buffers[TX_BUFFERS][PACKET];
     TxSlot pending[TX_BUFFERS];
+    const void *affinity_owner;
     u16 rx_seen, tx_seen, rx_added, tx_added;
-    u32 tx_depth;
+    u32 tx_depth, affinity_cpu;
     bool tx_wait;
 } Pair;
 
@@ -89,6 +90,20 @@ static void set_interrupt(Ring *r, u16 seen, bool armed) {
 }
 
 bool virtio_net_msi(void) { return active && modern.common; }
+
+i64 virtio_net_pin(const void *owner, u32 cpu, usize pair) {
+    if (!virtio_net_msi()) return BOOT_UNSUPPORTED;
+    if (pair >= pair_count) return BOOT_INVALID;
+    Pair *p = &pairs[pair];
+    if (p->affinity_owner == owner && p->affinity_cpu == cpu) return 0;
+    if (p->affinity_owner) return BOOT_NO_SPACE;
+    for (u16 i = 0; i < pair_count; i++)
+        if (pairs[i].affinity_owner && pairs[i].affinity_cpu == cpu) return BOOT_NO_SPACE;
+    if (!virtio_queue_affinity(&modern, &p->receive, &p->transmit, cpu)) return BOOT_NO_SPACE;
+    p->affinity_owner = owner;
+    p->affinity_cpu = cpu;
+    return 0;
+}
 
 void virtio_net_arm(void) {
     if ((!irq && !virtio_net_msi()) || blocked) return;
@@ -244,10 +259,12 @@ static bool read_link(void) {
 
 bool virtio_net_open(u8 *mac) {
     if (blocked) return false;
+    if (active && !modern.common && current_cpu()->id) return false;
     if (!active) {
         zero(&modern, sizeof modern);
         int mode = virtio_find(&modern, 1);
         if (mode == VIRTIO_ABSENT) return false;
+        if (mode == VIRTIO_LEGACY && current_cpu()->id) return false;
         if (mode == VIRTIO_INVALID || !(mode == VIRTIO_MODERN ? open_modern() : open_legacy())) {
             serial_text("kernel: virtio-net transport setup failed\n");
             blocked = !reset();
@@ -324,6 +341,9 @@ static bool reap_tx(void) {
 }
 
 static Pair *tx_pair(const u8 *frame, usize len) {
+    const Cpu *cpu = current_cpu();
+    for (u16 i = 0; i < pair_count; i++)
+        if (pairs[i].affinity_owner == cpu->current && pairs[i].affinity_cpu == cpu->id) return &pairs[i];
     if (pair_count == 1 || len < 34 || frame[12] != 8 || frame[13] != 0) return &pairs[0];
     u32 hash = frame[29] ^ frame[33];
     usize transport = 14 + (usize)(frame[14] & 15) * 4;
@@ -398,6 +418,8 @@ bool virtio_net_service(u64 now) {
 
 void virtio_net_end(const void *owner) {
     if (!active || blocked) return;
+    for (u16 i = 0; i < pair_count; i++)
+        if (pairs[i].affinity_owner == owner) pairs[i].affinity_owner = 0;
     if (!reap_tx()) { reset_tx(); return; }
     if (loans) for (u16 p = 0; p < pair_count; p++) {
         for (usize i = 0; i < TX_BUFFERS; i++)

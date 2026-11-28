@@ -19,6 +19,7 @@ void net_arm(void);
 void net_disarm(void);
 u32 net_irq(void);
 bool net_msi(void);
+bool net_thread_io(u64 op);
 #ifdef UEFI_RTL8168_MSI
 bool net_msi_pending(void);
 void net_msi_interrupt_ack(void);
@@ -31,7 +32,7 @@ bool net_link_current(const struct Space *space);
 #ifdef EMU_RTL8153_NET
 void net_select_rtl8153(void);
 #endif
-bool net_owner_ready(const struct Space *space);
+bool net_owner_ready(const struct Space *space, u32 cpu);
 void net_distribute(usize budget, bool stop_on_delivery);
 void net_space_destroy(struct Space *space);
 bool net_page_busy(usize address);

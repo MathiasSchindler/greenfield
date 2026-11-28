@@ -21,6 +21,7 @@ void virtio_net_rx_release(void);
 void virtio_net_kick(void);
 u32 virtio_net_irq(void);
 bool virtio_net_msi(void);
+i64 virtio_net_pin(const void *owner, u32 cpu, usize pair);
 bool virtio_net_link(void);
 bool virtio_net_claims(u8 bus, u8 slot, u8 function);
 u32 virtio_net_state(void);

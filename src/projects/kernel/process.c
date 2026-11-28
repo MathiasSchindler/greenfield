@@ -5,6 +5,7 @@
 #include "ramfs.h"
 #include "scheduler.h"
 #include "query.h"
+#include "thread.h"
 
 extern _Noreturn void enter_user(usize ip, usize sp, usize args);
 static u64 next_pid;
@@ -58,36 +59,59 @@ void process_report(BootProcess *row, const Space *space, u64 now, u32 cpu, u32 
     for (usize i = 0; i + 1 < sizeof row->name && space->name[i]; i++) row->name[i] = space->name[i];
 }
 
-void enter_space(Cpu *cpu, Space *space) {
-    if (!cpu->id) process_pause(cpu->current);
+static void save_fp(Cpu *cpu) {
+#ifdef GREENFIELD_DOCS_AES
+    if (cpu->fp) {
+        __asm__ volatile("fxsave64 %0" : "=m"(cpu->fp->bytes));
+        cpu->fp->valid = true;
+        cpu->fp = 0;
+    }
+#else
+    (void)cpu;
+#endif
+}
+
+void enter_thread_space(Cpu *cpu, Space *space, FxState *fp) {
+    if (!cpu->id && !cpu->thread) process_pause(cpu->current);
+    save_fp(cpu);
 #ifdef GREENFIELD_DOCS_AES
     _Alignas(16) static const u8 initial_fp[512] = {0x7f, 3, [24] = 0x80, [25] = 0x1f};
-    if (cpu->current) {
-        __asm__ volatile("fxsave64 %0" : "=m"(cpu->current->fxstate));
-        cpu->current->fx_valid = true;
-    }
-    if (space->fx_valid) __asm__ volatile("fxrstor64 %0" :: "m"(space->fxstate));
+    if (fp->valid) __asm__ volatile("fxrstor64 %0" :: "m"(fp->bytes));
     else __asm__ volatile("fxrstor64 %0" :: "m"(initial_fp));
+    cpu->fp = fp;
+#else
+    (void)fp;
 #endif
     cpu->current = space;
-    vm_activate(&space->vm);
+    vm_switch_space(cpu, &space->vm);
+}
+
+void enter_space(Cpu *cpu, Space *space) {
+#ifdef GREENFIELD_DOCS_AES
+    enter_thread_space(cpu, space, &space->fp);
+#else
+    enter_thread_space(cpu, space, 0);
+#endif
     if (!cpu->id) process_resume(space);
     else cpu->ap_run_started = boot_tsc();
 }
 
 void leave_space(Cpu *cpu) {
-    if (!cpu->id) process_pause(cpu->current);
-    vm_activate_kernel();
+    if (!cpu->id && !cpu->thread) process_pause(cpu->current);
+    save_fp(cpu);
+    vm_switch_space(cpu, 0);
     cpu->current = 0;
 }
 
 _Noreturn void start_program(Cpu *cpu, Space *s) {
     enter_space(cpu, s);
     if (!cpu->id) scheduler_refresh_quantum(cpu);
+    kernel_unlock(cpu);
     enter_user(s->entry, USER_STACK_TOP - sizeof(u64), s->vm.args ? USER_ARGS : 0);
 }
 
 void space_destroy(Space *s) {
+    thread_stop_space(s);
     if (s->may_query) query_close(s);
     if (s->net_opened) net_space_destroy(s);
     vm_destroy(&s->vm);
@@ -278,12 +302,13 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     }
     case BOOT_EXIT:
         if (arg > 255) break;
+        if (cpu->thread) return thread_exit(cpu, (u32)arg);
         return process_exit_status(cpu, (u32)arg);
     case BOOT_SHUTDOWN:
         if (!chain || !current->may_shutdown || arg || len) break;
         if (!guest_poweroff_supported()) { frame->rax = (u64)BOOT_UNSUPPORTED; return frame; }
         serial_text("shutdown: powering off guest\n");
-        vm_activate_kernel();
+        leave_space(cpu);
         scheduler_discard_job();
         while (depth) space_destroy(&chain->spaces[depth--]);
         space_destroy(&chain->spaces[0]);
@@ -316,6 +341,7 @@ SysFrame *process_exit_status(Cpu *cpu, u32 status) {
         u32 depth = --chain->depth;
         process_wait_end(&chain->spaces[depth], false, clock_ns());
         enter_space(cpu, &chain->spaces[depth]);
+        if (cpu->current->thread_error) return process_exit_status(cpu, cpu->current->thread_error);
         chain->resume[depth].rax = status;
 #ifdef GREENFIELD_SSH
         if (captured) {

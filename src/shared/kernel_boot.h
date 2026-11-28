@@ -56,6 +56,11 @@
 #define BOOT_NET_TRAFFIC 51
 #define BOOT_RUN_CAPTURE 52
 #define BOOT_RANDOM 53
+#define BOOT_THREAD_START 54
+#define BOOT_WAIT32 55
+#define BOOT_WAKE_ONE 56
+#define BOOT_WAKE_ALL 57
+#define BOOT_NET_QUEUE 58
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -120,7 +125,12 @@ typedef struct BootCpuInfo {
     u32 apic_ids[BOOT_MAX_CPUS];
     u64 ap_busy_ticks[BOOT_MAX_CPUS], ap_clock_errors[BOOT_MAX_CPUS];
 } BootCpuInfo;
-#define BOOT_QUERY_SNAPSHOT (16ull << 30)
+#define BOOT_QUERY_SNAPSHOT (64ull << 30)
+#define BOOT_THREAD_ANY ((u32)-1)
+typedef struct BootThread {
+    usize entry, arg;
+    u32 cpu, reserved;
+} BootThread;
 enum { BOOT_QUERY_INPUT_MAX = 1536, BOOT_QUERY_OUTPUT_MAX = 256 };
 
 typedef struct BootQuery {

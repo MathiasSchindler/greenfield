@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+
+const [seconds, qemu, ...original] = process.argv.slice(2);
+const duration = Number(seconds);
+assert(qemu && Number.isInteger(duration) && duration > 0 && duration <= 600);
+const prompt = "greenfield> ";
+const commands = [
+    "meminfo", "smpprobe fault", "smpprobe guard", "smpprobe", "bench_parallel --quick",
+    "bench_stream --quick", "meminfo", "shutdown",
+];
+
+for (const cpus of [1, 4]) {
+    const args = [...original];
+    args[args.indexOf("-smp") + 1] = `${cpus},sockets=1,cores=${cpus},threads=1`;
+    const child = spawn(qemu, args, { stdio: ["pipe", "pipe", "inherit"],
+        signal: AbortSignal.timeout(duration * 1000) });
+    let output = "", cursor = 0, index = 0, failure;
+    child.stdin.on("error", err => { failure ??= err; });
+    child.stdout.setEncoding("utf8").on("data", chunk => {
+        output += chunk.replaceAll("\r", "");
+        while (index < commands.length) {
+            const at = output.indexOf(prompt, cursor);
+            if (at < 0) break;
+            cursor = at + prompt.length;
+            child.stdin.write(`${commands[index++]}\n`);
+        }
+    });
+    try {
+        assert.equal((await once(child, "close"))[0], 33);
+        assert.ifError(failure);
+        assert.equal(index, commands.length);
+        assert.match(output, /smpprobe fault\nexit status 134/);
+        assert.match(output, /smpprobe guard\nexit status 142/);
+        assert.match(output, cpus === 1 ? /smpprobe: PASS single-CPU/ : /smpprobe: PASS pinned CPU/);
+        assert.match(output, new RegExp(`# parallel .*requested_workers=${cpus}\\b`));
+        assert.match(output, new RegExp(`# stream .*requested_workers=${cpus}\\b`));
+        const workers = name => [...output.matchAll(new RegExp(`^${name},\\d+,${cpus},(\\d+),`, "gm"))]
+            .map(match => Number(match[1]));
+        assert(workers("compute_parallel").some(n => n >= Math.min(cpus, 2)));
+        assert(workers("ordered_stream_call").some(n => n >= Math.min(cpus, 2)));
+        assert.equal((output.match(/^exit status /gm) ?? []).length, 2, output);
+        const free = [...output.matchAll(/^MemFree: (\d+) KiB$/gm)];
+        assert.equal(free.length, 2);
+        assert.equal(free[0][1], free[1][1], "thread or VM pages leaked");
+        assert.match(output, /all allocated pages reclaimed/);
+        console.log(`PASS: ${cpus} CPUs, thread teardown and fault isolation, VM stress, bench_parallel and bench_stream`);
+    } catch (error) {
+        throw new Error(output, { cause: error });
+    } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+}

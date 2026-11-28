@@ -3,13 +3,14 @@
 #include "net.h"
 #include "process.h"
 #include "query.h"
+#include "thread.h"
 
 enum { QUANTUM_NS = 5000000, TASKS = BOOT_BACKGROUND_MAX + 1 };
 _Static_assert(BOOT_PROC_MAX >= BOOT_BACKGROUND_MAX + BOOT_DEPTH + BOOT_MAX_CPUS,
                "process snapshot capacity");
 typedef enum TaskState {
     TASK_FREE, TASK_RUNNING, TASK_READY, TASK_CONSOLE, TASK_NET,
-    TASK_WAIT_JOB, TASK_QUERY, TASK_SLEEP, TASK_REMOTE, TASK_DONE
+    TASK_WAIT_JOB, TASK_QUERY, TASK_SLEEP, TASK_WAIT_WORD, TASK_REMOTE, TASK_DONE
 } TaskState;
 
 typedef struct Task {
@@ -20,6 +21,7 @@ typedef struct Task {
     bool interrupted;
     u32 id, status, preemptions, wait_id;
     u64 deadline;
+    FutexWait futex;
     BootSchedResult bench;
     BootProcess finished;
 #ifdef GREENFIELD_AP_READY
@@ -51,6 +53,7 @@ static void save_exit(Task *task, u32 status, u32 cpu) {
 
 static void enqueue(u32 slot, u64 now) {
     Task *task = &tasks[slot];
+    if (task->state == TASK_WAIT_WORD) futex_disarm(&task->futex);
     if (count == TASKS || task->state == TASK_READY) panic("invalid runnable queue insertion");
     if (task->state != TASK_FREE && task->state != TASK_RUNNING)
         process_wait_end(task->space, false, now);
@@ -65,7 +68,7 @@ static bool foreground_interruptible(const Cpu *cpu) {
 }
 
 static bool needs_quantum(const Cpu *cpu) {
-    if (count) return true;
+    if (count || thread_ready(cpu->id) || thread_network_waiting()) return true;
     if (!running && foreground_interruptible(cpu)) return true;
     for (u32 slot = 0; slot < TASKS; slot++) {
         TaskState state = tasks[slot].state;
@@ -195,7 +198,9 @@ static IdleWait service_waiters(Cpu *cpu, bool idle) {
     }
     Task *foreground = &tasks[0];
     bool can_interrupt = foreground_interruptible(cpu) &&
-        (foreground->state == TASK_NET || foreground->state == TASK_SLEEP || foreground->state == TASK_QUERY);
+        (foreground->state == TASK_NET || foreground->state == TASK_SLEEP ||
+         foreground->state == TASK_QUERY || foreground->state == TASK_WAIT_WORD);
+    wait.network |= thread_network_waiting();
     wait.console |= can_interrupt;
     if (wait.console && idle) console_irq(true);
     u64 now = clock_ns();
@@ -214,6 +219,7 @@ static IdleWait service_waiters(Cpu *cpu, bool idle) {
         tx = net_tx_ready();
         device_ok = net_service(now);
         if (device_ok) earlier(&wait, net_deadline());
+        earlier(&wait, thread_network_service(now, tx, device_ok));
         net_note_service(now);
     }
     for (u32 slot = 0; slot < TASKS; slot++) {
@@ -225,7 +231,7 @@ static IdleWait service_waiters(Cpu *cpu, bool idle) {
         } else if (task->state == TASK_NET) {
             if (!net_link_current(task->space)) task->saved.rax = (u64)BOOT_NET_LINK_CHANGED;
             else if (!device_ok) task->saved.rax = (u64)BOOT_NOT_FOUND;
-            else if (!tx && !net_owner_ready(task->space) && (!task->deadline || now < task->deadline)) {
+            else if (!tx && !net_owner_ready(task->space, BOOT_THREAD_ANY) && (!task->deadline || now < task->deadline)) {
                 earlier(&wait, task->deadline);
                 continue;
             }
@@ -274,6 +280,7 @@ static SysFrame *dispatch(Cpu *cpu) {
     if (task->bench.id && !task->bench.assigned) task->bench.assigned = boot_tsc();
     if (cpu->current != task->space) enter_space(cpu, task->space);
     else process_resume(task->space);
+    if (task->space->thread_error) return process_exit_status(cpu, task->space->thread_error);
     if (task->interrupted) {
         task->interrupted = false;
         return interrupt_foreground(cpu);
@@ -284,13 +291,15 @@ static SysFrame *dispatch(Cpu *cpu) {
 
 static SysFrame *schedule(Cpu *cpu) {
     if (count) return dispatch(cpu);
+    SysFrame *next = thread_pick(cpu);
+    if (next) return next;
     quantum(false);
     for (;;) {
         IdleWait wait = service_waiters(cpu, true);
-        if (count) {
+        if (count || thread_ready(cpu->id)) {
             if (wait.console) console_irq(false);
             if (wait.network) net_finish_wait();
-            return dispatch(cpu);
+            return count ? dispatch(cpu) : thread_pick(cpu);
         }
         /* Recheck after arming to avoid sleeping through a concurrently posted descriptor. */
         if (wait.network && net_rx_ready()) continue;
@@ -300,6 +309,8 @@ static SysFrame *schedule(Cpu *cpu) {
         wait_for_interrupt(wait);
     }
 }
+
+SysFrame *scheduler_resume_after_thread(Cpu *cpu) { return schedule(cpu); }
 
 static SysFrame *block(Cpu *cpu, SysFrame *frame, TaskState state, u64 deadline) {
     Task *task = &tasks[running];
@@ -312,7 +323,33 @@ static SysFrame *block(Cpu *cpu, SysFrame *frame, TaskState state, u64 deadline)
     return schedule(cpu);
 }
 
-SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
+static void wake_task(void *context) {
+    Task *task = context;
+    enqueue((u32)(task - tasks), clock_ns());
+    thread_kick(0);
+}
+
+SysFrame *scheduler_wait_word(Cpu *cpu, SysFrame *frame, usize address) {
+    Task *task = &tasks[running];
+    futex_arm(&task->futex, cpu->current, address, wake_task, task);
+    return block(cpu, frame, TASK_WAIT_WORD, 0);
+}
+
+void scheduler_thread_failed(Space *space) {
+    for (u32 slot = 0; slot < TASKS; slot++) {
+        Task *task = &tasks[slot];
+        if (task->space != space) continue;
+        switch (task->state) {
+        case TASK_WAIT_WORD: case TASK_NET: case TASK_SLEEP: case TASK_CONSOLE:
+        case TASK_WAIT_JOB: case TASK_QUERY:
+            enqueue(slot, clock_ns());
+            break;
+        default: break;
+        }
+    }
+}
+
+static SysFrame *interrupt_locked(SysFrame *frame, Cpu *cpu, u32 vector) {
 #ifdef GREENFIELD_AP_READY
     if (vector == DISPATCH_VECTOR) {
         lapic_eoi();
@@ -320,16 +357,20 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
         return frame;
     }
 #endif
-    if (vector == QUANTUM_VECTOR) {
+    if (vector == QUANTUM_VECTOR || vector == THREAD_VECTOR) {
         lapic_eoi();
+        if (cpu->thread) return thread_preempt(cpu, frame);
         if (cpu->id) {
-            if (cpu->current && cpu->current->query_worker) exit_secondary(cpu, BOOT_QUERY_TIMEOUT);
+            if (vector == QUANTUM_VECTOR && cpu->current && cpu->current->query_worker)
+                exit_secondary(cpu, BOOT_QUERY_TIMEOUT);
             return frame;
         }
+        if (cpu->current->thread_error) return process_exit_status(cpu, cpu->current->thread_error);
         if (!running && foreground_interruptible(cpu) && console_take_interrupt())
             return interrupt_foreground(cpu);
         (void)service_waiters(cpu, false);
-        if (!count) {
+        bool ready_thread = thread_ready(cpu->id);
+        if (!count && !ready_thread) {
             scheduler_refresh_quantum(cpu);
             return frame;
         }
@@ -338,16 +379,24 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
         task->saved = *frame;
         if (task->preemptions != (u32)-1) task->preemptions++;
         enqueue(running, process_pause(task->space));
-        return dispatch(cpu);
+        return ready_thread ? thread_pick(cpu) : dispatch(cpu);
     }
     if (vector == SERIAL_VECTOR) console_irq(false);
     lapic_eoi();
     return frame;
 }
 
+SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
+    kernel_lock(cpu);
+    SysFrame *next = interrupt_locked(frame, cpu, vector);
+    kernel_unlock(cpu);
+    return next;
+}
+
 void scheduler_discard_job(void) {
     for (u32 slot = 1; slot < TASKS; slot++) {
         Task *job = &tasks[slot];
+        futex_disarm(&job->futex);
         if (job->worker) (void)join_secondary(job->worker);
         if (job->space && job->space->vm.root) space_destroy(job->space);
         clear_task(job);
@@ -428,7 +477,7 @@ static u32 snapshot_state(TaskState state) {
     case TASK_NET: return BOOT_PROC_NET;
     case TASK_WAIT_JOB: return BOOT_PROC_JOB;
     case TASK_QUERY: return BOOT_PROC_QUERY;
-    case TASK_SLEEP: return BOOT_PROC_SLEEP;
+    case TASK_SLEEP: case TASK_WAIT_WORD: return BOOT_PROC_SLEEP;
     default: panic("invalid process snapshot state");
     }
 }
@@ -569,12 +618,13 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
             net_distribute(NET_RX_BUDGET, false);
             net_note_service(now);
         }
-        if (net_owner_ready(current) || net_ready()) {
+        if (net_owner_ready(current, thread_pinned(cpu) ? cpu->id : BOOT_THREAD_ANY) || net_ready()) {
             frame->rax = net_service(now) ? 0 : (u64)BOOT_NOT_FOUND;
             net_finish_wait();
             return frame;
         }
         u64 deadline = arg == BOOT_NET_NO_DEADLINE ? 0 : now + (arg ? min_size(arg, 50000000) : 1000000);
+        if (cpu->thread) return thread_network_wait(cpu, frame, deadline);
         return block(cpu, frame, TASK_NET, deadline);
     }
     default:

@@ -30,6 +30,7 @@ KERNEL_FAST_BOOT ?= $(KERNEL_UEFI_AMDVI)
 endif
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
+KERNEL_SMP_TEST ?= 0
 KERNEL_DOCS_TLS ?= 0
 KERNEL_DOCS_AES ?= 0
 KERNEL_AP_READY ?= 0
@@ -218,6 +219,7 @@ endif
 ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_SMP_TEST)),/smp-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),/rtl8168-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),/rtl815x-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_EMU_RTL8152)),/emu-rtl8152)
@@ -245,7 +247,7 @@ endif
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
-OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o random.o process.o scheduler.o query.o elf.o ramfs.o pci.o pci_caps.o pci_irq.o virtio_pci.o virtio_net.o rtl8168.o images.o)
+OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o random.o process.o scheduler.o thread.o query.o elf.o ramfs.o pci.o pci_caps.o pci_irq.o virtio_pci.o virtio_net.o rtl8168.o images.o)
 ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
@@ -285,6 +287,7 @@ OBJECTS += $(BUILD)/virtio_blk.o
 KERNEL_FLAGS += -DGREENFIELD_DOCS_TLS
 endif
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_AP_READY)),-DGREENFIELD_AP_READY)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_SMP_TEST)),-DGREENFIELD_SMP_TEST)
 KERNEL_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_FAST_BOOT)),-DGREENFIELD_FAST_BOOT)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
@@ -300,7 +303,9 @@ BOOT_HEADER := $(ROOT)/src/shared/kernel_boot.h
 programs = $(shell awk -F '[(),[:space:]]+' '$$1 == "PROGRAM" && ($(1)) { print $$2 }' programs.inc)
 USER_COMMANDS := $(call programs,$$3 == "tool")
 NET_COMMANDS := $(call programs,$$3 == "net")
-SKIP_PROGRAMS := $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd gndworker) $(if $(KERNEL_SSH_DIR),,sshd)
+SMP_PROGRAMS := bench_parallel bench_stream smpprobe
+SKIP_PROGRAMS := $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd) $(if $(KERNEL_SSH_DIR),,sshd) \
+	$(if $(filter 1,$(KERNEL_SMP_TEST)),,$(SMP_PROGRAMS))
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(filter-out $(SKIP_PROGRAMS),$(call programs,1))))
 vpath %.c $(addprefix $(ROOT)/src/userland/,$(USER_COMMANDS) $(NET_COMMANDS))
 TARGET := --target=x86_64-unknown-none-elf -march=x86-64
@@ -326,6 +331,7 @@ DOCS_COMMON := base memory \
 	tls/tls13 tls/tls13_record tls/tls13_transcript tls/tls13_server
 GUEST_TRANSPORT := $(addprefix $(BUILD)/guest/runtime/,os_greenfield.o net_greenfield.o tcp_greenfield.o)
 GUEST_IO := $(BUILD)/guest/runtime/io_greenfield.o
+SMP_RUNTIME := $(addprefix $(BUILD)/guest/,base.o memory.o arch.o threading.o runtime/os_greenfield.o)
 DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) arch server websocket doc)) \
 	$(GUEST_TRANSPORT) $(GUEST_IO) $(BUILD)/guest/runtime/docs_start.o
 ifeq ($(KERNEL_DOCS_AES),1)
@@ -337,6 +343,7 @@ NET_COMMON := $(addprefix $(BUILD)/guest/,base.o arch.o runtime/dns_greenfield.o
 DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
 	-I$(GUEST) -ffunction-sections -fdata-sections -MMD -MP
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
+$(BUILD)/guest/memory.o: DOCS_FLAGS += -DGREENFIELD_GUEST
 ifeq ($(KERNEL_DOCS_BENCH),1)
 DOCS_BENCH_PROFILE := $(if $(filter 1,$(KERNEL_RTL8168_MSI)),msi,polling)$(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),-rx-batch)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-amdvi)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),-fast-start)
 DOCS_BENCH_PROFILE := $(DOCS_BENCH_PROFILE)$(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),-fair-tx)$(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),-direct-rx)$(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-rx-loan)$(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-tx-sg)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-trace)
@@ -352,8 +359,7 @@ $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),-DGREENFIELD_TCP_FAIR_TX)
 $(addprefix $(BUILD)/guest/runtime/,tcp_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),-DGREENFIELD_TCP_DIRECT_RX)
 $(BUILD)/guest/server.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS_TX_LOAN)),-DGREENFIELD_DOCS_TLS_TX_LOAN)
-GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode)) $(GUEST_TRANSPORT) $(GUEST_IO)
-GND_WORKER_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base arch runtime/os_greenfield gnd_ap_worker gnd_reader))
+GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory threading arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode)) $(GUEST_TRANSPORT) $(GUEST_IO)
 
 include $(ROOT)/src/tools/conformance/scan.mk
 
@@ -491,7 +497,7 @@ $(BUILD)/%.o: %.S Makefile | $(BUILD)
 
 $(BUILD)/entry.o: cpu_offsets.h
 
-KERNEL_PRIVATE_HEADERS := kernel.h net.h vm.h process.h scheduler.h query.h cpu.h cpu_offsets.h elf.h $(SHARED)/base.h $(BOOT_HEADER) $(if $(KERNEL_FLAGS),$(SHARED)/uefi_boot.h)
+KERNEL_PRIVATE_HEADERS := kernel.h net.h vm.h process.h scheduler.h thread.h query.h cpu.h cpu_offsets.h elf.h $(SHARED)/base.h $(BOOT_HEADER) $(if $(KERNEL_FLAGS),$(SHARED)/uefi_boot.h)
 
 $(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/rtl8168_info.h $(SHARED)/emu_xhci.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h drivers/xhci.h uefi_platform.h $(SHARED)/uefi_boot.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
@@ -517,6 +523,9 @@ $(BUILD)/process.o: process.c $(KERNEL_PRIVATE_HEADERS) boot_image.h ramfs.h Mak
 
 $(BUILD)/scheduler.o: scheduler.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/thread.o: thread.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/query.o: query.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
@@ -714,10 +723,32 @@ $(BUILD)/guest/gnd_server.o: $(BUILD)/gnd_style.h
 $(BUILD)/gnd.user.elf: $(GND_OBJECTS) user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined --gc-sections --strip-all -z max-page-size=4096 -T user.ld $(GND_OBJECTS) -o $@
 
-$(BUILD)/gndworker.user.elf: $(GND_WORKER_OBJECTS) user.ld Makefile
-	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(GND_WORKER_OBJECTS) -o $@
+$(addprefix $(BUILD)/guest/,$(addsuffix .o,bench_parallel bench_stream)): $(BUILD)/guest/%.o: $(ROOT)/src/tools/%.c $(ROOT)/src/tools/bench.h $(ROOT)/src/tools/bench_work.h Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -DGREENFIELD_GUEST -DRT_PROFILE='"greenfield"' -c $< -o $@
 
--include $(DOCS_OBJECTS:.o=.d) $(GND_OBJECTS:.o=.d) $(GND_WORKER_OBJECTS:.o=.d) $(NET_COMMON:.o=.d) $(addprefix $(BUILD)/guest/,$(addsuffix .d,$(NET_COMMANDS)))
+$(BUILD)/guest/smpprobe.o: tests/smpprobe.c Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(BUILD)/guest/bench_start.o: tests/bench_start.c $(BOOT_HEADER) Makefile
+	mkdir -p $(@D)
+	$(CC) $(DOCS_FLAGS) -c $< -o $@
+
+$(addprefix $(BUILD)/,$(addsuffix .user.elf,$(SMP_PROGRAMS))): $(BUILD)/%.user.elf: $(BUILD)/guest/%.o $(BUILD)/guest/bench_start.o $(SMP_RUNTIME) user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@
+
+.PHONY: kernel-smp-check
+ifeq ($(KERNEL_SMP_TEST),1)
+kernel-smp-check: $(IMAGE)
+	node tests/smp-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+else
+kernel-smp-check:
+	$(MAKE) KERNEL_SMP_TEST=1 KERNEL_CPUS=4 kernel-smp-check
+endif
+
+-include $(DOCS_OBJECTS:.o=.d) $(GND_OBJECTS:.o=.d) $(NET_COMMON:.o=.d) $(addprefix $(BUILD)/guest/,$(addsuffix .d,$(NET_COMMANDS)))
+-include $(SMP_RUNTIME:.o=.d) $(addprefix $(BUILD)/guest/,$(addsuffix .d,$(SMP_PROGRAMS)))
 
 $(BUILD)/images.o: images.S boot_image.h programs.inc $(USER_ELFS) Makefile | $(BUILD)
 	$(CC) $(TARGET) $(KERNEL_FLAGS) -I$(BUILD) -c $< -o $@

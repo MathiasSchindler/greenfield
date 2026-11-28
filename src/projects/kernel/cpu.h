@@ -7,6 +7,9 @@
 
 struct Space;
 struct BootChain;
+struct VmSpace;
+struct KernelThread;
+struct FxState;
 typedef void IrqHandler(void *context);
 typedef struct IrqEntry {
     IrqHandler *handler;
@@ -56,7 +59,14 @@ typedef struct Cpu {
     u32 work_ipis, id;
     bool smap, tsc_deadline;
     u32 timer_hz;
+    u32 tlb_pending;
     struct Space *current;
+    struct VmSpace *active_vm;
+    struct KernelThread *thread;
+#ifdef GREENFIELD_DOCS_AES
+    struct FxState *fp;
+#endif
+    bool kernel_locked;
     struct BootChain *chain;
     usize trap_stack;
     u32 online, request, completed, apic_id;
@@ -74,6 +84,7 @@ _Static_assert(__builtin_offsetof(Cpu, syscall_stack) == CPU_SYSCALL_STACK &&
                __builtin_offsetof(Cpu, self) == CPU_SELF &&
                __builtin_offsetof(Cpu, work_ipis) == CPU_WORK_IPIS &&
                __builtin_offsetof(Cpu, id) == CPU_ID &&
+               __builtin_offsetof(Cpu, tlb_pending) == CPU_TLB_PENDING &&
                __builtin_offsetof(Cpu, smap) == CPU_SMAP, "CPU assembly offsets");
 
 enum { WORK_VECTOR = 0xf0, DISPATCH_VECTOR = 0xf1, QUANTUM_VECTOR = 0xf2, LAPIC_SPURIOUS = 0xff };
@@ -87,6 +98,11 @@ bool irq_allocate(u32 cpu_index, IrqHandler *handler, void *context, IrqRoute *r
 void irq_release(IrqRoute *route);
 u32 irq_cpu_count(void);
 void irq_notify_boot_cpu(void);
+Cpu *current_cpu(void);
+void kernel_lock(Cpu *cpu);
+void kernel_unlock(Cpu *cpu);
+void tlb_shootdown(u32 cpus);
+void thread_kick(u32 cpu_index);
 void lapic_eoi(void);
 u32 lapic_id(void);
 void lapic_timer(u64 ns);

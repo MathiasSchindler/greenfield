@@ -5,6 +5,13 @@
 #include "kernel_boot.h"
 #include "vm.h"
 
+typedef struct FxState {
+#ifdef GREENFIELD_DOCS_AES
+    _Alignas(16) u8 bytes[512];
+#endif
+    bool valid;
+} FxState;
+
 typedef struct Space {
     VmSpace vm;
     const char *name;
@@ -14,13 +21,14 @@ typedef struct Space {
     u32 output, link_generation;
     bool may_shutdown, may_net, may_configure_net, on_ap, may_background, net_opened;
     bool may_query, query_worker, may_block, may_input, may_sched_bench, may_test_rtl8168;
+    u32 thread_count, thread_error;
+    bool thread_stopping;
 #ifdef GREENFIELD_SSH
     bool may_run_remote, capture_output;
 #endif
     BootSchedSample sched_sample;
 #ifdef GREENFIELD_DOCS_AES
-    _Alignas(16) u8 fxstate[512];
-    bool fx_valid;
+    FxState fp;
 #endif
 } Space;
 
@@ -39,6 +47,7 @@ typedef struct BootChain {
 } BootChain;
 
 void enter_space(Cpu *cpu, Space *space);
+void enter_thread_space(Cpu *cpu, Space *space, FxState *fp);
 void leave_space(Cpu *cpu);
 u64 process_pause(Space *space);
 void process_resume(Space *space);

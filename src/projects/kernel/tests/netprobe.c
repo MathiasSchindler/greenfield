@@ -121,7 +121,9 @@ static _Noreturn void hold_endpoint(void) {
     boot_exit(0);
 }
 
-BOOT_MAIN void _start(const BootArgs *args) {
+static u32 pinned_done;
+
+static void serve(const BootArgs *args, bool pinned) {
     static const char response[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
                                    "Content-Length: 17\r\nConnection: close\r\n\r\n"
                                    "greenfield guest\n";
@@ -132,13 +134,17 @@ BOOT_MAIN void _start(const BootArgs *args) {
         BOOT_WARN("netprobe: missing supported virtio NIC\n");
         boot_exit(1);
     }
-    if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"hold", 5))
+    if (pinned && boot_call(BOOT_NET_QUEUE, 0, 0)) {
+        BOOT_WARN("netprobe: cannot pin virtio queue pair\n");
+        boot_exit(1);
+    }
+    if (args && args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"hold", 5))
         hold_endpoint();
     if (boot_call(BOOT_NET_BIND, BOOT_NET_ENDPOINT(BOOT_NET_TCP, 18443), 2)) {
         BOOT_WARN("netprobe: cannot bind TCP port\n");
         boot_exit(1);
     }
-    if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"fault", 6))
+    if (args && args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"fault", 6))
         __asm__ volatile("ud2");
     BOOT_PRINT("netprobe: ready\n");
     for (;;) {
@@ -196,6 +202,27 @@ BOOT_MAIN void _start(const BootArgs *args) {
         peer.expect += (u32)len;
         send_tcp(mac, &peer, 0x19, (const u8 *)response, sizeof response - 1);
         BOOT_PRINT("netprobe: HTTP response sent\n");
-        boot_exit(0);
+        return;
     }
+}
+
+static _Noreturn void serve_pinned(void *arg) {
+    if (boot_call(BOOT_CPU_ID, 0, 0) != (i64)(usize)arg) boot_exit(1);
+    BOOT_PRINT("netprobe: running on pinned CPU\n");
+    serve(0, true);
+    store(&pinned_done, 1);
+    (void)boot_call(BOOT_WAKE_ONE, (usize)&pinned_done, 0);
+    for (;;) (void)boot_call(BOOT_WAIT32, (usize)&pinned_done, 1);
+}
+
+BOOT_MAIN void _start(const BootArgs *args) {
+    if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"pinned", 7)) {
+        BootCpuInfo info;
+        if (boot_call(BOOT_CPU_INFO, (usize)&info, sizeof info)) boot_exit(1);
+        u32 cpu = info.online > 1 ? 1 : 0;
+        BootThread thread = {.entry = (usize)serve_pinned, .arg = cpu, .cpu = cpu};
+        if (boot_call(BOOT_THREAD_START, (usize)&thread, sizeof thread)) boot_exit(1);
+        while (!load(&pinned_done)) (void)boot_call(BOOT_WAIT32, (usize)&pinned_done, 0);
+    } else serve(args, false);
+    boot_exit(0);
 }

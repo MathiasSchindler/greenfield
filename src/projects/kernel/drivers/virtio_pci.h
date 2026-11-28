@@ -20,7 +20,7 @@ typedef struct VirtioPci {
 typedef struct VirtioQueue {
     volatile u16 *notify;
     u64 interrupts;
-    u16 index;
+    u16 index, vector_index;
 } VirtioQueue;
 
 int virtio_find(VirtioPci *vp, u16 type);
@@ -31,6 +31,7 @@ u16 virtio_queue_max(const VirtioPci *vp, u16 index);
 bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u32 cpu,
                        const void *desc, const void *avail, const void *used);
 bool virtio_config_irq(VirtioPci *vp, u64 *count);
+bool virtio_queue_affinity(VirtioPci *vp, VirtioQueue *rx, VirtioQueue *tx, u32 cpu);
 bool virtio_ready(const VirtioPci *vp);
 void virtio_notify(const VirtioQueue *queue);
 bool virtio_config_read(const VirtioPci *vp, usize at, u8 *out, usize size);

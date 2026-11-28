@@ -14,6 +14,7 @@
 #include "drivers/amdvi.h"
 #endif
 #include "cpu.h"
+#include "thread.h"
 #include "kernel_boot.h"
 
 enum { NET_ENDPOINTS = 12, ENDPOINT_PAGES = 4, ENDPOINT_DEPTH = NET_RX_BUDGET,
@@ -44,6 +45,7 @@ static struct {
     Space *owner;
     QueuedFrame *pages[ENDPOINT_PAGES];
     u32 key, head, count;
+    u32 cpu;
     bool listener;
 } endpoints[NET_ENDPOINTS];
 static u64 endpoint_drops;
@@ -111,6 +113,18 @@ bool net_msi(void) {
     return virtio_net_msi();
 }
 
+bool net_thread_io(u64 op) {
+#ifdef EMU_RTL8153_NET
+    (void)op;
+    return false;
+#else
+#ifdef UEFI_RTL8168_NET
+    if (rtl_selected) return false;
+#endif
+    return op == BOOT_NET_OPEN || virtio_net_msi();
+#endif
+}
+
 #ifdef UEFI_RTL8168_MSI
 bool net_msi_pending(void) { return rtl_selected && rtl8168_irq_pending(); }
 
@@ -121,7 +135,7 @@ void net_msi_interrupt_ack(void) {
 #else
     rtl8168_ack();
 #endif
-    net_irqs++;
+    __atomic_add_fetch(&net_irqs, 1, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -202,6 +216,11 @@ static void release_endpoints(Space *space) {
         if (endpoints[i].owner == space) release_endpoint(i);
 }
 
+static u32 endpoint_cpu(void) {
+    const Cpu *cpu = current_cpu();
+    return thread_pinned(cpu) ? cpu->id : BOOT_THREAD_ANY;
+}
+
 static i64 net_bind(Space *space, u32 key, usize operation) {
     u32 protocol = key >> 16, id = key & 65535;
     if ((protocol == BOOT_NET_ARP && id) ||
@@ -215,7 +234,7 @@ static i64 net_bind(Space *space, u32 key, usize operation) {
         if (!endpoints[i].owner) {
             if (slot == NET_ENDPOINTS) slot = i;
         } else if (endpoints[i].key == key) {
-            if (endpoints[i].owner != space) return BOOT_NO_SPACE;
+            if (endpoints[i].owner != space || endpoints[i].cpu != endpoint_cpu()) return BOOT_NO_SPACE;
             if (!operation) release_endpoint(i);
             return 0;
         }
@@ -227,6 +246,7 @@ static i64 net_bind(Space *space, u32 key, usize operation) {
         if (!endpoints[slot].pages[i]) { release_endpoint(slot); return BOOT_NO_MEMORY; }
     }
     endpoints[slot].owner = space;
+    endpoints[slot].cpu = endpoint_cpu();
     endpoints[slot].listener = operation == 2;
     endpoints[slot].key = key;
     return 0;
@@ -328,19 +348,20 @@ static void traffic_record(BootTrafficCount *counts, const u8 *head, usize len,
     traffic_add(counts, dest, total);
 }
 
-bool net_owner_ready(const Space *space) {
+bool net_owner_ready(const Space *space, u32 cpu) {
     for (usize i = 0; i < NET_ENDPOINTS; i++)
-        if (endpoints[i].owner == space && endpoints[i].count) return true;
+        if (endpoints[i].owner == space && endpoints[i].cpu == cpu && endpoints[i].count) return true;
     return false;
 }
 
 static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool stop_on_delivery,
                     NetFrameTiming *timing) {
+    u32 receiver = space ? endpoint_cpu() : BOOT_THREAD_ANY;
 #ifndef GREENFIELD_DOCS_BENCH_TRACE
     (void)timing;
 #endif
     if (out) for (usize i = 0; i < NET_ENDPOINTS; i++) {
-        if (endpoints[i].owner != space || !endpoints[i].count) continue;
+        if (endpoints[i].owner != space || endpoints[i].cpu != receiver || !endpoints[i].count) continue;
         QueuedFrame *frame = net_queue_slot(i, endpoints[i].head++);
         endpoints[i].count--;
         const u8 *bytes = frame->bytes;
@@ -398,7 +419,8 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
                         endpoints[j].key == key) { bound = true; break; }
                 if (bound && endpoints[i].key != key) continue;
             }
-            if (owner == space && out && !direct && !copy_failed && (usize)n <= capacity) {
+            if (owner == space && endpoints[i].cpu == receiver && out && !direct && !copy_failed &&
+                (usize)n <= capacity) {
                 if (!copy_to_user(&space->vm, out, p, (usize)n)) {
                     copy_failed = true;
                     continue;
@@ -466,7 +488,7 @@ void net_interrupt_ack(void) {
 #else
     virtio_net_ack();
 #endif
-    net_irqs++;
+    __atomic_add_fetch(&net_irqs, 1, __ATOMIC_RELAXED);
 }
 
 void net_space_destroy(Space *space) {
@@ -575,6 +597,16 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (!current->net_opened || arg > (u32)-1) break;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
         return net_bind(current, (u32)arg, len);
+    case BOOT_NET_QUEUE:
+        if (len || !current->net_opened || !thread_pinned(current_cpu())) break;
+#ifdef EMU_RTL8153_NET
+        return BOOT_UNSUPPORTED;
+#else
+#ifdef UEFI_RTL8168_NET
+        if (rtl_selected) return BOOT_UNSUPPORTED;
+#endif
+        return virtio_net_pin(current, current_cpu()->id, arg);
+#endif
     case BOOT_NET_READ:
     case BOOT_NET_WRITE: {
         bool read = op == BOOT_NET_READ;
@@ -734,14 +766,14 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (arg == BOOT_NET_TIMER_ARMS) return (i64)net_timer_arms;
         if (arg == BOOT_NET_IRQ_WAITS) return (i64)net_irq_waits;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;
-        if (arg == BOOT_NET_IRQS) return (i64)(net_irqs + virtio_net_stat(BOOT_NET_IRQS));
+        if (arg == BOOT_NET_IRQS) return (i64)(load_relaxed(&net_irqs) + virtio_net_stat(BOOT_NET_IRQS));
         return (i64)NIC(stat, arg);
     case BOOT_NET_TRAFFIC:
         if (!current->may_net || len != sizeof traffic || arg % _Alignof(BootNetTraffic) ||
             !user_range(&current->vm, arg, len, true)) break;
         traffic.timer_waits = net_timer_arms;
         traffic.irq_waits = net_irq_waits;
-        traffic.interrupts = net_irqs + virtio_net_stat(BOOT_NET_IRQS);
+        traffic.interrupts = load_relaxed(&net_irqs) + virtio_net_stat(BOOT_NET_IRQS);
         traffic.endpoint_drops = endpoint_drops;
         if (!copy_to_user(&current->vm, arg, &traffic, sizeof traffic)) break;
         return 0;

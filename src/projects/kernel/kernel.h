@@ -44,9 +44,7 @@ static inline void boot_uefi_mark(BootUefiPhase phase) { (void)phase; }
 static inline void boot_uefi_add(BootUefiPhase phase, u64 started) { (void)phase; (void)started; }
 #endif
 
-static inline void interrupt_wait(void) {
-    __asm__ volatile("sti; hlt; cli" ::: "memory");
-}
+void interrupt_wait(void);
 
 extern u64 clock_scale;
 #ifdef __x86_64__

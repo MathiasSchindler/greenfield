@@ -6,6 +6,7 @@
 #include "drivers/rtl8168.h"
 #include "scheduler.h"
 #include "query.h"
+#include "thread.h"
 #if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
 #include "drivers/virtio_blk.h"
 #endif
@@ -44,6 +45,8 @@ extern void lapic_spurious_entry(void);
 extern void ap_work_entry(void);
 extern void dispatch_entry(void);
 extern void quantum_entry(void);
+extern void tlb_entry(void);
+extern void thread_entry(void);
 
 static _Alignas(PAGE) u64 lapic_pd[512], lapic_pt[512];
 static _Alignas(PAGE) u64 ioapic_pt[512];
@@ -72,6 +75,7 @@ static usize pci_count;
 static bool pci_scanned, pci_truncated;
 static u64 boot_tsc_start, uptime_scale;
 static bool log_lock;
+static bool big_kernel_lock;
 typedef struct KernelLogLine {
     u64 ticks;
     char text[BOOT_LOG_TEXT];
@@ -84,6 +88,7 @@ u32 ap_boot_cr3;
 usize ap_boot_stack;
 Cpu *ap_boot_cpu;
 extern _Noreturn void ap_resume(Cpu *cpu);
+extern _Noreturn void resume_user(SysFrame *frame);
 
 static bool qemu_platform(void) {
     out16(0x510, 0);
@@ -481,6 +486,8 @@ static void traps_init(Cpu *cpu) {
     cpu->idt[WORK_VECTOR] = interrupt_gate(ap_work_entry, 0);
     cpu->idt[DISPATCH_VECTOR] = interrupt_gate(dispatch_entry, 0);
     cpu->idt[QUANTUM_VECTOR] = interrupt_gate(quantum_entry, 0);
+    cpu->idt[TLB_VECTOR] = interrupt_gate(tlb_entry, 0);
+    cpu->idt[THREAD_VECTOR] = interrupt_gate(thread_entry, 0);
     cpu->idt[LAPIC_SPURIOUS] = interrupt_gate(lapic_spurious_entry, 0);
     struct __attribute__((packed)) { u16 limit; u64 base; } idtr = {
         .limit = sizeof cpu->idt - 1, .base = (u64)cpu->idt
@@ -843,6 +850,67 @@ static void lapic_send(u32 id, u32 command) {
     lapic_write(0x300, command);
 }
 
+Cpu *current_cpu(void) {
+    Cpu *cpu;
+    __asm__ volatile("mov %%gs:%c1,%0" : "=r"(cpu) : "i"(CPU_SELF));
+    return cpu;
+}
+
+static void tlb_local(Cpu *cpu) {
+    if (!load_acquire(&cpu->tlb_pending)) return;
+    u64 cr3;
+    __asm__ volatile("mov %%cr3,%0; mov %0,%%cr3" : "=r"(cr3) :: "memory");
+    store_release(&cpu->tlb_pending, 0);
+}
+
+void kernel_lock(Cpu *cpu) {
+    if (cpu->kernel_locked) panic("recursive kernel lock");
+    while (__atomic_test_and_set(&big_kernel_lock, __ATOMIC_ACQUIRE)) {
+        /* A CPU with IF clear must still acknowledge invalidations from the lock owner. */
+        tlb_local(cpu);
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    }
+    cpu->kernel_locked = true;
+}
+
+void kernel_unlock(Cpu *cpu) {
+    cpu->kernel_locked = false;
+    __atomic_clear(&big_kernel_lock, __ATOMIC_RELEASE);
+}
+
+void interrupt_wait(void) {
+    Cpu *cpu = current_cpu();
+    bool locked = cpu->kernel_locked;
+    if (locked) kernel_unlock(cpu);
+    __asm__ volatile("sti; hlt; cli" ::: "memory");
+    if (locked) kernel_lock(cpu);
+}
+
+static Cpu *cpu_at(u32 id) { return id ? &ap_cpus[id - 1] : &boot_cpu; }
+
+void thread_kick(u32 cpu_index) {
+    lapic_send(cpu_at(cpu_index)->apic_id, THREAD_VECTOR);
+}
+
+void tlb_shootdown(u32 cpus) {
+    if (!cpus) return;
+    Cpu *local = current_cpu();
+    for (u32 bits = cpus; bits; bits &= bits - 1) {
+        Cpu *target = cpu_at((u32)__builtin_ctz(bits));
+        store_release(&target->tlb_pending, 1);
+        if (target == local) tlb_local(local);
+        else lapic_send(target->apic_id, TLB_VECTOR);
+    }
+    u64 start = clock_ns();
+    for (u32 bits = cpus; bits; bits &= bits - 1) {
+        Cpu *target = cpu_at((u32)__builtin_ctz(bits));
+        while (load_acquire(&target->tlb_pending)) {
+            if (clock_ns() - start > 1000000000) panic("TLB shootdown acknowledgement timed out");
+            cpu_relax();
+        }
+    }
+}
+
 void irq_notify_boot_cpu(void) {
     u32 cpu;
     __asm__ volatile("mov %%gs:%c1,%0" : "=r"(cpu) : "i"(CPU_ID));
@@ -856,6 +924,7 @@ static void ap_wait_since(u64 start, u64 delay) {
 static void ap_delay(u64 delay) { ap_wait_since(ap_clock_ns(), delay); }
 
 _Noreturn void ap_idle(Cpu *cpu) {
+    kernel_lock(cpu);
     Dispatch *work = &cpu->dispatch;
     if (load_relaxed(&work->state) == DISPATCH_RUNNING) {
         store_release(&work->state, DISPATCH_DONE);
@@ -876,6 +945,11 @@ _Noreturn void ap_idle(Cpu *cpu) {
             cpu->result = cpu->input ^ ((u64)lapic_id() << 32);
             done = request;
             store_release(&cpu->completed, done);
+        }
+        SysFrame *next = thread_pick(cpu);
+        if (next) {
+            kernel_unlock(cpu);
+            resume_user(next);
         }
         interrupt_wait();
     }
@@ -1096,6 +1170,7 @@ _Noreturn void exit_secondary(Cpu *cpu, u32 status) {
     // Detach and flush locally before the parent is allowed to free these pages.
     leave_space(cpu);
     cpu->dispatch.status = status;
+    kernel_unlock(cpu);
     ap_resume(cpu);
 }
 
@@ -1122,14 +1197,26 @@ SysFrame *kernel_user_fault(const TrapFrame *frame, Cpu *cpu) {
     case 0: case 1: case 3: case 4: case 5: case 6: case 7:
     case 10: case 11: case 12: case 13: case 14: case 16: case 17:
     case 19: case 21:
-        if (cpu->current) return process_exit_status(cpu, BOOT_FAULT_BASE + vector);
+        if (cpu->current) {
+            kernel_lock(cpu);
+            SysFrame *next = cpu->thread ? thread_exit(cpu, BOOT_FAULT_BASE + vector) :
+                                         process_exit_status(cpu, BOOT_FAULT_BASE + vector);
+            kernel_unlock(cpu);
+            return next;
+        }
         break;
     }
     kernel_trap(frame);
 }
 
-SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
+static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     Space *current = cpu->current;
+    if (cpu->thread && current->thread_stopping) return thread_exit(cpu, 0);
+    if (!cpu->thread && current->thread_error) return process_exit_status(cpu, current->thread_error);
+    if (cpu->thread && !thread_allows_call(cpu, frame->rax)) {
+        frame->rax = (u64)BOOT_INVALID;
+        return frame;
+    }
     if (frame->rax == BOOT_SCHED_SAMPLE) return scheduler_sample(cpu, frame, arg, len);
     if (current->query_worker) {
         if (frame->rax == BOOT_QUERY_DONE && len <= BOOT_QUERY_OUTPUT_MAX &&
@@ -1140,7 +1227,9 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
             return frame;
         }
     }
-    if (!scheduler_allows_call(cpu, frame->rax)) {
+    if (frame->rax >= BOOT_THREAD_START && frame->rax <= BOOT_WAKE_ALL)
+        return thread_call(cpu, frame, arg, len);
+    if (!cpu->thread && !scheduler_allows_call(cpu, frame->rax)) {
         frame->rax = (u64)BOOT_INVALID;
         return frame;
     }
@@ -1218,6 +1307,7 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_NET_CONFIG:
     case BOOT_NET_SET_CONFIG:
     case BOOT_NET_BIND:
+    case BOOT_NET_QUEUE:
     case BOOT_NET_READ:
     case BOOT_NET_WRITE:
     case BOOT_NET_BATCH:
@@ -1424,6 +1514,13 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     return frame;
 }
 
+SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
+    kernel_lock(cpu);
+    SysFrame *next = call_locked(arg, len, frame, cpu);
+    kernel_unlock(cpu);
+    return next;
+}
+
 #if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
 static void emu_usb_test(void) {
     static _Alignas(PAGE) u64 pdpt[512], pd[512], pt[512];
@@ -1460,6 +1557,7 @@ static _Noreturn void kernel_start(void) {
     if (efi_booted) serial_text("kernel: initializing boot CPU and exceptions\n");
 #endif
     cpu_init(&boot_cpu);
+    vm_enable_page_caches();
     pci_map_init();
 #ifdef UEFI_TRAP_TEST
     /* UEFI leaves the page at 4 KiB unmapped once the kernel owns CR3. */
@@ -1496,6 +1594,7 @@ static _Noreturn void kernel_start(void) {
     vm_activate_kernel();
     boot_mark(BOOT_INIT_LOADED);
     serial_text("kernel: x86-64 booted\n");
+    kernel_lock(&boot_cpu);
     start_program(&boot_cpu, &boot_chain.spaces[0]);
 }
 

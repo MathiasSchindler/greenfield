@@ -4,7 +4,7 @@
 #include "gnd_style.h"
 
 #ifdef GREENFIELD_GUEST
-#include "ap.h"
+#include "kernel_boot.h"
 #include "tcp_greenfield.h"
 enum { CONNECTIONS = 6 };
 #else
@@ -33,7 +33,7 @@ typedef struct Client {
     bool close, expired, measured, cacheable;
 #ifdef GREENFIELD_GUEST
     Hits ap_hits;
-    u32 ticket, ap_status;
+    u32 ap_status, search_cpu;
     bool ap_done;
 #endif
     char input[MAX_REQUEST], output[HEAD_BYTES + RESPONSE_MAX];
@@ -52,7 +52,7 @@ typedef struct Server {
     bool accepting;
 #ifdef GREENFIELD_GUEST
     u32 ap_workers, ap_cpu_mask;
-    u64 ap_searches, ap_failures, ap_fallbacks, ap_parallel_batches, early_flushes;
+    u64 ap_searches, ap_parallel_batches, early_flushes;
 #endif
 } Server;
 typedef struct Batch { const Server *server; Client *items[TURN]; u32 count; } Batch;
@@ -276,8 +276,7 @@ static u32 response(const Server *s, Client *c, Writer *out, Arena *a, u32 *mime
         append(out, STR(",\"apWorkers\":")); number(out, s->ap_workers);
         append(out, STR(",\"apCpuMask\":")); number(out, s->ap_cpu_mask);
         append(out, STR(",\"apSearches\":")); number(out, s->ap_searches);
-        append(out, STR(",\"apFailures\":")); number(out, s->ap_failures);
-        append(out, STR(",\"apFallbacks\":")); number(out, s->ap_fallbacks);
+        append(out, STR(",\"apFailures\":0,\"apFallbacks\":0"));
         append(out, STR(",\"apParallelBatches\":")); number(out, s->ap_parallel_batches);
         append(out, STR(",\"earlyFlushes\":")); number(out, s->early_flushes);
         TcpMetrics tcp = tcp_metrics();
@@ -565,7 +564,7 @@ static void check_batch(const Server *s) {
 }
 #endif
 #else
-static void dispatch_search(Server *s, Client *c) {
+static void search(const Server *s, Client *c) {
     if (c->request_status != 200) return;
     Str target = c->target;
     usize split = until(target, '?');
@@ -574,55 +573,71 @@ static void dispatch_search(Server *s, Client *c) {
     Query query;
     char text[MAX_TERM_BYTES];
     if (!parse_query(drop(target, split + 1), &query, text)) return;
-    const Index *idx = &s->index;
-    GndApQuery work = {
-        .after = query.after, .docs = (u32)(idx->docs - idx->table),
-        .ids = (u32)(idx->ids - idx->table), .terms = (u32)(idx->terms - idx->table),
-        .strings = (u32)(idx->strings - idx->table), .strings_size = (u32)idx->strings_bytes,
-        .records = idx->count, .id_count = idx->id_count, .term_count = idx->term_count,
-        .posting_count = idx->posting_count, .limit = query.limit, .prefix = query.prefix,
-        .words = query.words,
-    };
-    if (!query.after && !query.prefix) (void)id_read(query.text, &work.id);
-    BootQuery request = {.operation = GND_AP_SEARCH, .length = idx->index_bytes};
-    memcpy(request.input, &work, sizeof work);
-    i64 ticket = boot_call(BOOT_QUERY_SUBMIT, (usize)&request, sizeof request);
-    if (ticket > 0) c->ticket = (u32)ticket;
-    else if (ticket == BOOT_NO_SPACE) s->ap_fallbacks++;
-    else {
-        warn("gnd: cannot dispatch AP search");
-        s->ap_failures++;
-        c->ap_done = true;
-        c->ap_status = 503;
-    }
+    u64 started = c->timing.ready ? time_ns() : 0;
+    c->ap_status = result_status(index_search(&s->index, &query, &c->ap_hits));
+    if (started) c->timing.search = time_ns() - started;
+    c->search_cpu = (u32)boot_call(BOOT_CPU_ID, 0, 0);
+    c->ap_done = true;
 }
 
-static void collect_search(Server *s, Client *c) {
-    BootQueryResult reply;
-    bool ok = !boot_call(BOOT_QUERY_WAIT, c->ticket, 0) &&
-        !boot_call(BOOT_QUERY_COLLECT, (usize)&reply, c->ticket) &&
-        !reply.status && reply.size == sizeof(GndApResult) && reply.cpu && reply.cpu <= 3;
-    c->ap_done = true;
-    c->ticket = 0;
-    if (ok) {
-        GndApResult result;
-        memcpy(&result, reply.output, sizeof result);
-        ok = (result.status == GND_OK || result.status == GND_BROAD || result.status == GND_CORRUPT) &&
-            result.hits.count <= MAX_HITS && result.hits.next <= s->index.count;
-        for (u32 i = 0; ok && i < result.hits.count; i++)
-            ok = result.hits.rows[i] < s->index.count &&
-                (!i || result.hits.rows[i - 1] < result.hits.rows[i]);
-        if (ok) {
-            c->ap_hits = result.hits;
-            c->ap_status = result_status(result.status);
-            s->ap_searches++;
-            s->ap_cpu_mask |= 1u << reply.cpu;
-            return;
-        }
+static bool search_batch(void *arg, usize begin, usize end, Ctx *ctx) {
+    (void)ctx;
+    Batch *batch = arg;
+    for (usize i = begin; i < end; i++) search(batch->server, batch->items[i]);
+    return true;
+}
+
+typedef struct SearchBenchmark {
+    const Index *index;
+    Query queries[8];
+    _Alignas(CACHE_LINE) u64 sums[BOOT_MAX_CPUS];
+    u32 cpus;
+} SearchBenchmark;
+
+static bool search_benchmark_work(void *arg, usize begin, usize end, Ctx *ctx) {
+    SearchBenchmark *bench = arg;
+    u64 sum = 0;
+    for (usize i = begin; i < end; i++) {
+        Query q = bench->queries[i % 8];
+        q.after = i * 7013 % bench->index->count;
+        Hits hits;
+        u32 status = index_search(bench->index, &q, &hits);
+        if (status != GND_OK && status != GND_BROAD) return false;
+        sum += status + 1 + hits.next;
+        for (u32 j = 0; j < hits.count; j++) sum += hits.rows[j];
     }
-    warn("gnd: AP search failed");
-    s->ap_failures++;
-    c->ap_status = 503;
+    fetch_add(&bench->sums[ctx->worker], sum);
+    __atomic_fetch_or(&bench->cpus, 1u << boot_call(BOOT_CPU_ID, 0, 0), __ATOMIC_RELAXED);
+    return true;
+}
+
+static void search_benchmark(Server *s) {
+    static const char *const terms[] = {
+        "q=universit&prefix=1&limit=50", "q=histor&prefix=1&limit=50",
+        "q=biblioth&prefix=1&limit=50", "q=german&prefix=1&limit=50",
+        "q=berlin+geschicht&prefix=1&limit=50", "q=deutsch+histor&prefix=1&limit=50",
+        "q=kunst+universit&prefix=1&limit=50", "q=frankfurt+biblioth&prefix=1&limit=50",
+    };
+    SearchBenchmark bench = {.index = &s->index};
+    char text[8][MAX_TERM_BYTES];
+    for (u32 i = 0; i < 8; i++) {
+        usize length = 0;
+        while (terms[i][length]) length++;
+        if (!parse_query((Str){terms[i], length}, &bench.queries[i], text[i]))
+            die("gnd: invalid benchmark query");
+    }
+    u64 start = time_ns();
+    bool ok = s->ap_workers ? par_for(s->ctx, 8192, 8, search_benchmark_work, &bench) :
+                               search_benchmark_work(&bench, 0, 8192, s->ctx);
+    u64 elapsed = time_ns() - start;
+    if (!ok) die("gnd: search benchmark failed");
+    u64 sum = 0;
+    for (u32 i = 0; i < BOOT_MAX_CPUS; i++) sum += bench.sums[i];
+    Out out = {0};
+    out_text(&out, "gnd-search-bench: ns="); out_u64(&out, elapsed);
+    out_text(&out, " checksum="); out_u64(&out, sum);
+    out_text(&out, " cpu_mask="); out_u64(&out, bench.cpus);
+    out_char(&out, '\n'); out_flush(&out, 1);
 }
 
 #endif
@@ -682,20 +697,28 @@ static void flush_responses(Server *s) {
 static void guest_work(Server *s, Batch *batch, bool sending) {
     const u64 slice = 50000;
     if (sending) flush_responses(s);
-    u32 submitted = 0;
-    if (s->ap_workers) for (u32 i = 0; i < batch->count; i++) {
-        Client *c = batch->items[i];
-        c->ap_done = false;
-        dispatch_search(s, c);
-        submitted += c->ticket != 0;
+    u64 search_start[TURN] = {0};
+    for (u32 i = 0; i < batch->count; i++) batch->items[i]->ap_done = false;
+    if (s->ap_workers && batch->count > 1) {
+        if (!par_for(s->ctx, batch->count, 1, search_batch, batch)) die("gnd: search batch failed");
+        u32 searches = 0, workers = 0;
+        for (u32 i = 0; i < batch->count; i++) {
+            const Client *c = batch->items[i];
+            if (!c->ap_done) continue;
+            search_start[i] = c->timing.search;
+            searches++;
+            workers |= 1u << c->search_cpu;
+        }
+        s->ap_searches += searches;
+        s->ap_cpu_mask |= workers & ~1u;
+        if (workers & (workers - 1)) s->ap_parallel_batches++;
     }
-    if (submitted > 1) s->ap_parallel_batches++;
     u64 next_flush = batch->count > 1 ? time_ns() + slice : 0;
     sending = false;
     for (u32 i = 0; i < batch->count; i++) {
         Client *c = batch->items[i];
-        if (c->ticket) continue;
         build(s, c, s->ctx);
+        c->timing.build += search_start[i];
         deliver(s, c);
         sending = true;
         if (i + 1 < batch->count && time_ns() >= next_flush) {
@@ -703,14 +726,6 @@ static void guest_work(Server *s, Batch *batch, bool sending) {
             next_flush = time_ns() + slice;
             sending = false;
         }
-    }
-    for (u32 i = 0; i < batch->count; i++) if (batch->items[i]->ticket) {
-        if (sending) flush_responses(s);
-        Client *c = batch->items[i];
-        collect_search(s, c);
-        build(s, c, s->ctx);
-        deliver(s, c);
-        sending = true;
     }
 }
 #endif
@@ -806,12 +821,13 @@ static u64 pump(Server *s) {
 int tool_main(Ctx *ctx, int argc, char **argv) {
     bool ram = false, cache = true;
 #ifdef GREENFIELD_GUEST
-    bool ap = false;
+    bool ap = false, bench_search = false;
     for (int i = 3; i < argc; i++) {
         if (!ram && text_equal(argv[i], "--ram")) ram = true;
         else if (!ap && text_equal(argv[i], "--ap")) ap = true;
+        else if (!bench_search && text_equal(argv[i], "--bench-search")) bench_search = true;
         else if (cache && text_equal(argv[i], "--no-cache")) cache = false;
-        else die("usage: gnd PORT [--ram] [--ap] [--no-cache]");
+        else die("usage: gnd PORT [--ram] [--ap] [--no-cache] [--bench-search]");
     }
 #else
     if (argc == 4 && text_equal(argv[3], "--no-cache")) cache = false;
@@ -840,12 +856,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     index_open(&s->index, argv[1], ram);
 #ifdef GREENFIELD_GUEST
     if (ap) {
-        usize length;
-        if (!round_size(s->index.index_bytes, VM_GRANULE, &length)) die("gnd: invalid AP index span");
-        i64 workers = boot_call(BOOT_QUERY_OPEN, (usize)s->index.table, length);
-        if (workers < 1) die("gnd: AP mode requires an available secondary CPU");
-        s->ap_workers = (u32)workers;
+        executor_start();
+        if (executor_width() < 2) die("gnd: AP mode requires an available secondary CPU");
+        s->ap_workers = executor_width() - 1;
     }
+    if (bench_search) { search_benchmark(s); return 0; }
 #else
     (void)executor_requested_width();
 #ifdef GND_CONFORMANCE

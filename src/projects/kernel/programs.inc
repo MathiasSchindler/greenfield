@@ -9,8 +9,7 @@ PROGRAM(reboot,     tool,    IMAGE_NO_ARGS | IMAGE_SHUTDOWN, "reboot (request a 
 PROGRAM(sshd,       special, IMAGE_NET | IMAGE_SSH_SERVER, "sshd [PORT] (key-only remote diagnostic shell, default port 2222)")
 #endif
 #ifdef GREENFIELD_GND
-PROGRAM(gnd,        special, IMAGE_NET | IMAGE_BLOCK | IMAGE_BACKGROUND | IMAGE_QUERY_OWNER, "gnd [PORT [--ram] [--ap] [--no-cache]] [&]")
-PROGRAM(gndworker,  special, IMAGE_QUERY_WORKER, "")
+PROGRAM(gnd,        special, IMAGE_NET | IMAGE_BLOCK | IMAGE_BACKGROUND, "gnd [PORT [--ram] [--ap] [--no-cache] [--bench-search]] [&]")
 #else
 #ifdef GREENFIELD_DOCS_TLS
 PROGRAM(docs,       special, IMAGE_NET | IMAGE_BACKGROUND | IMAGE_BLOCK, "docs [PORT] [--tls] [&] (serve the built-in documentation)")
@@ -46,6 +45,11 @@ PROGRAM(netinfo,    tool,    IMAGE_NET | IMAGE_REMOTE, "netinfo (show network dr
 PROGRAM(nettraffic, net,     IMAGE_NET | IMAGE_BACKGROUND, "nettraffic [SECONDS (1..60)] [&] (count Ethernet traffic by direction and type)")
 PROGRAM(netbench,   net,     IMAGE_NET | IMAGE_BACKGROUND, "netbench HOST [COUNT [ICMP_BYTES]] [&] (measure ICMP round trips and loss)")
 PROGRAM(memprobe,   special, 0, "memprobe (check high-memory availability)")
+#ifdef GREENFIELD_SMP_TEST
+PROGRAM(bench_parallel, special, 0, "bench_parallel [--quick]")
+PROGRAM(bench_stream, special, 0, "bench_stream [--quick]")
+PROGRAM(smpprobe, special, 0, "smpprobe [fault|guard]")
+#endif
 #ifndef GREENFIELD_GND
 PROGRAM(queryprobe, special, IMAGE_QUERY_OWNER, "queryprobe (exercise query workers)")
 PROGRAM(queryworker,special, IMAGE_QUERY_WORKER, "")

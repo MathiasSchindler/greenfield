@@ -11,7 +11,8 @@ const memory = withMemory.indexOf("-m");
 const smp = withMemory.indexOf("-smp");
 const machine = withMemory.indexOf("-machine");
 assert(memory >= 0 && smp >= 0 && machine >= 0);
-withMemory[memory + 1] = "5G";
+const large = process.env.KERNEL_MEMORY_ABOVE_16G === "1";
+withMemory[memory + 1] = large ? "17G" : "5G";
 withMemory[smp + 1] = "4,sockets=1,cores=4,threads=1";
 withMemory[machine + 1] += ",max-ram-below-4g=256M";
 
@@ -59,6 +60,7 @@ try {
     assert.equal(memory.length, 2);
     const [[total, free, used, high, initialPeak], after] = memory;
     assert(high > 4 * 1024 * 1024 && high <= total && total === free + used);
+    if (large) assert(total > 16 * 1024 * 1024, "physical memory is still capped at 16 GiB");
     assert.deepEqual(after.slice(0, 4), memory[0].slice(0, 4));
     assert(after[4] >= used + 1024 * 1024 && after[4] > initialPeak && after[4] <= total);
     console.log("PASS: GiB-scale memory above 4 GiB, user fault isolation, AP query recovery, and owner teardown");

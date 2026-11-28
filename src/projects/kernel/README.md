@@ -674,15 +674,18 @@ operation with this profile still need verification on the Lenovo.
 The Multiboot path starts in 32-bit protected mode and temporarily maps
 the first 4 MiB to switch to long mode; the UEFI loader hands off in long
 mode. Both paths use the firmware memory map to populate the allocator
-from usable physical addresses below 16 GiB. Memory above 64 MiB uses
+from usable physical addresses below 64 GiB. Memory above 64 MiB uses
 a supervisor-only direct map; holes in the firmware map are not mapped
 as RAM. Multiboot allocates after the loaded image;
 UEFI uses conventional-memory descriptors starting at or above 2 MiB.
 The final supervisor map uses 2 MiB pages for fully usable, aligned RAM and 4 KiB
-pages elsewhere. The allocator zeroes pages on allocation and reclaims
-them on exit. Each program can reserve ranges in an 8 GiB user VM window,
-then commit, decommit, or release them in 64 KiB units. Reserved space does
-not require physical backing until commit. The smoke probe
+pages elsewhere. A locked pool supplies per-CPU caches of 4 KiB pages.
+Allocation zeroes pages before publishing them. Each program can reserve
+ranges in a 28 GiB user heap window and commit, decommit, or release them
+in 64 KiB units. Aligned commits use 2 MiB pages when contiguous physical
+memory is available; partial unmaps and protection changes split them
+into 4 KiB mappings as needed. Reserved space does not require physical
+backing until commit. The smoke probe
 commits 32 MiB, checks that recommitted memory is zero, and releases it.
 
 The first ring-3 program, [init](../../system/init/init.c), launches the
@@ -1218,7 +1221,8 @@ descriptor and its interrupt. It exposes bounded 64-bit offset reads only to
 the GND program. DMA targets belong to the kernel; failed transfers stop
 the driver and leave those buffers reserved. This is a QEMU path, not
 an NVMe or physical SSD driver. The optional `gnd PORT --ap` mode uses
-isolated workers for index search only; the boot CPU handles HTTP, disk
+native shared-address-space executor threads for batched index searches;
+the boot CPU handles HTTP, disk
 I/O, and response rendering. The compact GND snapshot also supports
 `gnd PORT --ram`, which loads all record bodies before listening and
 serves without request-time block I/O.
@@ -1256,6 +1260,28 @@ halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
 per core when CPUID describes the topology, and online hardware APIC IDs.
 The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
 
+Native workers share their process's page tables and have independent
+512 KiB stacks with unmapped guard space. `BOOT_THREAD_START` accepts a
+specific logical CPU or lets the kernel choose. Per-CPU FIFO queues, LAPIC
+quanta, and IPIs schedule these workers. `BOOT_WAIT32`, `BOOT_WAKE_ONE`,
+and `BOOT_WAKE_ALL` use a futex table keyed by address space and address.
+Exit detaches every worker before freeing its pages. Active CPUs reload CR3
+on shootdown and acknowledge before decommitted pages can be reused.
+Kernel operations still use a coarse lock; userspace runs concurrently.
+
+An application with network access can claim an available modern virtio
+RX/TX pair with `BOOT_NET_QUEUE` from a pinned thread. The queue's MSI-X
+vectors move to that CPU, its TX submissions select that pair, and frames
+for endpoints it binds are delivered to that event loop. This does not
+program hardware RSS or add an NVMe driver. Existing Docs, GND and shell
+network handling remains on the boot CPU unless an application opts in.
+
+`make kernel-smp-check KERNEL_TIMEOUT=60` runs the guest `bench_parallel`
+and `bench_stream` binaries, a faulting worker, and the shared VM/TLB stress
+probe on one and four vCPUs. `KERNEL_MEMORY_ABOVE_16G=1 make
+kernel-memory-check` checks the larger physical limit with 17 GiB of guest
+RAM.
+
 The PIT is used only to calibrate the TSC at boot. Each CPU uses a TSC-deadline
 timer when available, otherwise calibrates its local APIC one-shot timer against
 the TSC. Runtime idle deadlines, scheduling quanta, and AP query watchdogs share
@@ -1274,10 +1300,10 @@ and exposes SMEP, SMAP, and UMIP.
 the boot CPU waits without servicing jobs. This gives the command exclusive
 access to the allocator, console, and RAM files. If a local background job is
 live or no AP is idle, the foreground command runs on the boot CPU instead.
-Compute-only AP jobs and query workers can still run concurrently; background
+Compute-only AP jobs and native threads can run concurrently; background
 network jobs cannot access RAM files.
 `probe` prints a Greenfield logical CPU ID, not a hardware APIC ID. Running it
-repeatedly shows the placement. Init, the shell, networking (including Docs), and
+repeatedly shows the placement. Init, the shell, the default network loops, and
 shutdown stay on the boot CPU. The catalog's `IMAGE_AP` flag opts a command
 into secondary placement. With one CPU, all commands run locally.
 
@@ -1288,7 +1314,8 @@ oldest; `wait ID` collects a particular job. Completed jobs release
 their address spaces but keep a record until collected. `cpuburn` takes
 milliseconds on the guest TSC (up to 5000) and exits with `10 + CPU ID`.
 
-The boot CPU takes runnable tasks from a FIFO queue. A one-shot local
+The shell still uses a boot-CPU FIFO for foreground commands and local
+background jobs. A one-shot local
 timer rotates runnable userspace tasks and checks blocked tasks while
 another task is running. Console, network, and job waits block only
 the caller. When no task is runnable, the kernel waits for an interrupt

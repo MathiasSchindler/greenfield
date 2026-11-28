@@ -61,16 +61,18 @@ Make MSI-X the single interrupt architecture for both bare metal and QEMU develo
 
 Move from asymmetric multiprocessing (BSP does all I/O and allocation; APs run stateless batch jobs) to true symmetric multiprocessing implementing [threading.md](./threading.md) Layer 0.
 
-- [ ] **Make the physical page allocator SMP-safe and remove tight memory ceilings.** Redesign [vm.c](../src/projects/kernel/vm.c) with per-CPU page caches (`VM_GRANULE` / 4 KiB) backed by a spinlocked global pool, eliminating both the single-CPU assumption and full-bitmap linear scans. Raise `PHYS_LIMIT` above 16 GiB and `USER_HEAP_LIMIT` above 8 GiB, and support 2 MiB huge pages for large aligned arena/snapshot commits.
-- [ ] **Implement cross-core TLB shootdowns.** Track which CPUs currently hold a `VmSpace` active in `CR3`. On `vm_decommit`, `vm_release`, `vm_seal`, and address-space teardown, send TLB-invalidation IPIs and wait for acknowledgement from all affected CPUs before returning physical pages to the allocator.
-- [ ] **Implement [threading.md](./threading.md) Layer 0 in the kernel ABI.**
+- [x] **Make the physical page allocator SMP-safe and remove tight memory ceilings.** [The VM allocator](../src/projects/kernel/vm.c) uses per-CPU 4 KiB caches backed by a locked free-run pool. Physical memory is capped at 64 GiB; the user heap window is 28 GiB. Aligned commits can use 2 MiB pages.
+- [x] **Implement cross-core TLB shootdowns.** Track active `VmSpace` roots, wait for TLB acknowledgements before reusing unmapped pages, and detach all CPUs before destroying an address space.
+- [x] **Implement [threading.md](./threading.md) Layer 0 in the kernel ABI.**
   - `BOOT_THREAD_START`: spawn a kernel-scheduled thread inside the caller's `VmSpace` with a fresh stack and unmapped guard granule (no TLS register required; per-thread state lives in `Ctx *`).
   - `BOOT_WAIT32`, `BOOT_WAKE_ONE`, `BOOT_WAKE_ALL`: atomic address wait/wake (futex table keyed by `(VmSpace, address)`), obeying the spurious-wakeup semantics in [threading.md](./threading.md#wait-and-wake).
-- [ ] **Implement per-CPU runqueues and symmetric scheduling.** Replace the single BSP `tasks[]` queue in [scheduler.c](../src/projects/kernel/scheduler.c) with per-CPU runqueues, per-CPU LAPIC timer preemption, and clean idle sleep/IPI wakeup across all online cores. Allow any core to service syscalls safely.
-- [ ] **Run the shared `src/shared` executor natively on Greenfield.** Connect [os_greenfield.c](../src/system/greenfield/os_greenfield.c) to `BOOT_THREAD_START` / `BOOT_WAIT32` / `BOOT_WAKE_*` so `par_for` and `par_stream` execute symmetrically across cores. Retire or replace the BSP-only `query.c` / 3-worker RPC workaround once `gnd` runs real shared-memory worker threads.
-- [ ] **Support shared-nothing per-core I/O pinning.** Allow a server to pin one thread per CPU core to match 1:1 with MSI-X NIC/NVMe queues (one event loop + local arenas per core, sharing immutable datasets read-only).
+- [x] **Implement per-CPU runqueues and symmetric scheduling.** [Native threads](../src/projects/kernel/thread.c) use per-CPU queues, LAPIC preemption and IPI wakeups. The shell's legacy process/job interface retains its boot-CPU queue; shared kernel operations are serialized by a coarse lock.
+- [x] **Run the shared executor natively on Greenfield.** [The guest runtime](../src/system/greenfield/os_greenfield.c) runs `par_for` and `par_stream` across CPUs. GND no longer uses the AP RPC path; that path remains in the legacy query test fixture.
+- [x] **Support shared-nothing per-core I/O pinning.** A pinned thread can claim and steer a modern virtio-net MSI-X queue pair and own receive endpoints on its CPU. NVMe and hardware RSS are not implemented here.
 
 **Done when:** `bench_parallel`, `bench_stream`, and multi-threaded `vm_commit`/`vm_decommit` stress tests pass on 4+ CPUs with zero page leaks and zero TLB-shootdown races, and multi-core `gnd` search scales *up* with core count instead of regressing behind single-core boot-CPU execution.
+
+**Verification:** QEMU passed the executor and VM stress checks on one and four vCPUs, a 17 GiB memory check, and HTTP from a pinned virtio thread. The full-snapshot search-only benchmark produced identical checksums and completed faster on four vCPUs. The mixed HTTP workload did not improve; response rendering and block I/O are still serial.
 
 ---
 

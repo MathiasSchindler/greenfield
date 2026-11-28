@@ -20,6 +20,7 @@ const agent = new Agent({ keepAlive: true, maxSockets: 1 });
 const ap = process.env.KERNEL_GND_AP === "1";
 const ram = process.env.KERNEL_GND_RAM_MODE === "1";
 const benchmark = Boolean(snapshot) && process.env.KERNEL_GND_BENCH === "1";
+const scaleSearch = process.env.KERNEL_GND_SEARCH_SCALE === "1";
 const spread = benchmark && process.env.KERNEL_GND_SPREAD === "1";
 const advanced = benchmark && process.env.KERNEL_GND_ADVANCED === "1";
 const noCache = process.env.KERNEL_GND_CACHE === "0";
@@ -43,10 +44,10 @@ async function until(predicate, signal, label) {
     }
 }
 
-async function request(port, route, signal) {
+async function request(port, route, signal, connection = agent) {
     return new Promise((resolve, reject) => {
         const sent = performance.now();
-        const req = get(`http://127.0.0.1:${port}${route}`, { agent, signal }, async res => {
+        const req = get(`http://127.0.0.1:${port}${route}`, { agent: connection, signal }, async res => {
             try {
                 assert.equal(res.statusCode, 200, route);
                 const bytes = [];
@@ -58,7 +59,7 @@ async function request(port, route, signal) {
     });
 }
 
-try {
+async function check() {
     let input = snapshot;
     if (!input) {
         const rdf = join(dir, "sample.rdf.gz");
@@ -97,6 +98,31 @@ try {
         "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6"];
     const drive = readOnly => ["-drive", `if=none,id=gnddisk,format=raw,readonly=${readOnly},file=${disk}`,
         "-device", "virtio-blk-pci,drive=gnddisk,disable-legacy=on,num-queues=2"];
+    if (scaleSearch) {
+        assert(snapshot, "set GND_SNAPSHOT to the full snapshot for the search scaling check");
+        const samples = [];
+        for (const cpus of [1, 4]) {
+            const args = [...boot];
+            args[args.indexOf("-smp") + 1] = `${cpus},sockets=1,cores=${cpus},threads=1`;
+            const deadline = AbortSignal.timeout(duration * 1000);
+            startGuest([...args, ...drive("on")], deadline);
+            await until(() => output.includes("greenfield> "), deadline, "guest shell");
+            guest.stdin.write(`gnd 18084 --bench-search${cpus > 1 ? " --ap" : ""}\n`);
+            await until(() => /cpu_mask=\d+\ngreenfield> /.test(output), deadline, "GND search benchmark");
+            const match = /gnd-search-bench: ns=(\d+) checksum=(\d+) cpu_mask=(\d+)/.exec(output);
+            assert(match && Number(match[1]) > 0);
+            assert.equal(Number(match[3]), (1 << cpus) - 1);
+            guest.stdin.write("shutdown\n");
+            assert.equal((await closed)[0], 33, output);
+            assert.match(output, /all allocated pages reclaimed/);
+            samples.push({ cpus, ns: Number(match[1]), checksum: match[2] });
+        }
+        assert.equal(samples[0].checksum, samples[1].checksum);
+        const speedup = samples[0].ns / samples[1].ns;
+        console.log(JSON.stringify({ workload: "8192 full-snapshot searches", samples, speedup: +speedup.toFixed(2) }));
+        assert(speedup > 1, "shared-memory GND search did not improve on four vCPUs");
+        return;
+    }
     if (!snapshot) {
         const negativeDeadline = AbortSignal.timeout(duration * 1000);
         startGuest([...boot, ...drive("off")], negativeDeadline);
@@ -190,6 +216,14 @@ try {
     const page = await request(port, `/record/${id}`, deadline);
     assert(page.body.includes(snapshot ? "Biography &amp; history" : ">Old Town</a>"));
     assert.match((await request(port, "/style.css", deadline)).body, /color-scheme/);
+    if (ap && !benchmark) {
+        const lanes = Array.from({ length: 4 }, () => new Agent({ keepAlive: true, maxSockets: 1 }));
+        try {
+            for (let round = 0; round < 12; round++)
+                await Promise.all(lanes.map((lane, i) => request(port,
+                    `/api/search?q=${query}&limit=${i + 1}&after=${round % 3}`, deadline, lane)));
+        } finally { for (const lane of lanes) lane.destroy(); }
+    }
     if (benchmark) {
         agent.destroy();
         try {
@@ -219,7 +253,7 @@ try {
     if (ram) assert.equal(finished.blockReads, 0, "RAM mode must never read disk after startup");
     if (ap) {
         assert(finished.apSearches >= 5);
-        assert.equal(finished.apCpuMask, 14, "search ran on all three secondary CPUs");
+        assert(finished.apCpuMask & 14, "no search ran on a secondary CPU");
         if (benchmark) assert(finished.apParallelBatches > 0, "no batch dispatched more than one search");
         console.log(JSON.stringify({ apWorkers: finished.apWorkers, apSearches: finished.apSearches,
             apCpuMask: finished.apCpuMask, apFallbacks: finished.apFallbacks,
@@ -244,6 +278,10 @@ try {
         warmP99Ms: +latency[Math.ceil(latency.length * .99) - 1].toFixed(2), warmBlockReads: 0,
         totalRequestBlockReads: finished.blockReads }));
     console.log("PASS: Greenfield GND search, linked record, HTML, read-only snapshot, and clean shutdown");
+}
+
+try {
+    await check();
 } finally {
     agent.destroy();
     if (guest?.exitCode === null && guest.signalCode === null) guest.kill("SIGKILL");

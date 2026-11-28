@@ -4,9 +4,9 @@
 #include "elf.h"
 #include "kernel_boot.h"
 
-enum { PHYS_LOW_LIMIT = 64 * 1024 * 1024, VM_REGIONS = 8 };
+enum { PHYS_LOW_LIMIT = 64 * 1024 * 1024, VM_REGIONS = 96 };
 enum { AP_STACK_SIZE = 16 * 1024 };
-#define PHYS_LIMIT (16ull << 30)
+#define PHYS_LIMIT (64ull << 30)
 #define PTE_PRESENT (1ull << 0)
 #define PTE_WRITE (1ull << 1)
 #define PTE_UNCACHED ((1ull << 3) | (1ull << 4))
@@ -23,10 +23,13 @@ typedef struct VmSpace {
     usize user_pages, shared_size;
     Region region[VM_REGIONS];
     Region sealed;
+    u32 active_cpus;
 } VmSpace;
 
+struct Cpu;
 void pages_init(u32 info);
 void paging_init(void);
+void vm_enable_page_caches(void);
 bool vm_ap_stack(u32 slot, usize *syscall, usize *trap);
 void check_page_reuse(void);
 bool vm_all_pages_reclaimed(void);
@@ -54,10 +57,14 @@ u64 *page_try_alloc(void);
 u64 *vm_permanent_page(void);
 void page_free(u64 *page);
 void vm_activate(const VmSpace *s);
+void vm_switch_space(struct Cpu *cpu, VmSpace *space);
 i64 vm_load(VmSpace *s, const u8 *image, const u8 *end, usize *entry);
 void vm_destroy(VmSpace *s);
 void *vm_alloc_args(VmSpace *s);
 bool user_range(const VmSpace *s, usize start, usize len, bool write);
+bool user_read32(const VmSpace *s, usize src, u32 *out);
+bool vm_user_entry(const VmSpace *s, usize ip);
+usize vm_thread_stack(VmSpace *s, u32 slot);
 #ifdef UEFI_RTL8168_TX_SG
 bool user_image_readonly(const VmSpace *s, usize start, usize len);
 #endif

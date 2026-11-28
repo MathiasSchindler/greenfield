@@ -127,6 +127,7 @@ bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u
     if (!size || (size & (size - 1)) || size > virtio_queue_max(vp, index) ||
         read16(vp, QUEUE_ENABLE)) return false;
     usize offset = (usize)read16(vp, QUEUE_NOTIFY) * vp->notify_multiplier;
+    queue->vector_index = vp->allocated;
     if (offset % 2 || offset > vp->notify_length - 2 || !vector(vp, QUEUE_VECTOR, cpu, &queue->interrupts))
         return false;
     queue->notify = (volatile u16 *)(vp->notify + offset);
@@ -140,6 +141,24 @@ bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u
 }
 
 bool virtio_config_irq(VirtioPci *vp, u64 *count) { return vector(vp, CONFIG_VECTOR, 0, count); }
+
+bool virtio_queue_affinity(VirtioPci *vp, VirtioQueue *rx, VirtioQueue *tx, u32 cpu) {
+    if (rx->vector_index >= vp->allocated || tx->vector_index >= vp->allocated) return false;
+    IrqRoute new_rx = {0}, new_tx = {0};
+    if (!irq_allocate(cpu, complete, &rx->interrupts, &new_rx)) return false;
+    if (!irq_allocate(cpu, complete, &tx->interrupts, &new_tx)) {
+        irq_release(&new_rx);
+        return false;
+    }
+    if (!pci_msix_route(&vp->msix, rx->vector_index, &new_rx) ||
+        !pci_msix_route(&vp->msix, tx->vector_index, &new_tx))
+        panic("virtio: established queue vector missing");
+    irq_release(&vp->route[rx->vector_index]);
+    irq_release(&vp->route[tx->vector_index]);
+    vp->route[rx->vector_index] = new_rx;
+    vp->route[tx->vector_index] = new_tx;
+    return true;
+}
 
 bool virtio_ready(const VirtioPci *vp) {
     if (!pci_msix_enable(&vp->dev, &vp->msix)) return false;

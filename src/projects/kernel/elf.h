@@ -12,7 +12,10 @@ enum {
 };
 
 #define USER_HEAP (4ull << 30)
-#define USER_HEAP_LIMIT (12ull << 30)
+#define USER_HEAP_LIMIT (32ull << 30)
+#define USER_THREAD_BASE USER_HEAP_LIMIT
+enum { USER_THREAD_SLOTS = 16, USER_THREAD_STACK = 512 * KiB, USER_THREAD_STRIDE = LARGE_PAGE };
+#define USER_THREAD_END (USER_THREAD_BASE + (u64)USER_THREAD_SLOTS * USER_THREAD_STRIDE)
 
 typedef struct ElfLoad {
     usize addr, off, filesz, memsz;

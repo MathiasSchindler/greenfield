@@ -1,4 +1,5 @@
 #include "vm.h"
+#include "cpu.h"
 #include "pci.h"
 #include "cpu_offsets.h"
 #include "kernel.h"
@@ -39,6 +40,25 @@ static HighRange high_ranges[
 ];
 static usize high_count;
 static bool trampoline_usable;
+typedef struct FreeRun {
+    struct FreeRun *next;
+    usize pages;
+} FreeRun;
+enum { CACHE_PAGES = 16, CACHE_REFILL = 8, HUGE_PAGES = LARGE_PAGE / PAGE };
+typedef struct PageCache {
+    _Alignas(CACHE_LINE) u64 *pages[CACHE_PAGES];
+    bool lock;
+    u32 count;
+} PageCache;
+static PageCache caches[BOOT_MAX_CPUS];
+static FreeRun *runs, *recycled;
+static bool pool_online, caches_online, pool_lock;
+
+static void acquire(bool *lock) {
+    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) cpu_relax();
+}
+
+static void release(bool *lock) { __atomic_clear(lock, __ATOMIC_RELEASE); }
 
 static u64 physical(const void *p) {
     usize addr = (usize)p;
@@ -50,16 +70,20 @@ static u64 *mapped_page(usize addr) {
 }
 
 static u8 state(usize i) {
-    if (i < LOW_PAGES) return low_state[i];
+    if (i < LOW_PAGES) return load_relaxed(&low_state[i]);
     const u8 *p = high_state[i / CHUNK_PAGES];
-    return p ? (u8)((p[(i % CHUNK_PAGES) / 4] >> ((i % 4) * 2)) & 3) : PAGE_UNAVAILABLE;
+    return p ? (u8)((load_relaxed(&p[(i % CHUNK_PAGES) / 4]) >> ((i % 4) * 2)) & 3) : PAGE_UNAVAILABLE;
 }
 
 static void set_state(usize i, u8 value) {
-    if (i < LOW_PAGES) { low_state[i] = value; return; }
+    if (i < LOW_PAGES) { __atomic_store_n(&low_state[i], value, __ATOMIC_RELAXED); return; }
     u8 *p = &high_state[i / CHUNK_PAGES][(i % CHUNK_PAGES) / 4];
     u32 shift = (u32)((i % 4) * 2);
-    *p = (u8)((*p & ~(3u << shift)) | ((u32)value << shift));
+    u8 old = load_relaxed(p);
+    do {
+        u8 updated = (u8)((old & ~(3u << shift)) | ((u32)value << shift));
+        if (__atomic_compare_exchange_n(p, &old, updated, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    } while (true);
 }
 
 static void mark_range(usize start, usize end, bool usable, usize first) {
@@ -119,7 +143,19 @@ void pages_init(u32 info) {
     }
 }
 
-u64 *page_try_alloc(void) {
+static void clear_pages(u64 *page, usize count) {
+    usize words = count * PAGE / sizeof *page;
+    __asm__ volatile("rep stosq" : "+D"(page), "+c"(words) : "a"(0ull) : "memory");
+}
+
+static void record_allocation(usize count) {
+    usize used = __atomic_add_fetch(&live_pages, count, __ATOMIC_RELAXED) + load_relaxed(&permanent_pages);
+    usize peak = load_relaxed(&peak_used_pages);
+    while (used > peak && !__atomic_compare_exchange_n(&peak_used_pages, &peak, used, false,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+static u64 *early_page(void) {
     for (usize i = next_free; i < page_limit; i++) {
         if (i >= LOW_PAGES && !high_state[i / CHUNK_PAGES]) {
             i = (i / CHUNK_PAGES + 1) * CHUNK_PAGES - 1;
@@ -127,17 +163,88 @@ u64 *page_try_alloc(void) {
         }
         if (state(i) != PAGE_FREE) continue;
         set_state(i, PAGE_USED);
-        live_pages++;
-        peak_used_pages = max_size(peak_used_pages, live_pages + permanent_pages);
         next_free = i + 1;
-        u64 *page = mapped_page(i * PAGE), *dst = page;
-        usize words = PAGE / sizeof *page;
-        __asm__ volatile("rep stosq" : "+D"(dst), "+c"(words) : "a"(0ull) : "memory");
-        return page;
+        return mapped_page(i * PAGE);
     }
     next_free = page_limit;
-    alloc_failures++;
     return 0;
+}
+
+static FreeRun *run_at(usize first, usize pages, FreeRun *next) {
+    FreeRun *run = (FreeRun *)mapped_page(first * PAGE);
+    *run = (FreeRun){next, pages};
+    return run;
+}
+
+static u64 *take_run(usize count, usize align, usize limit) {
+    for (FreeRun **link = &runs; *link; link = &(*link)->next) {
+        FreeRun *run = *link;
+        usize first = physical(run) / PAGE, end = first + run->pages;
+        usize start = (first + align - 1) & ~(align - 1);
+        usize stop = min_size(end, limit);
+        if (start >= stop || count > stop - start) continue;
+        FreeRun *tail = run->next;
+        if (start + count < end) tail = run_at(start + count, end - start - count, tail);
+        if (start == first) *link = tail;
+        else { run->pages = start - first; run->next = tail; }
+        return mapped_page(start * PAGE);
+    }
+    return 0;
+}
+
+static u64 *take_page(void) {
+    if (!recycled) return take_run(1, 1, page_limit);
+    FreeRun *run = recycled;
+    recycled = run->next;
+    return (u64 *)run;
+}
+
+static void pool_init(void) {
+    for (usize end = page_limit; end;) {
+        if (state(end - 1) != PAGE_FREE) { end--; continue; }
+        usize first = end - 1;
+        while (first && state(first - 1) == PAGE_FREE) first--;
+        runs = run_at(first, end - first, runs);
+        end = first;
+    }
+    pool_online = true;
+}
+
+void vm_enable_page_caches(void) { caches_online = true; }
+
+u64 *page_try_alloc(void) {
+    u64 *page = 0;
+    if (!pool_online) page = early_page();
+    else if (!caches_online) {
+        acquire(&pool_lock);
+        page = take_page();
+        release(&pool_lock);
+    } else {
+        u32 cpu = current_cpu()->id;
+        PageCache *cache = &caches[cpu];
+        acquire(&cache->lock);
+        if (!cache->count) {
+            acquire(&pool_lock);
+            while (cache->count < CACHE_REFILL && (page = take_page()))
+                cache->pages[cache->count++] = page;
+            release(&pool_lock);
+        }
+        page = cache->count ? cache->pages[--cache->count] : 0;
+        release(&cache->lock);
+        for (u32 i = 0; !page && i < irq_cpu_count(); i++) if (i != cpu) {
+            acquire(&caches[i].lock);
+            if (caches[i].count) page = caches[i].pages[--caches[i].count];
+            release(&caches[i].lock);
+        }
+    }
+    if (!page) {
+        __atomic_add_fetch(&alloc_failures, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    set_state(physical(page) / PAGE, PAGE_USED);
+    record_allocation(1);
+    clear_pages(page, 1);
+    return page;
 }
 
 static u64 *page_alloc(void) {
@@ -148,23 +255,46 @@ static u64 *page_alloc(void) {
 
 #ifdef GREENFIELD_UEFI
 void *vm_reserve_low_pages(usize pages) {
-    usize run = 0;
-    for (usize i = next_free; i < min_size(page_limit, LOW_PAGES); i++) {
-        run = state(i) == PAGE_FREE ? run + 1 : 0;
-        if (run != pages) continue;
-        usize first = i + 1 - run;
-        for (usize j = first; j <= i; j++) set_state(j, PAGE_USED);
-        permanent_pages += pages;
-        peak_used_pages = max_size(peak_used_pages, live_pages + permanent_pages);
-        u64 *page = mapped_page(first * PAGE), *dst = page;
-        usize words = pages * PAGE / sizeof *page;
-        __asm__ volatile("rep stosq" : "+D"(dst), "+c"(words) : "a"(0ull) : "memory");
-        return page;
-    }
-    alloc_failures++;
-    return 0;
+    acquire(&pool_lock);
+    u64 *page = take_run(pages, 1, LOW_PAGES);
+    release(&pool_lock);
+    if (!page) { __atomic_add_fetch(&alloc_failures, 1, __ATOMIC_RELAXED); return 0; }
+    usize first = physical(page) / PAGE;
+    for (usize j = 0; j < pages; j++) set_state(first + j, PAGE_USED);
+    record_allocation(pages);
+    __atomic_add_fetch(&permanent_pages, pages, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&live_pages, pages, __ATOMIC_RELAXED);
+    clear_pages(page, pages);
+    return page;
 }
 #endif
+
+static u64 *huge_page(void) {
+    acquire(&pool_lock);
+    u64 *page = take_run(HUGE_PAGES, HUGE_PAGES, page_limit);
+    release(&pool_lock);
+    if (!page) return 0;
+    usize first = physical(page) / PAGE;
+    for (usize i = 0; i < HUGE_PAGES; i++) set_state(first + i, PAGE_USED);
+    record_allocation(HUGE_PAGES);
+    clear_pages(page, HUGE_PAGES);
+    return page;
+}
+
+static void free_huge(u64 *page) {
+    usize first = physical(page) / PAGE;
+    bool busy = false;
+    for (usize i = 0; i < HUGE_PAGES; i++) busy |= net_page_busy((first + i) * PAGE);
+    if (busy) {
+        for (usize i = 0; i < HUGE_PAGES; i++) page_free(mapped_page((first + i) * PAGE));
+        return;
+    }
+    for (usize i = 0; i < HUGE_PAGES; i++) set_state(first + i, PAGE_FREE);
+    __atomic_sub_fetch(&live_pages, HUGE_PAGES, __ATOMIC_RELAXED);
+    acquire(&pool_lock);
+    runs = run_at(first, HUGE_PAGES, runs);
+    release(&pool_lock);
+}
 
 void page_free(u64 *page) {
     usize addr = physical(page);
@@ -173,14 +303,30 @@ void page_free(u64 *page) {
     if (net_page_busy(addr)) {
         /* An unconfirmed NIC reset must not put DMA-visible pages back in circulation. */
         set_state(addr / PAGE, PAGE_UNAVAILABLE);
-        tracked_pages--;
-        if (addr >= 4 * GiB) high_pages--;
-        quarantined_pages++;
+        __atomic_sub_fetch(&tracked_pages, 1, __ATOMIC_RELAXED);
+        if (addr >= 4 * GiB) __atomic_sub_fetch(&high_pages, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&quarantined_pages, 1, __ATOMIC_RELAXED);
     } else {
         set_state(addr / PAGE, PAGE_FREE);
-        next_free = min_size(next_free, addr / PAGE);
+        if (!pool_online) next_free = min_size(next_free, addr / PAGE);
+        else if (!caches_online) {
+            acquire(&pool_lock);
+            recycled = run_at(addr / PAGE, 1, recycled);
+            release(&pool_lock);
+        } else {
+            PageCache *cache = &caches[current_cpu()->id];
+            acquire(&cache->lock);
+            if (cache->count == CACHE_PAGES) {
+                acquire(&pool_lock);
+                while (cache->count > CACHE_REFILL)
+                    recycled = run_at(physical(cache->pages[--cache->count]) / PAGE, 1, recycled);
+                release(&pool_lock);
+            }
+            cache->pages[cache->count++] = page;
+            release(&cache->lock);
+        }
     }
-    live_pages--;
+    __atomic_sub_fetch(&live_pages, 1, __ATOMIC_RELAXED);
 }
 
 void check_page_reuse(void) {
@@ -290,6 +436,7 @@ void paging_init(void) {
     }
     switch_root(kernel_root);
     map_high_memory();
+    pool_init();
 }
 
 bool vm_ap_stack(u32 slot, usize *syscall, usize *trap) {
@@ -343,10 +490,13 @@ UefiRam uefi_memory_init(const UefiBoot *boot) {
 
 #endif
 
-bool vm_all_pages_reclaimed(void) { return !live_pages; }
+bool vm_all_pages_reclaimed(void) { return !load_relaxed(&live_pages); }
 u64 *vm_permanent_page(void) {
     u64 *page = page_try_alloc();
-    if (page) { live_pages--; permanent_pages++; }
+    if (page) {
+        __atomic_add_fetch(&permanent_pages, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&live_pages, 1, __ATOMIC_RELAXED);
+    }
     return page;
 }
 
@@ -358,10 +508,13 @@ bool vm_mmio_range(usize start, usize size) {
     return true;
 }
 BootMemInfo vm_memory_info(void) {
-    usize free = tracked_pages - live_pages - permanent_pages;
-    return (BootMemInfo){.total_kib = tracked_pages * (PAGE / KiB), .free_kib = free * (PAGE / KiB),
-        .high_kib = high_pages * (PAGE / KiB), .peak_used_kib = peak_used_pages * (PAGE / KiB),
-        .alloc_failures = alloc_failures, .quarantined_kib = quarantined_pages * (PAGE / KiB)};
+    usize tracked = load_relaxed(&tracked_pages);
+    usize free = tracked - load_relaxed(&live_pages) - load_relaxed(&permanent_pages);
+    return (BootMemInfo){.total_kib = tracked * (PAGE / KiB), .free_kib = free * (PAGE / KiB),
+        .high_kib = load_relaxed(&high_pages) * (PAGE / KiB),
+        .peak_used_kib = load_relaxed(&peak_used_pages) * (PAGE / KiB),
+        .alloc_failures = load_relaxed(&alloc_failures),
+        .quarantined_kib = load_relaxed(&quarantined_pages) * (PAGE / KiB)};
 }
 bool vm_trampoline_usable(void) { return trampoline_usable; }
 void vm_set_low_page(usize addr, u64 pte) { kernel_pt[0][addr / PAGE] = pte; }
@@ -370,6 +523,16 @@ void vm_set_kernel_pdpt_slot(usize slot, u64 pte) { kernel_pdpt[slot] = pte; }
 usize vm_kernel_root(void) { return (usize)kernel_root; }
 void vm_activate_kernel(void) { switch_root(kernel_root); }
 void vm_activate(const VmSpace *s) { switch_root(s->root); }
+
+void vm_switch_space(Cpu *cpu, VmSpace *space) {
+    VmSpace *old = cpu->active_vm;
+    if (old == space) return;
+    switch_root(space ? space->root : kernel_root);
+    u32 bit = 1u << cpu->id;
+    if (old) old->active_cpus &= ~bit;
+    if (space) space->active_cpus |= bit;
+    cpu->active_vm = space;
+}
 
 void *vm_alloc_args(VmSpace *s) {
     _Static_assert(sizeof(BootArgs) <= PAGE, "boot arguments fit on one page");
@@ -441,6 +604,11 @@ static void destroy_tables(VmSpace *s, usize first, usize end, bool owned) {
         u64 *pd = mapped_page(s->pdpt[i] & PTE_ADDR);
         for (usize j = 0; j < 512; j++) {
             if (!(pd[j] & PTE_PRESENT)) continue;
+            if (pd[j] & PDE_LARGE) {
+                if (!owned) panic("unexpected shared huge page");
+                free_huge(mapped_page(pd[j] & PTE_ADDR));
+                continue;
+            }
             u64 *pt = mapped_page(pd[j] & PTE_ADDR);
             if (owned) for (usize k = 0; k < 512; k++)
                 if (pt[k] & PTE_PRESENT) page_free(mapped_page(pt[k] & PTE_ADDR));
@@ -452,10 +620,12 @@ static void destroy_tables(VmSpace *s, usize first, usize end, bool owned) {
 }
 
 void vm_destroy(VmSpace *s) {
+    if (s->active_cpus) panic("destroyed active address space");
     if (s->pt) for (usize i = 0; i < (USER_STACK_TOP - USER_IMAGE) / PAGE; i++)
         if (s->pt[i] & PTE_PRESENT) page_free(mapped_page(s->pt[i] & PTE_ADDR));
     destroy_tables(s, BOOT_QUERY_SNAPSHOT, BOOT_QUERY_SNAPSHOT + USER_HEAP_LIMIT - USER_HEAP, false);
     destroy_tables(s, USER_HEAP, USER_HEAP_LIMIT, true);
+    destroy_tables(s, USER_THREAD_BASE, USER_THREAD_BASE + (1ull << 30), true);
     if (s->args) page_free(s->args);
     if (s->pt) page_free(s->pt);
     if (s->pd) page_free(s->pd);
@@ -469,47 +639,80 @@ void vm_destroy(VmSpace *s) {
 static u64 *user_pte(const VmSpace *s, usize addr) {
     u64 pdpe = s->pdpt[addr >> 30];
     if (!(pdpe & PTE_PRESENT)) return 0;
-    u64 pde = mapped_page(pdpe & PTE_ADDR)[addr / LARGE_PAGE % 512];
+    u64 *entry = &mapped_page(pdpe & PTE_ADDR)[addr / LARGE_PAGE % 512];
+    u64 pde = *entry;
     if (!(pde & PTE_PRESENT)) return 0;
+    if (pde & PDE_LARGE) return entry;
     return mapped_page(pde & PTE_ADDR) + (addr / PAGE % 512);
 }
 
-static u64 *create_user_pte(VmSpace *s, usize addr) {
+static u64 *user_pde(VmSpace *s, usize addr, bool create) {
     u64 branch = PTE_PRESENT | PTE_USER | PTE_WRITE;
     u64 *pdpe = &s->pdpt[addr >> 30];
     if (!*pdpe) {
+        if (!create) return 0;
         u64 *pd = page_try_alloc();
         if (!pd) return 0;
         *pdpe = physical(pd) | branch;
     }
-    u64 *pde = &mapped_page(*pdpe & PTE_ADDR)[addr / LARGE_PAGE % 512];
+    return &mapped_page(*pdpe & PTE_ADDR)[addr / LARGE_PAGE % 512];
+}
+
+static u64 *create_user_pte(VmSpace *s, usize addr) {
+    u64 *pde = user_pde(s, addr, true);
+    if (!pde || (*pde & PDE_LARGE)) return 0;
     if (!*pde) {
         u64 *pt = page_try_alloc();
         if (!pt) return 0;
-        *pde = physical(pt) | branch;
+        *pde = physical(pt) | PTE_PRESENT | PTE_USER | PTE_WRITE;
     }
     return mapped_page(*pde & PTE_ADDR) + (addr / PAGE % 512);
+}
+
+static bool split_boundaries(VmSpace *s, usize start, usize end) {
+    usize left = start & ~(usize)(LARGE_PAGE - 1), right = (end - 1) & ~(usize)(LARGE_PAGE - 1);
+    u64 *pdes[2] = { start % LARGE_PAGE ? user_pde(s, left, false) : 0,
+                    end % LARGE_PAGE ? user_pde(s, right, false) : 0 };
+    if (pdes[0] == pdes[1]) pdes[1] = 0;
+    u64 *tables[2] = {0, 0};
+    for (usize i = 0; i < 2; i++) {
+        if (!pdes[i] || !(*pdes[i] & PDE_LARGE)) continue;
+        if (!(tables[i] = page_try_alloc())) {
+            if (tables[0]) page_free(tables[0]);
+            return false;
+        }
+    }
+    for (usize i = 0; i < 2; i++) if (tables[i]) {
+        u64 old = *pdes[i], base = old & PTE_ADDR, flags = old & ~(PTE_ADDR | PDE_LARGE);
+        for (usize j = 0; j < HUGE_PAGES; j++) tables[i][j] = (base + j * PAGE) | flags;
+        __atomic_store_n(pdes[i], physical(tables[i]) | PTE_PRESENT | PTE_USER | PTE_WRITE, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+static void protect_range(VmSpace *s, Region r, bool write) {
+    for (usize addr = r.start; addr < r.start + r.size;) {
+        u64 *pte = user_pte(s, addr);
+        bool huge = (*pte & PDE_LARGE) != 0;
+        if (write) __atomic_fetch_or(pte, PTE_WRITE, __ATOMIC_RELAXED);
+        else __atomic_fetch_and(pte, ~PTE_WRITE, __ATOMIC_RELAXED);
+        addr += huge ? LARGE_PAGE : PAGE;
+    }
+    tlb_shootdown(s->active_cpus);
 }
 
 bool vm_seal(VmSpace *s, usize start, usize size) {
     if (s->sealed.size || !size || start % VM_GRANULE || size % VM_GRANULE ||
         start < USER_HEAP || start >= USER_HEAP_LIMIT || size > USER_HEAP_LIMIT - start ||
-        !user_range(s, start, size, true)) return false;
+        !user_range(s, start, size, true) || !split_boundaries(s, start, start + size)) return false;
     s->sealed = (Region){start, size};
-    for (usize addr = start; addr < start + size; addr += PAGE)
-        *user_pte(s, addr) &= ~PTE_WRITE;
-    vm_activate(s);
+    protect_range(s, s->sealed, false);
     return true;
 }
 
 void vm_unseal(VmSpace *s) {
-    for (usize addr = s->sealed.start; addr < s->sealed.start + s->sealed.size; addr += PAGE)
-        *user_pte(s, addr) |= PTE_WRITE;
+    if (s->sealed.size) protect_range(s, s->sealed, true);
     s->sealed = (Region){0};
-    /* Close can run during exit after the address space has already been detached. */
-    u64 root;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(root));
-    if (root == physical(s->root)) vm_activate(s);
 }
 
 bool vm_share_snapshot(VmSpace *worker, const VmSpace *source) {
@@ -523,18 +726,20 @@ bool vm_share_snapshot(VmSpace *worker, const VmSpace *source) {
 }
 
 usize user_physical(const VmSpace *s, usize addr) {
-    return *user_pte(s, addr) & PTE_ADDR;
+    u64 entry = *user_pte(s, addr);
+    return (entry & PTE_ADDR) + (entry & PDE_LARGE ? (addr % LARGE_PAGE) & ~(usize)(PAGE - 1) : 0);
 }
 
 bool user_range(const VmSpace *s, usize start, usize len, bool write) {
     if (!len) return true;
     if (!((start >= USER_IMAGE && start < USER_ARGS + PAGE && len <= USER_ARGS + PAGE - start) ||
-          (start >= USER_HEAP && start < USER_HEAP_LIMIT && len <= USER_HEAP_LIMIT - start)))
+          (start >= USER_HEAP && start < USER_THREAD_END && len <= USER_THREAD_END - start)))
         return false;
     u64 expect = PTE_PRESENT | PTE_USER | (write ? PTE_WRITE : 0);
-    for (usize addr = start & ~(usize)(PAGE - 1); addr < start + len; addr += PAGE) {
+    for (usize addr = start & ~(usize)(PAGE - 1); addr < start + len;) {
         const u64 *pte = user_pte(s, addr);
         if (!pte || (*pte & expect) != expect) return false;
+        addr = *pte & PDE_LARGE ? (addr | (LARGE_PAGE - 1)) + 1 : addr + PAGE;
     }
     return true;
 }
@@ -552,6 +757,7 @@ bool user_image_readonly(const VmSpace *s, usize start, usize len) {
 #endif
 
 extern bool user_copy_raw(void *dst, const void *src, usize len);
+extern bool user_read_word(u32 *dst, const void *src);
 extern bool smap_test_read(usize src);
 
 bool copy_from_user(const VmSpace *s, void *dst, usize src, usize len) {
@@ -560,6 +766,16 @@ bool copy_from_user(const VmSpace *s, void *dst, usize src, usize len) {
 
 bool copy_to_user(const VmSpace *s, usize dst, const void *src, usize len) {
     return !len || (user_range(s, dst, len, true) && user_copy_raw((void *)dst, src, len));
+}
+
+bool user_read32(const VmSpace *s, usize src, u32 *out) {
+    return !(src % sizeof *out) && user_range(s, src, sizeof *out, false) &&
+           user_read_word(out, (const void *)src);
+}
+
+bool vm_user_entry(const VmSpace *s, usize ip) {
+    return ip >= USER_IMAGE && ip < USER_LIMIT && user_range(s, ip, 1, false) &&
+           !(*user_pte(s, ip) & PTE_NX);
 }
 
 void user_copy_check(void) {
@@ -601,42 +817,109 @@ i64 vm_reserve_range(VmSpace *s, usize size) {
 }
 
 static void vm_unmap_range(VmSpace *s, usize start, usize end) {
+    bool changed = false;
+    /* Keep detached physical addresses in non-present entries until the acknowledgement. */
     for (usize addr = start & ~(usize)(LARGE_PAGE - 1); addr < end; addr += LARGE_PAGE) {
-        u64 *pdpe = &s->pdpt[addr >> 30];
-        if (!(*pdpe & PTE_PRESENT)) {
+        if (!(s->pdpt[addr >> 30] & PTE_PRESENT)) {
             addr = (addr | ((1ull << 30) - 1)) + 1 - LARGE_PAGE;
             continue;
         }
-        u64 *pd = mapped_page(*pdpe & PTE_ADDR);
-        u64 *pde = &pd[addr / LARGE_PAGE % 512];
+        u64 *pde = user_pde(s, addr, false);
         if (!(*pde & PTE_PRESENT)) continue;
+        if (*pde & PDE_LARGE) {
+            __atomic_fetch_and(pde, ~PTE_PRESENT, __ATOMIC_RELAXED);
+            changed = true;
+            continue;
+        }
         u64 *pt = mapped_page(*pde & PTE_ADDR);
         for (usize p = max_size(addr, start); p < min_size(addr + LARGE_PAGE, end); p += PAGE) {
             u64 *pte = &pt[(p - addr) / PAGE];
             if (*pte & PTE_PRESENT) {
-                page_free(mapped_page(*pte & PTE_ADDR));
-                *pte = 0;
-                s->user_pages--;
+                __atomic_fetch_and(pte, ~PTE_PRESENT, __ATOMIC_RELAXED);
+                changed = true;
             }
         }
         usize i = 0;
         while (i < 512 && !(pt[i] & PTE_PRESENT)) i++;
-        if (i == 512) {
-            *pde = 0;
-            page_free(pt);
-        }
+        if (i == 512) { __atomic_fetch_and(pde, ~PTE_PRESENT, __ATOMIC_RELAXED); changed = true; }
     }
     for (usize p = start >> 30; p <= (end - 1) >> 30; p++) {
         if (!s->pdpt[p]) continue;
         u64 *pd = mapped_page(s->pdpt[p] & PTE_ADDR);
         usize i = 0;
-        while (i < 512 && !pd[i]) i++;
+        while (i < 512 && !(pd[i] & PTE_PRESENT)) i++;
         if (i != 512) continue;
-        s->pdpt[p] = 0;
-        page_free(pd);
+        __atomic_fetch_and(&s->pdpt[p], ~PTE_PRESENT, __ATOMIC_RELAXED);
+        changed = true;
     }
-    // No other CPU can use these mappings, and nothing reallocates pages before this flush.
-    switch_root(s->root);
+    if (!changed) return;
+    tlb_shootdown(s->active_cpus);
+    for (usize addr = start & ~(usize)(LARGE_PAGE - 1); addr < end; addr += LARGE_PAGE) {
+        u64 *pde = user_pde(s, addr, false);
+        if (!pde) {
+            addr = (addr | ((1ull << 30) - 1)) + 1 - LARGE_PAGE;
+            continue;
+        }
+        if (!*pde) continue;
+        u64 *page = mapped_page(*pde & PTE_ADDR);
+        if (*pde & PDE_LARGE) {
+            *pde = 0;
+            free_huge(page);
+            s->user_pages -= HUGE_PAGES;
+            continue;
+        }
+        for (usize p = max_size(addr, start); p < min_size(addr + LARGE_PAGE, end); p += PAGE) {
+            u64 *pte = &page[(p - addr) / PAGE];
+            if (!*pte) continue;
+            u64 phys = *pte & PTE_ADDR;
+            *pte = 0;
+            page_free(mapped_page(phys));
+            s->user_pages--;
+        }
+        if (!(*pde & PTE_PRESENT)) { *pde = 0; page_free(page); }
+    }
+    for (usize i = start >> 30; i <= (end - 1) >> 30; i++) {
+        u64 entry = s->pdpt[i];
+        if (entry && !(entry & PTE_PRESENT)) {
+            s->pdpt[i] = 0;
+            page_free(mapped_page(entry & PTE_ADDR));
+        }
+    }
+}
+
+static bool commit_range(VmSpace *s, usize start, usize end, bool huge) {
+    const u64 flags = PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_NX;
+    for (usize addr = start; addr < end;) {
+        if (huge && !(addr % LARGE_PAGE) && end - addr >= LARGE_PAGE) {
+            u64 *pde = user_pde(s, addr, true);
+            if (!pde) goto fail;
+            if (!*pde) {
+                u64 *page = huge_page();
+                if (page) {
+                    __atomic_store_n(pde, physical(page) | flags | PDE_LARGE, __ATOMIC_RELEASE);
+                    s->user_pages += HUGE_PAGES;
+                    addr += LARGE_PAGE;
+                    continue;
+                }
+            }
+        }
+        u64 *pte = create_user_pte(s, addr);
+        u64 *page = pte ? page_try_alloc() : 0;
+        if (!page) goto fail;
+        __atomic_store_n(pte, physical(page) | flags, __ATOMIC_RELEASE);
+        s->user_pages++;
+        addr += PAGE;
+    }
+    return true;
+fail:
+    vm_unmap_range(s, start, end);
+    return false;
+}
+
+usize vm_thread_stack(VmSpace *s, u32 slot) {
+    if (slot >= USER_THREAD_SLOTS) return 0;
+    usize top = USER_THREAD_BASE + ((usize)slot + 1) * USER_THREAD_STRIDE;
+    return commit_range(s, top - USER_THREAD_STACK, top, false) ? top : 0;
 }
 
 i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
@@ -656,15 +939,14 @@ i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
     }
     if (!r) return BOOT_INVALID;
     if (op != BOOT_VM_COMMIT) {
+        if (op == BOOT_VM_RELEASE && (start != r->start || size != r->size)) return BOOT_INVALID;
         if (may_net) for (usize addr = start; addr < end; addr += PAGE) {
             const u64 *pte = user_pte(s, addr);
-            if (pte && (*pte & PTE_PRESENT) && net_page_busy(*pte & PTE_ADDR))
+            if (pte && (*pte & PTE_PRESENT) && net_page_busy(user_physical(s, addr)))
                 return BOOT_NO_SPACE;
         }
-        if (op == BOOT_VM_RELEASE) {
-            if (start != r->start || size != r->size) return BOOT_INVALID;
-            r->size = 0;
-        }
+        if (!split_boundaries(s, start, end)) return BOOT_NO_SPACE;
+        if (op == BOOT_VM_RELEASE) r->size = 0;
         vm_unmap_range(s, start, end);
         return 0;
     }
@@ -674,20 +956,6 @@ i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
         const u64 *pte = user_pte(s, addr);
         if (pte && (*pte & PTE_PRESENT)) return BOOT_INVALID;
     }
-    usize addr = start;
-    for (; addr < end; addr += PAGE) {
-        u64 *pte = user_pte(s, addr);
-        if (!pte && !(pte = create_user_pte(s, addr))) break;
-        u64 *page = page_try_alloc();
-        if (!page) break;
-        *pte = physical(page) | PTE_PRESENT | PTE_WRITE | PTE_USER | PTE_NX;
-        s->user_pages++;
-    }
-    if (addr != end) {
-        vm_unmap_range(s, start, end);
-        return BOOT_NO_SPACE;
-    }
-    switch_root(s->root);
-    return 0;
+    return commit_range(s, start, end, true) ? 0 : BOOT_NO_SPACE;
 }
 

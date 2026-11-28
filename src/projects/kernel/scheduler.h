@@ -11,6 +11,9 @@ bool scheduler_has_local_jobs(void);
 void scheduler_refresh_quantum(const Cpu *cpu);
 void scheduler_pause_quantum(void);
 SysFrame *scheduler_finish_job(Cpu *cpu, u32 status);
+SysFrame *scheduler_wait_word(Cpu *cpu, SysFrame *frame, usize address);
+void scheduler_thread_failed(struct Space *space);
+SysFrame *scheduler_resume_after_thread(Cpu *cpu);
 void scheduler_discard_job(void);
 
 #endif

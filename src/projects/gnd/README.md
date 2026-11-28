@@ -137,8 +137,8 @@ original snapshot is not attached or modified.
 
 The guest loads the search index into RAM and reads descriptions through
 a 2 MiB block-data cache. It uses six HTTP slots and one request arena,
-reused serially on the boot CPU. Experimental `virtio-blk` reads are
-polled, bounded, and synchronous; a slow miss can delay other clients.
+reused serially on the boot CPU. Modern `virtio-blk` reads use MSI-X and
+remain bounded and synchronous; a slow miss can delay other clients.
 Ready responses are submitted individually, and the guest can pump TCP
 between builds instead of waiting for the whole batch (`earlyFlushes` in
 `/health`). Long individual requests are still not preempted by the HTTP
@@ -165,12 +165,12 @@ index and its search summaries reside in RAM and full records are read
 on demand. The full compact index is larger than 1 GiB; use the default
 2 GiB guest profile for compact disk mode.
 
-To try isolated secondary-CPU (AP) search, boot with
+To try shared-memory secondary-CPU (AP) search, boot with
 `make kernel-gnd-run KERNEL_CPUS=4` and run `gnd 18084 --ap &` in the
-guest. Each worker maps the same sealed, read-only index and returns only
-row IDs and a cursor. HTTP, record reads, and rendering stay on the boot
-CPU. The boot CPU searches locally if all worker slots are occupied, and
-flushes ready sends before waiting for a worker result.
+guest. The shared executor runs batches of index searches in the same
+address space on the immutable index. Single requests search locally;
+HTTP, record reads, and rendering stay on the boot CPU. The old AP RPC
+worker image is no longer used.
 `/health` reports `apWorkers`, `apCpuMask`, `apSearches`, `apFailures`,
 `apFallbacks`, and `apParallelBatches`, plus the guest TCP admission
 counters `tcpPayloadFull` and `tcpBacklogFull`. Serial mode remains the
@@ -184,6 +184,7 @@ KERNEL_GND_AP=1 make kernel-gnd-check KERNEL_CPUS=4 KERNEL_TIMEOUT=25
 KERNEL_GND_BENCH=1 make kernel-gnd-check KERNEL_CPUS=4 GND_SNAPSHOT=build/gnd/gnd.gnd KERNEL_TIMEOUT=60
 KERNEL_GND_BENCH=1 KERNEL_GND_AP=1 KERNEL_GND_CACHE=0 make kernel-gnd-check KERNEL_CPUS=4 GND_SNAPSHOT=build/gnd/gnd.gnd KERNEL_TIMEOUT=60
 KERNEL_GND_BENCH=1 KERNEL_GND_ADVANCED=1 KERNEL_GND_RAM_MODE=1 make kernel-gnd-check KERNEL_GND_RAM=7G GND_SNAPSHOT=build/gnd/gnd-compact.gnd KERNEL_TIMEOUT=100
+KERNEL_GND_SEARCH_SCALE=1 make kernel-gnd-check GND_SNAPSHOT=build/gnd/gnd.gnd KERNEL_TIMEOUT=100
 ```
 
 The full check reports the first record with an empty **guest** block
@@ -192,6 +193,9 @@ flushed. The optional throughput test uses the same fixed query mix as
 the native benchmark, with four clients. Compare `searchSha256` between
 serial and AP runs to check ID, multi-term, prefix, pagination, and
 empty-result response parity.
+The search-scale check times 8,192 deterministic index searches on one
+and four guest CPUs with identical checksums. It excludes HTTP, rendering,
+block reads, and index loading; it does not predict mixed HTTP throughput.
 
 On the full 10.46-million-record snapshot, compact v2 uses 6.56 GB
 (6.11 GiB), down from 8.49 GB (7.91 GiB). The index grows to 1.23 GB

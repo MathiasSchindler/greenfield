@@ -50,7 +50,7 @@ child.stdout.on("data", chunk => {
     }
     if (phase === 1 && /netprobe fault\n(?:kernel: virtio-net modern PCI MMIO \+ MSI-X[^\n]*\n)?exit status 134\ngreenfield> /.test(output)) {
         phase = 2;
-        child.stdin.write("netprobe\n");
+        child.stdin.write("netprobe pinned\n");
     }
     if (phase === 2 && output.includes("netprobe: ready\n")) {
         phase = 3;
@@ -68,8 +68,9 @@ child.on("close", status => {
     connection?.destroy();
     process.stdout.write(output);
     if (failure || status !== 33 || phase !== 5 || !output.includes("netprobe: ARP reply sent\n") ||
+        !output.includes("netprobe: running on pinned CPU\n") ||
         !output.includes("kernel: virtio-net modern PCI MMIO + MSI-X")) {
         console.error("FAIL: expected guest ARP reply, exact HTTP response, virtio MSI-X and clean shutdown", failure ?? status);
         process.exitCode = 1;
-    } else console.log("PASS: user fault released TCP endpoint; replacement served HTTP over interrupt-driven virtio");
+    } else console.log("PASS: user fault released TCP endpoint; a pinned thread served HTTP over virtio MSI-X");
 });
