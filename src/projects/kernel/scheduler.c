@@ -245,10 +245,7 @@ static IdleWait service_waiters(Cpu *cpu, bool idle) {
 
 static void wait_for_interrupt(IdleWait wait) {
     bool net_irq_routed = wait.network && net_irq_enable(net_irq());
-    bool network_polling = wait.network && !net_irq_routed;
-#ifdef UEFI_RTL8168_MSI
-    network_polling = network_polling && !net_msi();
-#endif
+    bool network_polling = wait.network && !net_irq_routed && !net_msi();
     bool polling = network_polling || (wait.console && !console_irq_available());
     bool timer = wait.deadline || polling;
     if (timer) {
@@ -343,14 +340,8 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
         enqueue(running, process_pause(task->space));
         return dispatch(cpu);
     }
-    if (vector == NET_VECTOR) net_interrupt_ack();
-#ifdef UEFI_RTL8168_MSI
-    else if (vector == RTL8168_VECTOR) net_msi_interrupt_ack();
-#endif
-    else {
-        if (vector == SERIAL_VECTOR) console_irq(false);
-        lapic_eoi();
-    }
+    if (vector == SERIAL_VECTOR) console_irq(false);
+    lapic_eoi();
     return frame;
 }
 

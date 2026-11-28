@@ -247,14 +247,14 @@ async function trial(disk, keepAlive) {
     const port = await localPort(), signal = AbortSignal.timeout(105000);
     const origin = `${tls ? "https" : "http"}://${host}:${port}`;
     const diskArgs = disk ? ["-drive", `if=none,id=gfdata,format=raw,readonly=on,file=${disk}`,
-        "-device", "virtio-blk-pci,drive=gfdata,disable-modern=on"] : [];
+        "-device", "virtio-blk-pci,drive=gfdata,disable-legacy=on,num-queues=2"] : [];
     const guest = spawn(process.env.QEMU ?? "qemu-system-x86_64", [
         "-machine", "q35,accel=tcg", "-cpu", process.env.KERNEL_LOAD_QEMU_CPU ?? "qemu64,+rdrand",
         "-m", docs ? "64M" : ram ? "7G" : "2G", "-smp", "1",
         "-nodefaults", "-monitor", "none", "-display", "none", "-serial", "stdio", "-no-reboot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-kernel", resolve(image),
         "-netdev", `user,id=gf,restrict=on,hostfwd=tcp:${host}:${port}-10.0.2.15:${port}`,
-        "-device", "virtio-net-pci,netdev=gf,disable-modern=on",
+        "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6",
         ...diskArgs,
     ], { signal, stdio: ["pipe", "pipe", "inherit"] });
     let output = "", fault;

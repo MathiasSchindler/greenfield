@@ -378,11 +378,24 @@ trap_common:
     call kernel_user_fault
     jmp .Luser_return
 
-.macro network_irq entry, handler, vector
-.globl \entry
-\entry:
-    testb $3, 8(%rsp)
-    jnz .Lnet_user\@
+.altmacro
+.macro device_irq vector
+.Ldevice_irq_\vector:
+    pushq $\vector
+    jmp .Ldevice_irq
+.endm
+.set device_vector, DEVICE_VECTOR_FIRST
+.rept DEVICE_VECTOR_END - DEVICE_VECTOR_FIRST
+    device_irq %device_vector
+    .set device_vector, device_vector + 1
+.endr
+.noaltmacro
+
+.Ldevice_irq:
+    testb $3, 16(%rsp)
+    jz 1f
+    swapgs
+1:
     push %rax
     push %rcx
     push %rdx
@@ -396,7 +409,9 @@ trap_common:
     mov %rsp, %rbp
     and $-16, %rsp
     cld
-    call \handler
+    mov 80(%rbp), %edi
+    mov %gs:CPU_SELF, %rsi
+    call device_interrupt
     mov %rbp, %rsp
     pop %rbp
     pop %r11
@@ -408,14 +423,11 @@ trap_common:
     pop %rdx
     pop %rcx
     pop %rax
+    testb $3, 16(%rsp)
+    jz 2f
+    swapgs
+2:  add $8, %rsp
     iretq
-.Lnet_user\@:
-    user_irq \vector
-.endm
-network_irq net_entry, net_interrupt_ack, NET_VECTOR
-#ifdef UEFI_RTL8168_MSI
-network_irq rtl8168_entry, net_msi_interrupt_ack, RTL8168_VECTOR
-#endif
 
 .globl serial_entry
 serial_entry:
@@ -442,14 +454,6 @@ quantum_entry:
     jmp .Llapic_eoi
 .Lquantum_user:
     user_irq 0xf2
-
-#ifdef GREENFIELD_UEFI
-.globl xhci_entry
-xhci_entry:
-    testb $3, 8(%rsp)
-    jz .Llapic_eoi
-    user_irq XHCI_VECTOR
-#endif
 
 .globl lapic_spurious_entry
 lapic_spurious_entry:
@@ -501,6 +505,18 @@ ap_resume:
 
 .section .rodata,"a",@progbits
 .balign 8
+.globl device_irq_entries
+device_irq_entries:
+.altmacro
+.macro device_irq_pointer vector
+    .quad .Ldevice_irq_\vector
+.endm
+.set device_vector, DEVICE_VECTOR_FIRST
+.rept DEVICE_VECTOR_END - DEVICE_VECTOR_FIRST
+    device_irq_pointer %device_vector
+    .set device_vector, device_vector + 1
+.endr
+.noaltmacro
 .Lexception_table:
     .quad .Lcopy, .Lcopy_fixup
     .quad .Lsmap_test, .Lsmap_test_fixup

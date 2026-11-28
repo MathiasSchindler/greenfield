@@ -6,10 +6,9 @@
 #define CPU_WORK_IPIS 16
 #define CPU_ID 20
 #define CPU_SMAP 24
+#define DEVICE_VECTOR_FIRST 0x30
+#define DEVICE_VECTOR_END 0xf0
 #define SERIAL_VECTOR 36
-#define NET_VECTOR 41
-#define XHCI_VECTOR 0xf3
-#define RTL8168_VECTOR 0xf5
 #define MB_AP_TRAMPOLINE 0x8000
 #define LAPIC_BASE 0xfee00000
 #define LAPIC_EOI 0xb0

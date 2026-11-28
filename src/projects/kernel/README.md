@@ -244,7 +244,7 @@ The shell also has four built-in userland programs for inspecting the machine:
 
 | Command | Reports |
 | --- | --- |
-| `lspci` | PCI address, vendor/device IDs, class, revision, and the Greenfield driver that claimed the function, if any. It uses ECAM on UEFI and scans legacy PCI configuration space on Multiboot. |
+| `lspci` | PCI address, vendor/device IDs, class, revision, and the Greenfield driver that claimed the function, if any. It uses ECAM on UEFI and Q35 Multiboot, with legacy configuration access on the in-tree emulator. |
 | `rtl8168` | Read-only PCI and, on supported UEFI hardware, register diagnostics for the Realtek Ethernet controller. It does not claim or configure the device. |
 | `lsusb` | PCI controller, root and hub ports, and descriptor IDs, speed, and interface codes for the configured boot keyboard and mouse. Also shows mouse report count, cumulative relative motion, and button mask. It does not list unconfigured devices or support hotplug. |
 | `meminfo` | Total, free, and used physical memory tracked by Greenfield's allocator, and the tracked portion above 4 GiB. This is not the installed DIMM capacity. |
@@ -946,10 +946,16 @@ The actual [Docs server](../docs/) runs in ring 3 against the
 [in-tree TCP implementation](../../system/greenfield/tcp_greenfield.c). It listens on
 the configured guest address; if no address has been set, the built-in
 QEMU Docs profile uses `10.0.2.15`. The QEMU forwarding and HTTP origin
-remain host-loopback-only. The virtio driver batches
-up to eight packets per syscall and uses legacy PCI INTx interrupts when
-the I/O APIC can route them. The 8259 PIC stays masked. It publishes each
-descriptor batch once and honors
+remain host-loopback-only. QEMU attaches a modern-only virtio NIC
+(`disable-legacy=on,mq=on,vectors=6`). The driver discovers it through ECAM,
+maps the PCI BARs as uncached and non-executable, and assigns separate
+MSI-X entries to configuration, RX, and TX. It enables up to two queue
+pairs when the backend exposes them; QEMU user-mode networking exposes one.
+The receive and transmit vectors can target different CPUs, which wake the
+boot CPU for processing. The in-tree emulator and the explicit polling
+fixture still use legacy virtio PCI. The 8259 PIC stays masked.
+The driver batches up to eight packets per syscall, publishes each
+descriptor batch once, and honors
 the device's notification thresholds (`EVENT_IDX` when offered, split-ring
 flags otherwise). The driver arms interrupts before checking for work
 and sleeping; TX interrupts are needed only when waiting for space or a
@@ -1205,10 +1211,11 @@ while a second task runs.
 `make kernel-gnd-run` builds a separate Multiboot image with GND in place
 of Docs and forwards GND only on host loopback. This profile optimizes
 the shell for size and strips symbols from the embedded GND executable.
-The profile includes a
-legacy virtio block driver that accepts only one device advertising
-read-only media. It exposes bounded 64-bit offset reads only to the
-GND program. DMA targets belong to the kernel; failed transfers stop
+The profile includes a modern-only QEMU virtio block device configured
+with two request queues, each with its own MSI-X completion. Requests
+remain synchronous and read-only; the driver waits for both the used
+descriptor and its interrupt. It exposes bounded 64-bit offset reads only to
+the GND program. DMA targets belong to the kernel; failed transfers stop
 the driver and leave those buffers reserved. This is a QEMU path, not
 an NVMe or physical SSD driver. The optional `gnd PORT --ap` mode uses
 isolated workers for index search only; the boot CPU handles HTTP, disk
@@ -1231,6 +1238,13 @@ MSI routes still require a destination APIC ID below 255; high APIC IDs can
 receive IPIs and timer interrupts, but unrestricted device routing requires
 interrupt remapping. MADT entries marked only Online Capable are not started;
 Greenfield does not implement CPU hotplug.
+
+Device vectors are allocated per CPU from `0x30..0xef`. The shared PCI
+interrupt code validates and maps MSI-X tables and pending-bit arrays,
+masks routes on teardown, and supports MSI-only devices such as older xHCI
+controllers. QEMU xHCI uses MSI-X by default; `KERNEL_XHCI_MSIX=off` tests
+the MSI fallback. Device interrupt targets still require APIC IDs below
+255 until interrupt remapping is available.
 
 `make kernel-run KERNEL_CPUS=16 KERNEL_THREADS=2` models eight cores with two
 threads each; add `KERNEL_BOOT=uefi` to use OVMF. The default remains one logical

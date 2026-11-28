@@ -25,7 +25,7 @@ const qmpPath = join(profile, "qmp");
 const guest = spawn(qemu, [...args,
     ...(withLinkTest ? ["-qmp", `unix:${qmpPath},server=on,wait=off`] : []),
     "-netdev", `user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:${port}-10.0.2.15:${port}`,
-    "-device", `virtio-net-pci,id=gfnic,netdev=gf,disable-modern=on,event_idx=${noEventIndex ? "off" : "on"}`,
+    "-device", `virtio-net-pci,id=gfnic,netdev=gf,disable-legacy=on,mq=on,vectors=6,event_idx=${noEventIndex ? "off" : "on"}`,
 ], { stdio: ["pipe", "pipe", "inherit"], signal: deadline });
 const withLoad = process.env.KERNEL_DOCS_LOAD === "1";
 const withShared = process.env.KERNEL_DOCS_SHARED === "1";

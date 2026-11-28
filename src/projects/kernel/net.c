@@ -98,8 +98,20 @@ u32 net_irq(void) {
     return virtio_net_irq();
 }
 
+bool net_msi(void) {
+#ifdef UEFI_RTL8168_NET
+    if (rtl_selected) {
 #ifdef UEFI_RTL8168_MSI
-bool net_msi(void) { return rtl_selected && rtl8168_msi(); }
+        return rtl8168_msi();
+#else
+        return false;
+#endif
+    }
+#endif
+    return virtio_net_msi();
+}
+
+#ifdef UEFI_RTL8168_MSI
 bool net_msi_pending(void) { return rtl_selected && rtl8168_irq_pending(); }
 
 void net_msi_interrupt_ack(void) {
@@ -110,7 +122,6 @@ void net_msi_interrupt_ack(void) {
     rtl8168_ack();
 #endif
     net_irqs++;
-    lapic_eoi();
 }
 #endif
 
@@ -456,7 +467,6 @@ void net_interrupt_ack(void) {
     virtio_net_ack();
 #endif
     net_irqs++;
-    lapic_eoi();
 }
 
 void net_space_destroy(Space *space) {
@@ -724,13 +734,14 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (arg == BOOT_NET_TIMER_ARMS) return (i64)net_timer_arms;
         if (arg == BOOT_NET_IRQ_WAITS) return (i64)net_irq_waits;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;
-        return (i64)(arg == BOOT_NET_IRQS ? net_irqs : NIC(stat, arg));
+        if (arg == BOOT_NET_IRQS) return (i64)(net_irqs + virtio_net_stat(BOOT_NET_IRQS));
+        return (i64)NIC(stat, arg);
     case BOOT_NET_TRAFFIC:
         if (!current->may_net || len != sizeof traffic || arg % _Alignof(BootNetTraffic) ||
             !user_range(&current->vm, arg, len, true)) break;
         traffic.timer_waits = net_timer_arms;
         traffic.irq_waits = net_irq_waits;
-        traffic.interrupts = net_irqs;
+        traffic.interrupts = net_irqs + virtio_net_stat(BOOT_NET_IRQS);
         traffic.endpoint_drops = endpoint_drops;
         if (!copy_to_user(&current->vm, arg, &traffic, sizeof traffic)) break;
         return 0;

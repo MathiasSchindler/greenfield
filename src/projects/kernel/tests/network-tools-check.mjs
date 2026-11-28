@@ -477,7 +477,8 @@ const qtestDir = pollOnly ? await mkdtemp("/tmp/greenfield-net-poll-") : undefin
 const qtestPath = qtestDir && join(qtestDir, "qtest");
 const guest = spawn(qemu, [...args, "-netdev",
     `stream,id=gf,addr.type=inet,addr.host=127.0.0.1,addr.port=${fixture.address().port}`,
-    "-device", `virtio-net-pci,netdev=gf,disable-modern=on${pollOnly ? ",addr=0x5" : ""}`,
+    "-device", `virtio-net-pci,netdev=gf,${pollOnly ? "disable-modern=on,addr=0x5" :
+        "disable-legacy=on,mq=on,vectors=6"}`,
     ...(pollOnly ? ["-qtest", `unix:${qtestPath},server=on,wait=off`, "-qtest-log", "/dev/null"] : []),
 ], { stdio: ["pipe", "pipe", "inherit"], signal: deadline });
 guest.stdin.on("error", err => { failure ??= err; });
@@ -591,10 +592,11 @@ try {
     const totals = output.slice(output.lastIndexOf("greenfield> nettraffic\n"));
     assert.match(totals, /^DHCPv4  [1-9]\d*  \d+  [1-9]\d*  \d+$/m);
     assert.match(totals, /^DNSv4  [1-9]\d*  \d+  [1-9]\d*  \d+$/m);
-    assert.match(output, /dhcp show\nnetwork: no active lease; run dhcp\nexit status 1\n/);
+    if (!pollOnly) assert.match(output, /kernel: virtio-net modern PCI MMIO \+ MSI-X/);
+    assert.match(output, /dhcp show\n(?:kernel: virtio-net modern PCI MMIO \+ MSI-X[^\n]*\n)?network: no active lease; run dhcp\nexit status 1\n/);
     assert.match(output, /netinfo\ndriver: virtio-net \(not active\)\nlink: unknown\nIPv4: not configured\n/);
     assert.match(output, /netinfo\ndriver: virtio-net\nlink: (?:up|unknown)\nIPv4: static\naddress: 10\.7\.0\.44\nnetmask: 255\.255\.255\.0\ngateway: 10\.7\.0\.1\nDNS: 10\.7\.0\.53\ninterrupts: \d+\n/);
-    assert.match(output, /1af4:1000 class=[\da-f]{6} rev=[\da-f]{2} driver=virtio-net/);
+    assert.match(output, new RegExp(`1af4:${pollOnly ? "1000" : "1041"} class=[\\da-f]{6} rev=[\\da-f]{2} driver=virtio-net`));
     const lease = "address 10.7.0.44 mask 255.255.255.0 gateway 10.7.0.1 dns 10.7.0.53";
     assert(output.includes(`dhcp\n${lease}\ngreenfield> dhcp renew\n${lease}\ngreenfield> dhcp show\n${lease}\n`));
     assert.match(output, /possible IPv4 address conflict; configuration unchanged/);

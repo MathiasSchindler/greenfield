@@ -46,7 +46,7 @@ const u8 *rtl8168_rx_data(u8 loan);
 void rtl8168_rx_return(u8 loan);
 #endif
 #ifdef UEFI_RTL8168_MSI
-void rtl8168_enable_msi(u32 apic_id);
+void rtl8168_enable_msi(void);
 bool rtl8168_msi(void);
 void rtl8168_arm(void);
 void rtl8168_disarm(void);

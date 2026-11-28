@@ -50,7 +50,7 @@ async function trial(image, label) {
         "-machine", "q35,accel=tcg", "-cpu", "qemu64,+rdrand", "-m", "64M", "-smp", "1",
         "-nodefaults", "-monitor", "none", "-display", "none", "-serial", "stdio", "-no-reboot",
         "-kernel", resolve(image), "-netdev", `user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:${port}-10.0.2.15:${port}`,
-        "-device", `virtio-net-pci,netdev=gf,disable-modern=on,event_idx=${noEventIndex ? "off" : "on"}`,
+        "-device", `virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6,event_idx=${noEventIndex ? "off" : "on"}`,
         ...linkBuffer,
         ...(trace ? ["-object", `filter-dump,id=trace,netdev=gf,file=${trace}-${label}.pcap,maxlen=96`] : []),
     ], { stdio: ["pipe", "pipe", "inherit"], signal: deadline });

@@ -1,11 +1,13 @@
 #include "rtl8168.h"
-#include "cpu_offsets.h"
+#ifdef UEFI_RTL8168_MSI
+#include "pci_irq.h"
+#include "net.h"
+#endif
 #ifdef UEFI_RTL8168_NET
 #include "kernel.h"
 #endif
 
-enum { PCI_COMMAND_MEMORY = 2, PCI_STATUS_CAPS = 0x10, PCI_CAP_PM = 1,
-       PCI_CAP_MSI = 5, PCI_CAP_PCIE = 0x10, PCI_CAP_MSIX = 0x11 };
+enum { PCI_COMMAND_MEMORY = 2 };
 enum { MAC_ADDRESS = 0, CHIP_COMMAND = 0x37, TX_CONFIG = 0x40, PHY_STATUS = 0x6c };
 enum { PHY_FULL_DUPLEX = 1, PHY_LINK_UP = 2, PHY_SPEED_10 = 4, PHY_SPEED_100 = 8, PHY_SPEED_1000_FULL = 16,
        PHY_SPEED_MASK = PHY_SPEED_10 | PHY_SPEED_100 | PHY_SPEED_1000_FULL };
@@ -15,29 +17,16 @@ bool rtl8168_matches(const PciDevice *dev) {
 }
 
 static void read_caps(const PciDevice *dev, BootRtl8168Info *info) {
-    if (!(info->pci_status & PCI_STATUS_CAPS)) return;
-    u8 at = (u8)pci_read32(dev, 0x34);
-    u64 seen = 0;
-    while (at) {
-        if (at < 0x40 || at % 4 || (seen & (1ull << (at / 4)))) {
-            info->power = BOOT_RTL8168_POWER_UNKNOWN;
-            return;
-        }
-        seen |= 1ull << (at / 4);
-        u32 cap = pci_read32(dev, at);
-        switch ((u8)cap) {
-        case PCI_CAP_PM:
-            if (at <= 0xf8) {
-                u32 pmcsr = pci_read32(dev, (usize)at + 4);
-                if (pmcsr != (u32)-1) info->power = (u8)(pmcsr & 3);
-            }
-            break;
-        case PCI_CAP_MSI: info->msi = at; break;
-        case PCI_CAP_PCIE: info->pcie = at; break;
-        case PCI_CAP_MSIX: info->msix = at; break;
-        }
-        at = (u8)(cap >> 8);
+    u64 caps;
+    if (!pci_capabilities(dev, &caps)) return;
+    u8 pm = pci_capability(dev, caps, PCI_CAP_PM);
+    if (pm && pm <= 0xf8) {
+        u32 pmcsr = pci_read32(dev, (usize)pm + 4);
+        if (pmcsr != (u32)-1) info->power = (u8)(pmcsr & 3);
     }
+    info->msi = pci_capability(dev, caps, PCI_CAP_MSI);
+    info->pcie = pci_capability(dev, caps, PCI_CAP_PCIE);
+    info->msix = pci_capability(dev, caps, PCI_CAP_MSIX);
 }
 
 void rtl8168_read_pci(const PciDevice *dev, BootRtl8168Info *info) {
@@ -534,8 +523,8 @@ enum {
     IRQ_RX = 0x01 | 0x02 | 0x10, IRQ_TX = 0x04 | 0x08,
     IRQ_EVENTS = IRQ_RX | IRQ_TX | IRQ_LINK_CHANGE,
 };
-static u8 msi_capability;
-static u32 msi_apic = (u32)-1;
+static PciInterrupt interrupt;
+static bool msi_requested;
 #endif
 
 static i64 rtl_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void),
@@ -564,10 +553,9 @@ bool rtl8168_stop(void) {
     restart_after_tx = false;
     if (active) {
 #ifdef UEFI_RTL8168_MSI
-        if (msi_capability) {
+        if (interrupt.route.cpu) {
             rtl8168_disarm();
-            pci_disable_msi(nic.dev, msi_capability);
-            msi_capability = 0;
+            pci_interrupt_stop(nic.dev, &interrupt);
         }
 #endif
         stop_dma(&nic, true);
@@ -587,7 +575,7 @@ void rtl8168_retry_stopped_tx(void) {
     rtl8168_read_pci(nic.dev, &info);
     i64 status = rtl_start(nic.dev, nic.mmio, &info, nic.now, mac_address);
 #ifdef UEFI_RTL8168_MSI
-    if (!status && msi_apic != (u32)-1) rtl8168_enable_msi(msi_apic);
+    if (!status && msi_requested) rtl8168_enable_msi();
 #endif
     serial_text(status ? "kernel: RTL8168H restart failed after TX stall\n" :
                          "kernel: RTL8168H restarted after TX stall\n");
@@ -617,14 +605,17 @@ static bool tx_interrupt_needed(void) {
     return tx_wait;
 }
 
-void rtl8168_enable_msi(u32 apic_id) {
-    msi_apic = apic_id;
-    msi_capability = pci_enable_msi(nic.dev, apic_id, RTL8168_VECTOR);
-    serial_text(msi_capability ? "kernel: RTL8168H MSI enabled\n" :
-                                 "kernel: RTL8168H MSI unavailable; polling\n");
+static void rtl8168_wake(void *context) { (void)context; net_msi_interrupt_ack(); }
+
+void rtl8168_enable_msi(void) {
+    msi_requested = true;
+    /* This path runs after the experimental NIC is live; do not size BARs. */
+    bool enabled = pci_interrupt_start(nic.dev, &interrupt, false, rtl8168_wake, 0);
+    serial_text(enabled ? "kernel: RTL8168H MSI enabled\n" :
+                          "kernel: RTL8168H MSI unavailable; polling\n");
 }
 
-bool rtl8168_msi(void) { return active && msi_capability; }
+bool rtl8168_msi(void) { return active && interrupt.route.cpu; }
 
 void rtl8168_disarm(void) {
     if (!rtl8168_msi()) return;

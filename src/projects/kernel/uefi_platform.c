@@ -12,17 +12,14 @@
 enum {
     FB_PAGES = UEFI_GOP_APERTURE / PAGE,
     XHCI_CPU_APERTURE = MiB, XHCI_MMIO_BYTES = XHCI_CONTROLLERS * XHCI_CPU_APERTURE,
-    AMDVI_APERTURE = 16 * KiB, USB_MMIO_TABLES = (XHCI_MMIO_BYTES + AMDVI_APERTURE + LARGE_PAGE - 1) / LARGE_PAGE,
+    AMDVI_APERTURE = 16 * KiB, RTL8168_OFFSET = XHCI_MMIO_BYTES + AMDVI_APERTURE,
+    USB_MMIO_TABLES = (RTL8168_OFFSET + PAGE + LARGE_PAGE - 1) / LARGE_PAGE,
 };
 #define FB_VIRTUAL (1ull << 39)
 #define XHCI_VIRTUAL (2ull << 39)
-#define ECAM_VIRTUAL (3ull << 39)
-enum { RTL8168_PD_SLOT = 256 * MiB / LARGE_PAGE };
-#define RTL8168_VIRTUAL (ECAM_VIRTUAL + RTL8168_PD_SLOT * LARGE_PAGE)
+#define RTL8168_VIRTUAL (XHCI_VIRTUAL + RTL8168_OFFSET)
 static _Alignas(PAGE) u64 fb_pdpt[512], fb_pd[512], fb_pt[FB_PAGES];
 static _Alignas(PAGE) u64 usb_pdpt[512], usb_pd[512], usb_pt[USB_MMIO_TABLES][512];
-static _Alignas(PAGE) u64 ecam_pdpt[512], ecam_pd[512], ecam_edge[2][512];
-static _Alignas(PAGE) u64 rtl8168_pt[512];
 static const AcpiInfo *uefi_devices;
 static PciDevice uefi_xhci[XHCI_CONTROLLERS];
 static u32 uefi_xhci_count;
@@ -113,27 +110,7 @@ void uefi_pci_init(const AcpiInfo *info, bool qemu, void (*record)(const PciDevi
     (void)ambiguous;
 #endif
     const PciEcam *range = &info->ecam;
-    usize first = (usize)range->first_bus << 20, end = ((usize)range->last_bus + 1) << 20;
-    if (range->base + first < PHYS_LOW_LIMIT) panic("PCI ECAM overlaps low memory");
-    const u64 flags = PTE_WRITE | PTE_PRESENT | PTE_NX | PTE_UNCACHED;
-    vm_set_kernel_slot(3, (u64)ecam_pdpt | PTE_WRITE | PTE_PRESENT);
-    ecam_pdpt[0] = (u64)ecam_pd | PTE_WRITE | PTE_PRESENT;
-    // The leaf PTE controls whether the BAR mapping is writable.
-    ecam_pd[RTL8168_PD_SLOT] = (u64)rtl8168_pt | PTE_WRITE | PTE_PRESENT;
-    u32 edge = 0;
-    for (usize off = first / LARGE_PAGE * LARGE_PAGE; off < end; off += LARGE_PAGE) {
-        u64 physical = range->base + off;
-        if (off >= first && end - off >= LARGE_PAGE && physical % LARGE_PAGE == 0) {
-            ecam_pd[off / LARGE_PAGE] = physical | flags | PDE_LARGE;
-        } else {
-            if (edge >= 2) panic("unsupported PCI ECAM alignment");
-            u64 *pt = ecam_edge[edge++];
-            ecam_pd[off / LARGE_PAGE] = (u64)pt | PTE_WRITE | PTE_PRESENT;
-            for (usize p = max_size(first, off); p < min_size(end, off + LARGE_PAGE); p += PAGE)
-                pt[(p - off) / PAGE] = (range->base + p) | flags;
-        }
-    }
-    vm_activate_kernel();
+    if (!pci_ecam_init(range)) panic("invalid PCI ECAM aperture");
     serial_text("kernel: PCI ECAM base=0x");
     console_hex(range->base, 16);
     serial_text(" buses=");
@@ -141,7 +118,7 @@ void uefi_pci_init(const AcpiInfo *info, bool qemu, void (*record)(const PciDevi
     console_byte('-');
     console_hex(range->last_bus, 2);
     console_byte('\n');
-    pci_enumerate((volatile u8 *)ECAM_VIRTUAL, range, uefi_record_pci);
+    pci_enumerate(uefi_record_pci);
 }
 
 static bool uefi_device_mmio_range(u64 bar, usize size) {
@@ -158,16 +135,15 @@ static bool uefi_device_mmio_range(u64 bar, usize size) {
     return true;
 }
 
+static volatile u8 *uefi_map_usb(usize offset, u64 address, usize size, bool write);
+
 static volatile u8 *uefi_rtl8168_map(u64 bar, bool write) {
     if (bar >= (1ull << 32) || !uefi_device_mmio_range(bar, PAGE)) return 0;
-    rtl8168_pt[0] = bar | PTE_PRESENT | PTE_NX | PTE_UNCACHED | (write ? PTE_WRITE : 0);
-    __asm__ volatile("invlpg (%0)" :: "r"(RTL8168_VIRTUAL) : "memory");
-    return (volatile u8 *)RTL8168_VIRTUAL;
+    return uefi_map_usb(RTL8168_OFFSET, bar, PAGE, write);
 }
 
 static void uefi_rtl8168_unmap(void) {
-    rtl8168_pt[0] = 0;
-    __asm__ volatile("invlpg (%0)" :: "r"(RTL8168_VIRTUAL) : "memory");
+    (void)uefi_map_usb(RTL8168_OFFSET, 0, PAGE, false);
 }
 
 void uefi_rtl8168_read(BootRtl8168Info *info) {
@@ -211,7 +187,8 @@ static volatile u8 *uefi_map_usb(usize offset, u64 address, usize size, bool wri
         usb_pt[at / LARGE_PAGE][at % LARGE_PAGE / PAGE] = address ? (address + i) |
             (write ? PTE_WRITE : 0) | PTE_PRESENT | PTE_NX | PTE_UNCACHED : 0;
     }
-    vm_activate_kernel();
+    for (usize i = 0; i < size; i += PAGE)
+        __asm__ volatile("invlpg (%0)" :: "r"(XHCI_VIRTUAL + offset + i) : "memory");
     return (volatile u8 *)(XHCI_VIRTUAL + offset);
 }
 
@@ -219,7 +196,7 @@ static volatile u8 *uefi_map_usb(usize offset, u64 address, usize size, bool wri
 static u64 amd_dma_base(const AmdIommu *unit) {
     u32 bus = unit->requester >> 8;
     if (bus < uefi_devices->ecam.first_bus || bus > uefi_devices->ecam.last_bus) return 0;
-    PciDevice dev = {.config = (volatile u8 *)(ECAM_VIRTUAL + ((usize)unit->requester << 12))};
+    PciDevice dev = pci_device((u8)bus, (u8)(unit->requester >> 3 & 31), (u8)(unit->requester & 7));
     u32 cap = unit->capability;
     u64 base = (u64)pci_read32(&dev, cap + 8) << 32 | (pci_read32(&dev, cap + 4) & ~0x3fffu);
     if ((pci_read32(&dev, 0) & 0xffffu) != 0x1022 || pci_read32(&dev, 8) >> 16 != 0x0806 ||
@@ -233,13 +210,9 @@ static u16 pci_requester(const PciDevice *dev) {
 }
 
 static bool quiesce_requester(const PciDevice *dev) {
-    u32 pcie = 0, cap = pci_read32(dev, 0x34) & 0xff;
-    for (u32 steps = 0; steps < 48 && cap; steps++) {
-        if (cap < 0x40 || cap > 0xfc || cap % 4) return false;
-        u32 value = pci_read32(dev, cap);
-        if ((value & 0xff) == 0x10) { pcie = cap; break; }
-        cap = value >> 8 & 0xff;
-    }
+    u64 caps;
+    if (!pci_capabilities(dev, &caps)) return false;
+    u32 pcie = pci_capability(dev, caps, PCI_CAP_PCIE);
     if ((!pcie && !efi_qemu) || pcie > 0xf4) return false;
     if (pcie && pci_read32(dev, pcie + 8) & (1u << 9)) return false; /* Phantom functions */
     for (u32 steps = 0, pos = 0x100; steps < 960 && pos; steps++) {
@@ -367,7 +340,7 @@ void uefi_rtl8168_net_init(void) {
             if (!status) {
                 net_select_rtl8168();
 #ifdef UEFI_RTL8168_MSI
-                rtl8168_enable_msi(lapic_id());
+                rtl8168_enable_msi();
 #endif
                 serial_text(net_link() ? "kernel: RTL8168H ready, link up\n" :
                                          "kernel: RTL8168H ready, link down\n");
@@ -415,7 +388,6 @@ void uefi_keyboard_init(void) {
     serial_text("kernel: experimental xHCI DMA preflight passed\n");
 #endif
     BootUsbInput devices = {0};
-    const u32 apic = lapic_id();
     for (u32 i = 0; i < uefi_xhci_count && !(devices.keyboard.port && devices.mouse.port); i++) {
         const PciDevice *dev = &uefi_xhci[i];
         const char *failure;
@@ -434,7 +406,7 @@ void uefi_keyboard_init(void) {
         else if (!xhci_prepare(i)) failure = "no low memory for xHCI DMA buffers";
         else {
             volatile u8 *mmio = uefi_map_usb(i * XHCI_CPU_APERTURE, bar, size, true);
-            failure = xhci_input_start(i, dev, mmio, size, apic, XHCI_VECTOR);
+            failure = xhci_input_start(i, dev, mmio, size);
         }
         if (failure) {
             serial_text("kernel: USB xHCI: ");

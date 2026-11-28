@@ -7,8 +7,7 @@
 enum { XHCI_QEMU_APERTURE = 16 * 1024, XHCI_LENOVO_APERTURE = 32 * 1024, XHCI_CONTROLLERS = 3 };
 
 bool xhci_prepare(u32 index);
-const char *xhci_input_start(u32 index, const PciDevice *dev, volatile void *bar, usize size,
-                             u32 apic_id, u8 vector);
+const char *xhci_input_start(u32 index, const PciDevice *dev, volatile void *bar, usize size);
 int xhci_keyboard_read(void);
 void xhci_input_info(BootUsbInput *out);
 bool xhci_claims(u8 bus, u8 slot, u8 function);

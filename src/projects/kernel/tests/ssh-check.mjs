@@ -61,7 +61,7 @@ try {
         "-nodefaults", "-monitor", "none", "-display", "none", "-serial", "stdio", "-no-reboot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
         "-netdev", `user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:${port}-10.0.2.15:2222`,
-        "-device", "virtio-net-pci,netdev=gf,disable-modern=on",
+        "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6",
     ], { stdio: ["pipe", "pipe", "inherit"], signal: deadline });
     guest.on("error", err => { guestFailure = err; });
     guest.stdin.on("error", err => { guestFailure ??= err; });

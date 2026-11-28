@@ -245,7 +245,7 @@ endif
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
-OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o random.o process.o scheduler.o query.o elf.o ramfs.o pci.o virtio_net.o rtl8168.o images.o)
+OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o random.o process.o scheduler.o query.o elf.o ramfs.o pci.o pci_caps.o pci_irq.o virtio_pci.o virtio_net.o rtl8168.o images.o)
 ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
@@ -267,7 +267,8 @@ KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_BOOT_TRACE)),-DUEFI_BOOT_TRACE)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-DGREENFIELD_DOCS_BENCH_TRACE)
 KERNEL_LINK := --defsym=kernel_load_base=0x2000000 -e uefi_entry
 QEMU_BOOT := sh uefi-qemu.sh "$(EFI_DIR)" "$(BUILD)/esp" "$(QEMU)"
-QEMU_BOOT_ARGS := -device VGA -device qemu-xhci,id=xhci,msi=on,msix=off -device usb-kbd,bus=xhci.0,port=2
+KERNEL_XHCI_MSIX ?= on
+QEMU_BOOT_ARGS := -device VGA -device qemu-xhci,id=xhci,msi=on,msix=$(KERNEL_XHCI_MSIX) -device usb-kbd,bus=xhci.0,port=2
 QEMU_MEMORY := 128M
 else
 QEMU_BOOT := "$(QEMU)"
@@ -393,7 +394,7 @@ kernel-gnd-run: $(IMAGE)
 	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" gnd \
 		"$(KERNEL_GND_PORT)" $(QEMU_BOOT) $(QEMU_ARGS) \
 		-drive "if=none,id=gnddisk,format=raw,readonly=on,file=$(GND_DISK)" \
-		-device virtio-blk-pci,drive=gnddisk,disable-modern=on
+		-device virtio-blk-pci,drive=gnddisk,disable-legacy=on,num-queues=2
 
 kernel-gnd-check: $(IMAGE)
 ifeq ($(strip $(GND_SNAPSHOT)),)
@@ -417,7 +418,7 @@ ifeq ($(KERNEL_DOCS_TLS),1)
 	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" docs-tls \
 		"$(KERNEL_DOCS_PORT)" $(QEMU_BOOT) $(QEMU_ARGS) \
 		-drive "if=none,id=docscreds,format=raw,readonly=on,file=$(KERNEL_DOCS_CREDENTIALS)" \
-		-device virtio-blk-pci,drive=docscreds,disable-modern=on
+		-device virtio-blk-pci,drive=docscreds,disable-legacy=on,num-queues=2
 else
 	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" "$(KERNEL_NETWORK)" \
 		"$(KERNEL_DOCS_PORT)" $(QEMU_BOOT) $(QEMU_ARGS)
@@ -498,14 +499,14 @@ $(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drive
 $(BUILD)/kernel.o: drivers/virtio_blk.h
 $(BUILD)/kernel.o: drivers/amdvi.h
 
-$(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h $(KERNEL_PRIVATE_HEADERS) port.h Makefile | $(BUILD)
+$(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h drivers/virtio_pci.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl8168.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/net.o: drivers/amdvi.h
-$(BUILD)/vm.o: vm.c $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makefile | $(BUILD)
+$(BUILD)/vm.o: vm.c pci.h $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/random.o: random.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
@@ -537,10 +538,16 @@ $(BUILD)/uefi-memory-check: tests/uefi-memory-check.c vm.c acpi.c acpi.h $(KERNE
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -ffunction-sections \
 		-DGREENFIELD_UEFI -I. -I$(SHARED) -Wl,--gc-sections tests/uefi-memory-check.c vm.c acpi.c -o $@
 
-$(BUILD)/pci.o: pci.c pci.h port.h $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/pci.o: pci.c pci.h port.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/pci_caps.o: pci_caps.c pci.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h drivers/rtl815x.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/pci_irq.o: pci_irq.c pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h drivers/rtl815x.h kernel.h pci.h pci_irq.h cpu.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(addprefix $(BUILD)/,rtl8152.o rtl8153.o rtl815x.o): $(BUILD)/%.o: drivers/%.c drivers/rtl815x.h drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
@@ -558,10 +565,13 @@ $(BUILD)/rtl815x-check: tests/rtl815x-check.c $(RTL815X_SOURCES) drivers/rtl815x
 $(BUILD)/uefi_platform.o: uefi_platform.c uefi_platform.h $(KERNEL_PRIVATE_HEADERS) pci.h acpi.h drivers/amdvi.h drivers/rtl8168.h drivers/xhci.h $(SHARED)/rtl8168_info.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h cpu.h cpu_offsets.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+$(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h drivers/virtio_pci.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_NET_TX_FAULT)),-DNET_TX_FAULT_TEST) -c $< -o $@
 
-$(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h kernel.h cpu_offsets.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/virtio_pci.o: drivers/virtio_pci.c drivers/virtio_pci.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h kernel.h net.h cpu.h cpu_offsets.h pci.h pci_irq.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 .PHONY: kernel-rtl8168-check
@@ -570,13 +580,13 @@ kernel-rtl8168-check: $(BUILD)/rtl8168-check $(BUILD)/rtl8168-net-check
 	$(BUILD)/rtl8168-net-check
 	@echo 'PASS: RTL8168H diagnostics, bounded DMA exchange, and polled Ethernet'
 
-$(BUILD)/rtl8168-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h pci.h $(SHARED)/rtl8168_info.h $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/rtl8168-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h pci_caps.c pci.h $(SHARED)/rtl8168_info.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_TEST -I. -I$(SHARED) \
-		tests/rtl8168-check.c drivers/rtl8168.c -o $@
+		tests/rtl8168-check.c drivers/rtl8168.c pci_caps.c -o $@
 
-$(BUILD)/rtl8168-net-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h kernel.h net.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/rtl8168-net-check: tests/rtl8168-check.c drivers/rtl8168.c drivers/rtl8168.h kernel.h net.h pci.h pci_caps.c $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL8168_NET $(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-DUEFI_RTL8168_RX_LOAN) $(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-DUEFI_RTL8168_TX_SG) -I. -I$(SHARED) \
-		tests/rtl8168-check.c drivers/rtl8168.c -o $@
+		tests/rtl8168-check.c drivers/rtl8168.c pci_caps.c -o $@
 
 $(BUILD)/ramfs.o: ramfs.c ramfs.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@

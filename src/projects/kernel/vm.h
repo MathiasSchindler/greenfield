@@ -51,6 +51,7 @@ UefiRam uefi_memory_init(const UefiBoot *boot);
 #endif
 
 u64 *page_try_alloc(void);
+u64 *vm_permanent_page(void);
 void page_free(u64 *page);
 void vm_activate(const VmSpace *s);
 i64 vm_load(VmSpace *s, const u8 *image, const u8 *end, usize *entry);

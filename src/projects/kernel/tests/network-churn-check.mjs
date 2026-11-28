@@ -517,7 +517,7 @@ async function startGuest() {
         await once(fixture, "listening", { signal: deadline });
         guest = spawn(engine, [...args, "-netdev",
             `stream,id=gf,addr.type=inet,addr.host=${loopback},addr.port=${fixture.address().port}`,
-            "-device", "virtio-net-pci,netdev=gf,disable-modern=on"], options);
+            "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6"], options);
     }
     guest.stdin.on("error", error => { failure ??= error; });
     guest.on("error", error => { failure ??= error; });

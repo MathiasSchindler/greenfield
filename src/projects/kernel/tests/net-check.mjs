@@ -14,7 +14,8 @@ await new Promise((resolve, reject) => server.close(err => err ? reject(err) : r
 
 const child = spawn(qemu, [...args,
     "-netdev", `user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:${port}-10.0.2.15:18443`,
-    "-device", "virtio-net-pci,netdev=gf,disable-modern=on",
+    "-device", "pcie-root-port,id=nic-port,chassis=1",
+    "-device", "virtio-net-pci,bus=nic-port,netdev=gf,disable-legacy=on,mq=on,vectors=6",
 ], { stdio: ["pipe", "pipe", "inherit"] });
 let output = "", response = "", phase = 0, connection, failure;
 const expected = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" +
@@ -47,7 +48,7 @@ child.stdout.on("data", chunk => {
         phase = 1;
         child.stdin.write("netprobe fault\n");
     }
-    if (phase === 1 && output.includes("netprobe fault\nexit status 134\ngreenfield> ")) {
+    if (phase === 1 && /netprobe fault\n(?:kernel: virtio-net modern PCI MMIO \+ MSI-X[^\n]*\n)?exit status 134\ngreenfield> /.test(output)) {
         phase = 2;
         child.stdin.write("netprobe\n");
     }
@@ -66,8 +67,9 @@ child.on("close", status => {
     clearTimeout(deadline);
     connection?.destroy();
     process.stdout.write(output);
-    if (failure || status !== 33 || phase !== 5 || !output.includes("netprobe: ARP reply sent\n")) {
-        console.error("FAIL: expected guest ARP reply, exact HTTP response, virtio IRQ and clean shutdown", failure ?? status);
+    if (failure || status !== 33 || phase !== 5 || !output.includes("netprobe: ARP reply sent\n") ||
+        !output.includes("kernel: virtio-net modern PCI MMIO + MSI-X")) {
+        console.error("FAIL: expected guest ARP reply, exact HTTP response, virtio MSI-X and clean shutdown", failure ?? status);
         process.exitCode = 1;
     } else console.log("PASS: user fault released TCP endpoint; replacement served HTTP over interrupt-driven virtio");
 });

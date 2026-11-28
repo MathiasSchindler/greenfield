@@ -16,9 +16,9 @@ const { port } = reservation.address();
 await new Promise((ok, reject) => reservation.close(error => error ? reject(error) : ok()));
 const origin = `https://${host}:${port}`;
 const network = ["-netdev", `user,id=gf,restrict=on,hostfwd=tcp:${host}:${port}-10.0.2.15:${port}`,
-    "-device", "virtio-net-pci,netdev=gf,disable-modern=on"];
+    "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6"];
 const drive = readOnly => ["-drive", `if=none,id=docscreds,format=raw,readonly=${readOnly},file=${disk}`,
-    "-device", "virtio-blk-pci,drive=docscreds,disable-modern=on"];
+    "-device", "virtio-blk-pci,drive=docscreds,disable-legacy=on,num-queues=2"];
 
 async function run(args, extra, test, background = false) {
     const guest = spawn(qemu, [...args, ...network, ...extra], { stdio: ["pipe", "pipe", "inherit"], signal: deadline });

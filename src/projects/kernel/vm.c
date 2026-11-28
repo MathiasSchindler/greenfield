@@ -1,4 +1,5 @@
 #include "vm.h"
+#include "pci.h"
 #include "cpu_offsets.h"
 #include "kernel.h"
 #include "kernel_boot.h"
@@ -343,6 +344,12 @@ UefiRam uefi_memory_init(const UefiBoot *boot) {
 #endif
 
 bool vm_all_pages_reclaimed(void) { return !live_pages; }
+u64 *vm_permanent_page(void) {
+    u64 *page = page_try_alloc();
+    if (page) { live_pages--; permanent_pages++; }
+    return page;
+}
+
 bool vm_mmio_range(usize start, usize size) {
     if (start < PHYS_LOW_LIMIT || !size || start % PAGE || size % PAGE ||
         start > PTE_ADDR || size - PAGE > PTE_ADDR - start) return false;
@@ -385,8 +392,9 @@ i64 vm_load(VmSpace *s, const u8 *image, const u8 *end, usize *entry) {
     s->root[256] = kernel_root[256];
 #ifdef GREENFIELD_UEFI
     s->root[1] = kernel_root[1];
-    s->root[3] = kernel_root[3];
 #endif
+    s->root[PCI_ECAM_SLOT] = kernel_root[PCI_ECAM_SLOT];
+    s->root[PCI_MMIO_SLOT] = kernel_root[PCI_MMIO_SLOT];
 #if defined(GREENFIELD_UEFI) || defined(EMU_RTL8153_NET)
     s->root[2] = kernel_root[2];
 #endif

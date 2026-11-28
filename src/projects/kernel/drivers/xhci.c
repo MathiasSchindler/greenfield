@@ -1,4 +1,5 @@
 #include "xhci.h"
+#include "pci_irq.h"
 #include "kernel.h"
 #ifdef GREENFIELD_UEFI
 #include "vm.h"
@@ -71,7 +72,8 @@ typedef struct Xhci {
     usize aperture;
     u32 event_at, event_cycle, context_words, probes;
     u16 stopped_command;
-    u8 msi_cap, usb2_speed_ids[256][4];
+    PciInterrupt irq;
+    u8 usb2_speed_ids[256][4];
     bool scan_fatal;
 } Xhci;
 
@@ -879,8 +881,10 @@ static const char *scan_keyboards(u32 ports, u32 slots, bool serial_only) {
     return serial_only || hc->keyboard.slot || hc->mouse.slot ? 0 : "no USB 2 boot input device found";
 }
 
-static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owned, u32 apic_id, u8 vector,
-                                  bool serial_only) {
+/* The console acknowledges controller events after waking. */
+static void xhci_wake(void *context) { (void)context; }
+
+static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owned, bool serial_only) {
     u32 length = hc->cap[0], hcs = get(hc->cap, 4), hcs2 = get(hc->cap, 8), hcc = get(hc->cap, 16);
     u32 ports = hcs >> 24, slots = (u32)min_size(hcs & 255, MAX_SLOTS);
     u32 db = get(hc->cap, 20) & ~3u, rt = get(hc->cap, 24) & ~31u;
@@ -905,7 +909,10 @@ static const char *start_keyboard(const PciDevice *info, u16 pci_cmd, bool *owne
     if (!wait_bits(hc->op, 0, 2, 0, 1000000000) || !wait_bits(hc->op, 4, 1 << 11, 0, 1000000000))
         return "controller reset timed out";
     if (!(get(hc->op, 8) & 1)) return "4 KiB controller pages unavailable";
-    if (!serial_only && !(hc->msi_cap = pci_enable_msi(info, apic_id, vector))) return "MSI unavailable";
+    if (!serial_only && !pci_interrupt_start(info, &hc->irq, true, xhci_wake, 0))
+        return "MSI-X and MSI unavailable";
+    if (!serial_only)
+        serial_text(hc->irq.msix.capability ? "kernel: xHCI MSI-X enabled\n" : "kernel: xHCI MSI enabled\n");
 
     if (!dma_buffer(hc->dma->command_trbs, sizeof hc->dma->command_trbs, 64) ||
         !dma_buffer(hc->dma->keyboard_trbs, sizeof hc->dma->keyboard_trbs, 64) ||
@@ -1002,15 +1009,14 @@ static void stop_host(void) {
 #endif
     put(hc->op, 0, 0);
     put(hc->intr, IMAN, 1);
-    if (hc->msi_cap) pci_disable_msi(hc->pci, hc->msi_cap);
+    pci_interrupt_stop(hc->pci, &hc->irq);
     pci_write16(hc->pci, 4, hc->stopped_command);
     if (!wait_bits(hc->op, 4, 1, 1, 1000000000) || (pci_read32(hc->pci, 4) & 4))
         serial_text("kernel: USB controller stop could not be confirmed; DMA buffers retained\n");
     hc->pci = 0;
 }
 
-static const char *start(const PciDevice *info, volatile void *bar, usize size,
-                         u32 apic_id, u8 vector, bool serial_only) {
+static const char *start(const PciDevice *info, volatile void *bar, usize size, bool serial_only) {
     hc->cap = bar;
     hc->aperture = size;
     u16 original = (u16)pci_read32(info, 4);
@@ -1022,7 +1028,7 @@ static const char *start(const PciDevice *info, volatile void *bar, usize size,
     hc->pci = info;
     hc->stopped_command = (u16)(command | 0x400u);
     if (!(original & 2)) pci_write16(info, 4, (u16)(original | 2u));
-    const char *failure = start_keyboard(info, command, &owned, apic_id, vector, serial_only);
+    const char *failure = start_keyboard(info, command, &owned, serial_only);
     if (owned) {
         if (failure
 #ifndef EMU_RTL8153_NET
@@ -1036,16 +1042,15 @@ static const char *start(const PciDevice *info, volatile void *bar, usize size,
     return failure;
 }
 
-const char *xhci_input_start(u32 index, const PciDevice *info, volatile void *bar, usize size,
-                             u32 apic_id, u8 vector) {
+const char *xhci_input_start(u32 index, const PciDevice *info, volatile void *bar, usize size) {
     if (index >= XHCI_CONTROLLERS || !hosts[index].dma) return "no controller DMA buffers";
     hc = &hosts[index];
-    return start(info, bar, size, apic_id, vector, false);
+    return start(info, bar, size, false);
 }
 
 #if defined(EMU_RTL8152) || defined(EMU_RTL8153_NET)
 const char *xhci_emu_test(const PciDevice *info, volatile void *bar, usize size) {
-    return start(info, bar, size, 0, 0, true);
+    return start(info, bar, size, true);
 }
 #endif
 

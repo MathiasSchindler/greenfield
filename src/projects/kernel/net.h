@@ -18,8 +18,8 @@ bool net_ready(void);
 void net_arm(void);
 void net_disarm(void);
 u32 net_irq(void);
-#ifdef UEFI_RTL8168_MSI
 bool net_msi(void);
+#ifdef UEFI_RTL8168_MSI
 bool net_msi_pending(void);
 void net_msi_interrupt_ack(void);
 #endif

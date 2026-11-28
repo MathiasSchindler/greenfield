@@ -46,12 +46,14 @@ Before enabling shared-address-space SMP threads, ASLR, or public TCP, remove th
 
 Make MSI-X the single interrupt architecture for both bare metal and QEMU development.
 
-- [ ] **Generalize PCIe BAR and capability handling in [pci.c](../src/projects/kernel/pci.c).** Lift capability-list walking (`PM`, `MSI`, `MSI-X`, `PCIe`) out of [rtl8168.c](../src/projects/kernel/drivers/rtl8168.c) and [xhci.c](../src/projects/kernel/drivers/xhci.c) into [pci.c](../src/projects/kernel/pci.c). Support reading, sizing, validating, and MMIO-mapping any 32-bit or 64-bit BAR (`BAR0`–`BAR5`) into kernel virtual space with uncached (`PTE_UNCACHED | PTE_NX`) mappings.
-- [ ] **Build a per-CPU IDT vector allocator and IRQ dispatch table.** Replace the static IRQ 9–12 and fixed device vector entries in [kernel.c](../src/projects/kernel/kernel.c) and [entry.S](../src/projects/kernel/entry.S) with a per-CPU allocator over vectors `0x30..0xef` and a per-CPU `(handler, context)` dispatch table.
-- [ ] **Implement an MSI-X subsystem.** Parse the PCIe MSI-X capability (`0x11`), map the MSI-X Table and Pending Bit Array (PBA) BARs, support per-vector masking/unmasking, target individual MSI-X entries to specific `(lapic_id, vector)` pairs, and guarantee clean disable/masking on driver teardown or device fault.
-- [ ] **Upgrade QEMU dev drivers to virtio 1.0 modern + MSI-X.** Replace legacy PCI I/O `virtio-net` and `virtio-blk` (`disable-modern=on`) with virtio 1.0 modern MMIO transport, MSI-X per-queue interrupts, and multiqueue support (`mq=on`). Verify that QEMU development runs use the exact same ECAM + MMIO BAR + MSI-X path as bare metal.
+- [x] **Generalize PCIe BAR and capability handling.** [The shared PCI code](../src/projects/kernel/pci.c) handles ECAM on Q35 and UEFI, validates and sizes 32-bit and 64-bit BARs, and maps the requested ranges uncached and non-executable. [Capability walking](../src/projects/kernel/pci_caps.c) is shared by the device drivers.
+- [x] **Build a per-CPU IDT vector allocator and IRQ dispatch table.** Device interrupts use dynamically allocated vectors `0x30..0xef` and per-CPU `(handler, context)` entries.
+- [x] **Implement an MSI-X subsystem.** [The shared PCI IRQ code](../src/projects/kernel/pci_irq.c) maps tables and pending-bit arrays, routes and masks individual entries, and disables MSI-X on teardown or fault. Legacy external interrupts retain their 8-bit APIC destination limit.
+- [x] **Upgrade QEMU dev drivers to virtio 1.0 modern + MSI-X.** Modern-only virtio net and block use the shared ECAM and BAR path. Net supports up to two RX/TX queue pairs; block supports two read-only request queues. Legacy PCI virtio remains for the in-tree emulator and polling fixture.
 
 **Done when:** `virtio-net` and `virtio-blk` run in QEMU with `disable-legacy=on`, delivering RX/TX and block completions over MSI-X to targeted CPUs without touching the 8259 PIC, and `xhci` uses the shared MSI/MSI-X allocator on UEFI.
+
+**Verification:** QEMU exercised separate RX and TX interrupt destinations, two block queues, and both xHCI MSI-X and MSI. End-to-end testing with a two-queue virtio-net backend and physical UEFI hardware remains outstanding.
 
 ---
 

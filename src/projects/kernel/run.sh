@@ -18,7 +18,7 @@ case "$network" in
     off) ;;
     outbound)
         printf 'Run `dhcp` at the guest prompt. Guest outbound traffic is enabled; no ports are forwarded.\n'
-        set -- "$@" -netdev user,id=gf -device virtio-net-pci,netdev=gf,disable-modern=on
+        set -- "$@" -netdev user,id=gf -device virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6
         ;;
     docs|docs-tls|gnd)
         case "$port" in
@@ -35,7 +35,7 @@ case "$network" in
         fi
         if [ "$network" != gnd ]; then printf 'RAM journal only.\n'; fi
         set -- "$@" -netdev "user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:$port" \
-            -device virtio-net-pci,netdev=gf,disable-modern=on
+            -device virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6
         ;;
     *) printf 'Invalid network profile: use off, outbound, docs, or gnd.\n' >&2; exit 2 ;;
 esac

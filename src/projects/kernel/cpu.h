@@ -7,6 +7,11 @@
 
 struct Space;
 struct BootChain;
+typedef void IrqHandler(void *context);
+typedef struct IrqEntry {
+    IrqHandler *handler;
+    void *context;
+} IrqEntry;
 
 /* The integer registers followed by the IRETQ frame in entry.S. */
 typedef struct SysFrame {
@@ -61,6 +66,9 @@ typedef struct Cpu {
     u64 gdt[7];
     Tss tss;
     Gate idt[256];
+    IrqEntry *irqs;
+    bool irq_lock;
+    u8 irq_next;
 } Cpu;
 _Static_assert(__builtin_offsetof(Cpu, syscall_stack) == CPU_SYSCALL_STACK &&
                __builtin_offsetof(Cpu, self) == CPU_SELF &&
@@ -70,6 +78,15 @@ _Static_assert(__builtin_offsetof(Cpu, syscall_stack) == CPU_SYSCALL_STACK &&
 
 enum { WORK_VECTOR = 0xf0, DISPATCH_VECTOR = 0xf1, QUANTUM_VECTOR = 0xf2, LAPIC_SPURIOUS = 0xff };
 
+typedef struct IrqRoute {
+    Cpu *cpu;
+    u32 apic_id;
+    u8 vector;
+} IrqRoute;
+bool irq_allocate(u32 cpu_index, IrqHandler *handler, void *context, IrqRoute *route);
+void irq_release(IrqRoute *route);
+u32 irq_cpu_count(void);
+void irq_notify_boot_cpu(void);
 void lapic_eoi(void);
 u32 lapic_id(void);
 void lapic_timer(u64 ns);

@@ -94,9 +94,9 @@ try {
 
     const network = ["-netdev",
         `user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:${port}-10.0.2.15:${port}`,
-        "-device", "virtio-net-pci,netdev=gf,disable-modern=on"];
+        "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6"];
     const drive = readOnly => ["-drive", `if=none,id=gnddisk,format=raw,readonly=${readOnly},file=${disk}`,
-        "-device", "virtio-blk-pci,drive=gnddisk,disable-modern=on"];
+        "-device", "virtio-blk-pci,drive=gnddisk,disable-legacy=on,num-queues=2"];
     if (!snapshot) {
         const negativeDeadline = AbortSignal.timeout(duration * 1000);
         startGuest([...boot, ...drive("off")], negativeDeadline);
@@ -117,6 +117,7 @@ try {
     const started = performance.now();
     guest.stdin.write(`gnd ${port}${ap ? " --ap" : ""}${ram ? " --ram" : ""}${noCache ? " --no-cache" : ""} &\n`);
     await until(() => output.includes(`http://127.0.0.1:${port}/`), deadline, "GND listener");
+    assert.match(output, /kernel: virtio-blk modern PCI MMIO \+ MSI-X \(2 queues\)/);
     const startupMs = performance.now() - started;
     const health = async () => JSON.parse((await request(port, "/health", deadline)).body);
     const beforeQuery = await health();

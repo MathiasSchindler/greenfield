@@ -59,7 +59,7 @@ const downstream = fault !== "0" ? [] : [
 if (iommu) downstream.push("-device", iommu === "isolated" ? "amd-iommu,dma-remap=on,intremap=off" : "amd-iommu");
 if (iommu === "isolated") downstream.push("-trace", "enable=amdvi_page_fault");
 if (bootDhcp) downstream.push("-netdev", `user,id=dhcp,restrict=on${noDhcp ? ",ipv4=off" : ""}`,
-    "-device", "virtio-net-pci,netdev=dhcp,disable-modern=on");
+    "-device", "virtio-net-pci,netdev=dhcp,disable-legacy=on,mq=on,vectors=6");
 let benchPort;
 if (benchProfile) {
     const listener = createServer().listen(0, "127.0.0.1");
@@ -68,7 +68,7 @@ if (benchProfile) {
     await new Promise(resolve => listener.close(resolve));
     downstream.push("-netdev", "user,id=bench,restrict=on,net=10.203.17.0/24,host=10.203.17.1," +
         `dhcpstart=10.203.17.2,hostfwd=tcp:127.0.0.1:${benchPort}-10.203.17.2:18445`,
-        "-device", "virtio-net-pci,netdev=bench,disable-modern=on");
+        "-device", "virtio-net-pci,netdev=bench,disable-legacy=on,mq=on,vectors=6");
 }
 if (["active", "isolated"].includes(iommu))
     downstream.push("-qtest", `unix:${qtest},server=on,wait=off`, "-qtest-log", "/dev/null");
@@ -272,6 +272,8 @@ async function checkShell(command) {
     if (iommu === "isolated")
         assert.match(output, /^kernel: AMD-Vi isolates xHCI; other requesters passthrough$/m);
     assert.match(output, /kernel: USB HID boot keyboard ready\n/);
+    if (qemu.includes("qemu-xhci,id=xhci,msi=on,msix=on")) assert.match(output, /kernel: xHCI MSI-X enabled\n/);
+    if (qemu.includes("qemu-xhci,id=xhci,msi=on,msix=off")) assert.match(output, /kernel: xHCI MSI enabled\n/);
     assert.equal(output.match(/^kernel: probing USB keyboard$/gm)?.length, 1);
     if (Number(cpus) > 1) {
         const usbReady = output.indexOf("kernel: USB HID boot keyboard ready\n");

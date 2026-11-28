@@ -28,22 +28,18 @@
 #ifdef UEFI_AMDVI
 #include "drivers/amdvi.h"
 #endif
-extern void xhci_entry(void);
 #endif
 
 enum { QEMU_EXIT = 0xf4, XAPIC_BROADCAST = 255, IO_APIC_MAX = 4 };
-enum { ROUTE_MASK = 1u << 16, NET_ROUTE = NET_VECTOR | (1u << 13) | (1u << 15) };
+enum { ROUTE_MASK = 1u << 16, NET_ROUTE = (1u << 13) | (1u << 15) };
 #define IO_APIC_WINDOW 0xfebf0000u
 extern const u8 __kernel_stack[], __kernel_stack_top[], __trap_stack[], __trap_stack_top[];
 extern const u8 ap_trampoline_start[], ap_trampoline_end[], ap_pm_target[], ap_lm_target[], ap_gdt_base[];
 extern void (*const trap_entries[32])(void);
+extern void (*const device_irq_entries[DEVICE_VECTOR_END - DEVICE_VECTOR_FIRST])(void);
 extern const u64 boot_gdt[5];
 extern void syscall_entry(void);
-#ifdef UEFI_RTL8168_MSI
-extern void rtl8168_entry(void);
-#endif
 extern void serial_entry(void);
-extern void net_entry(void);
 extern void lapic_spurious_entry(void);
 extern void ap_work_entry(void);
 extern void dispatch_entry(void);
@@ -56,6 +52,7 @@ static struct IoApic {
     u32 first, pins;
 } ioapics[IO_APIC_MAX];
 static u32 ioapic_count, net_gsi;
+static IrqRoute net_route;
 static bool serial_routed;
 bool lapic_x2;
 #ifdef GREENFIELD_UEFI
@@ -348,8 +345,7 @@ static void save_pci(const PciDevice *dev) {
 
 static void scan_pci(void) {
     if (!pci_scanned) {
-        const PciEcam legacy = {.last_bus = 255};
-        pci_enumerate(0, &legacy, save_pci);
+        pci_enumerate(save_pci);
         pci_scanned = true;
     }
 }
@@ -362,12 +358,10 @@ static u8 pci_driver(const BootPciInfo *dev) {
 #ifdef GREENFIELD_UEFI
     if (xhci_claims(dev->bus, dev->slot, dev->function)) return BOOT_PCI_XHCI;
 #endif
-    if (!dev->bus && !dev->function) {
-        if (dev->slot == virtio_net_slot()) return BOOT_PCI_VIRTIO_NET;
+    if (virtio_net_claims(dev->bus, dev->slot, dev->function)) return BOOT_PCI_VIRTIO_NET;
 #if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
-        if (dev->slot == virtio_blk_slot()) return BOOT_PCI_VIRTIO_BLOCK;
+    if (virtio_blk_claims(dev->bus, dev->slot, dev->function)) return BOOT_PCI_VIRTIO_BLOCK;
 #endif
-    }
     return BOOT_PCI_UNCLAIMED;
 }
 
@@ -481,17 +475,12 @@ static void traps_init(Cpu *cpu) {
     __asm__ volatile("ltr %0" :: "r"((u16)0x28) : "memory");
 
     for (u32 i = 0; i < 32; i++) cpu->idt[i] = interrupt_gate(trap_entries[i], 1);
-#ifdef UEFI_RTL8168_MSI
-    cpu->idt[RTL8168_VECTOR] = interrupt_gate(rtl8168_entry, 0);
-#endif
     cpu->idt[SERIAL_VECTOR] = interrupt_gate(serial_entry, 0);
-    cpu->idt[NET_VECTOR] = interrupt_gate(net_entry, 0);
+    for (u32 i = DEVICE_VECTOR_FIRST; i < DEVICE_VECTOR_END; i++)
+        cpu->idt[i] = interrupt_gate(device_irq_entries[i - DEVICE_VECTOR_FIRST], 0);
     cpu->idt[WORK_VECTOR] = interrupt_gate(ap_work_entry, 0);
     cpu->idt[DISPATCH_VECTOR] = interrupt_gate(dispatch_entry, 0);
     cpu->idt[QUANTUM_VECTOR] = interrupt_gate(quantum_entry, 0);
-#ifdef GREENFIELD_UEFI
-    cpu->idt[XHCI_VECTOR] = interrupt_gate(xhci_entry, 0);
-#endif
     cpu->idt[LAPIC_SPURIOUS] = interrupt_gate(lapic_spurious_entry, 0);
     struct __attribute__((packed)) { u16 limit; u64 base; } idtr = {
         .limit = sizeof cpu->idt - 1, .base = (u64)cpu->idt
@@ -578,6 +567,52 @@ u32 lapic_id(void) { return lapic_x2 ? lapic_read(0x20) : lapic_read(0x20) >> 24
 
 void lapic_eoi(void) { lapic_write(LAPIC_EOI, 0); }
 
+u32 irq_cpu_count(void) { return secondary_count + 1; }
+
+static void irq_lock(Cpu *cpu) {
+    while (__atomic_test_and_set(&cpu->irq_lock, __ATOMIC_ACQUIRE)) cpu_relax();
+}
+
+bool irq_allocate(u32 cpu_index, IrqHandler *handler, void *context, IrqRoute *route) {
+    if (cpu_index >= irq_cpu_count() || !handler || route->cpu) return false;
+    Cpu *cpu = cpu_index ? &ap_cpus[cpu_index - 1] : &boot_cpu;
+    if (cpu->apic_id >= XAPIC_BROADCAST) return false;
+    enum { VECTORS = DEVICE_VECTOR_END - DEVICE_VECTOR_FIRST };
+    _Static_assert(VECTORS * sizeof(IrqEntry) <= PAGE, "IRQ table size");
+    irq_lock(cpu);
+    if (!cpu->irqs) cpu->irqs = (IrqEntry *)vm_permanent_page();
+    if (cpu->irqs) for (u32 i = 0; i < VECTORS; i++) {
+        u32 slot = (cpu->irq_next + i) % VECTORS;
+        IrqEntry *entry = &cpu->irqs[slot];
+        if (entry->handler) continue;
+        *entry = (IrqEntry){handler, context};
+        *route = (IrqRoute){cpu, cpu->apic_id, (u8)(DEVICE_VECTOR_FIRST + slot)};
+        cpu->irq_next = (u8)((slot + 1) % VECTORS);
+        break;
+    }
+    __atomic_clear(&cpu->irq_lock, __ATOMIC_RELEASE);
+    return route->cpu != 0;
+}
+
+void irq_release(IrqRoute *route) {
+    Cpu *cpu = route->cpu;
+    if (!cpu) return;
+    irq_lock(cpu);
+    cpu->irqs[route->vector - DEVICE_VECTOR_FIRST] = (IrqEntry){0};
+    __atomic_clear(&cpu->irq_lock, __ATOMIC_RELEASE);
+    *route = (IrqRoute){0};
+}
+
+void device_interrupt(u32 vector, Cpu *cpu) {
+    irq_lock(cpu);
+    if (cpu->irqs) {
+        const IrqEntry *entry = &cpu->irqs[vector - DEVICE_VECTOR_FIRST];
+        if (entry->handler) entry->handler(entry->context);
+    }
+    __atomic_clear(&cpu->irq_lock, __ATOMIC_RELEASE);
+    lapic_eoi();
+}
+
 static void ioapic_write(const struct IoApic *io, u32 reg, u32 value) {
     io->regs[0] = reg;
     io->regs[4] = value;
@@ -649,20 +684,23 @@ bool console_irq_available(void) {
     return serial_routed;
 }
 
+static void net_legacy_wake(void *context) { (void)context; net_interrupt_ack(); }
+
 bool net_irq_prepare(u32 gsi) {
     /* A masked PCI route must still latch asserted levels before it is unmasked. */
-    return gsi && ioapic_route(gsi, NET_ROUTE | ROUTE_MASK);
+    if (!gsi || (!net_route.cpu && !irq_allocate(0, net_legacy_wake, 0, &net_route))) return false;
+    return ioapic_route(gsi, net_route.vector | NET_ROUTE | ROUTE_MASK);
 }
 
 bool net_irq_enable(u32 gsi) {
-    if (!gsi || !ioapic_route(gsi, NET_ROUTE)) return false;
+    if (!gsi || !net_route.cpu || !ioapic_route(gsi, net_route.vector | NET_ROUTE)) return false;
     net_gsi = gsi;
     return true;
 }
 
 void net_irq_disable(void) {
     if (net_gsi) {
-        (void)ioapic_route(net_gsi, NET_ROUTE | ROUTE_MASK);
+        (void)ioapic_route(net_gsi, net_route.vector | NET_ROUTE | ROUTE_MASK);
         net_gsi = 0;
     }
 }
@@ -803,6 +841,12 @@ static void lapic_send(u32 id, u32 command) {
     lapic_wait_delivery();
     lapic_write(0x310, id << 24);
     lapic_write(0x300, command);
+}
+
+void irq_notify_boot_cpu(void) {
+    u32 cpu;
+    __asm__ volatile("mov %%gs:%c1,%0" : "=r"(cpu) : "i"(CPU_ID));
+    if (cpu) lapic_send(boot_cpu.apic_id, DISPATCH_VECTOR);
 }
 
 static void ap_wait_since(u64 start, u64 delay) {
@@ -1279,7 +1323,8 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
             for (usize i = 0; i < pci_count; i++) {
                 const BootPciInfo *dev = &pci_inventory[i];
                 if ((dev->class_code >> 16) != 2) continue;
-                if (!dev->bus && !dev->function && dev->vendor == 0x1af4 && dev->device == 0x1000) {
+                if (dev->vendor == 0x1af4 &&
+                    (dev->device == 0x1000 || dev->device == 0x1041)) {
                     state = virtio_net_state();
                     driver = BOOT_PCI_VIRTIO_NET;
                     break;
@@ -1415,6 +1460,7 @@ static _Noreturn void kernel_start(void) {
     if (efi_booted) serial_text("kernel: initializing boot CPU and exceptions\n");
 #endif
     cpu_init(&boot_cpu);
+    pci_map_init();
 #ifdef UEFI_TRAP_TEST
     /* UEFI leaves the page at 4 KiB unmapped once the kernel owns CR3. */
     __asm__ volatile("mov (%0), %%rax" :: "r"((usize)PAGE) : "rax", "memory");
@@ -1464,6 +1510,7 @@ _Noreturn void kernel_main(u32 magic, u32 info) {
     paging_init();
     boot_mark(BOOT_VM_READY);
     random_init(0, false);
+    if (qemu_platform()) (void)pci_q35_ecam_init();
     u64 hz = measure_boot_clock(1000000);
     /* Multiboot scheduling retains the virtual TSC scale used by the emulators. */
     if (hz) uptime_scale = (1000000000ull * BOOT_CLOCK_UNIT) / hz;
