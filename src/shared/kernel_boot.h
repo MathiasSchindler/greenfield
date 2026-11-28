@@ -52,6 +52,7 @@
 #define BOOT_RTL8168_INFO 47
 #define BOOT_PROCESSES 48
 #define BOOT_SLEEP 49
+#define BOOT_RANDOM 50
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -76,7 +77,7 @@ enum {
     BOOT_JOB_RUNNING = 256, BOOT_MAX_CPUS = 16, BOOT_BACKGROUND_MAX = 8,
     BOOT_FAULT_BASE = 128, BOOT_QUERY_TIMEOUT = 160
 };
-enum { BOOT_BLOCK_MAX = 64 * 1024 };
+enum { BOOT_BLOCK_MAX = 64 * 1024, BOOT_RANDOM_MAX = VM_GRANULE };
 typedef struct BootBlockRead {
     u64 offset;
     void *buffer;

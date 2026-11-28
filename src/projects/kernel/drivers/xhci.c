@@ -58,7 +58,7 @@ static bool dma_buffer(const void *buffer, usize size, usize align) {
 }
 
 static bool msi_program(const PciDevice *info, u32 apic_id, u8 vector) {
-    if (!(pci_read32(info, 4) & (1u << 20)) || apic_id > 255) return false;
+    if (!(pci_read32(info, 4) & (1u << 20)) || apic_id >= 255) return false;
     u32 offset = pci_read32(info, 0x34) & 0xfcu, msi = 0, msix = 0;
     for (u32 n = 0; n < 48 && offset >= 0x40; n++) {
         u32 value = pci_read32(info, offset);

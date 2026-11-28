@@ -495,6 +495,31 @@ bool user_range(const VmSpace *s, usize start, usize len, bool write) {
     return true;
 }
 
+extern bool user_copy_raw(void *dst, const void *src, usize len);
+extern bool smap_test_read(usize src);
+
+bool copy_from_user(const VmSpace *s, void *dst, usize src, usize len) {
+    return !len || (user_range(s, src, len, false) && user_copy_raw(dst, (const void *)src, len));
+}
+
+bool copy_to_user(const VmSpace *s, usize dst, const void *src, usize len) {
+    return !len || (user_range(s, dst, len, true) && user_copy_raw((void *)dst, src, len));
+}
+
+void user_copy_check(void) {
+    u64 cr4;
+    u8 byte;
+    __asm__ volatile("mov %%cr4,%0" : "=r"(cr4));
+    if (user_copy_raw(&byte, (const void *)USER_HEAP, 1))
+        panic("user-copy page fault did not reach its fixup");
+    if (cr4 & (1u << 21)) {
+        usize text = USER_IMAGE;
+        if (!user_copy_raw(&byte, (const void *)text, 1) || smap_test_read(text))
+            panic("SMAP user-copy check failed");
+        serial_text("kernel: SMAP blocked an unguarded user read\n");
+    }
+}
+
 i64 vm_reserve_range(VmSpace *s, usize size) {
     if (!size || size % VM_GRANULE || size > USER_HEAP_LIMIT - USER_HEAP)
         return BOOT_INVALID;

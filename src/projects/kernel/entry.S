@@ -196,6 +196,34 @@ memcpy:
     rep movsb
     ret
 
+.globl user_copy_raw
+user_copy_raw:
+    mov %rdx, %rcx
+    cmpb $0, %gs:CPU_SMAP
+    je .Lcopy
+    stac
+.Lcopy:
+    rep movsb
+    mov $1, %eax
+    jmp .Lcopy_return
+.Lcopy_fixup:
+    xor %eax, %eax
+.Lcopy_return:
+    cmpb $0, %gs:CPU_SMAP
+    je 1f
+    clac
+1:  ret
+
+.globl smap_test_read
+smap_test_read:
+.Lsmap_test:
+    movb (%rdi), %al
+    mov $1, %eax
+    ret
+.Lsmap_test_fixup:
+    xor %eax, %eax
+    ret
+
 .globl enter_user
 enter_user:
     pushq $UDATA
@@ -308,6 +336,38 @@ trap_common:
     mov %rsp, %rdi
     testb $3, 24(%rsp)
     jnz .Luser_fault
+    push %rax
+    mov %cr4, %rax
+    bt $21, %rax
+    jnc 1f
+    clac
+1:  cmpq $14, 8(%rsp)
+    jne .Lkernel_fault
+    push %rcx
+    push %rdx
+    lea .Lexception_table(%rip), %rax
+    lea .Lexception_table_end(%rip), %rcx
+2:  cmp %rcx, %rax
+    je .Lno_fixup
+    mov (%rax), %rdx
+    cmp %rdx, 40(%rsp)
+    je .Lfixup
+    add $16, %rax
+    jmp 2b
+.Lfixup:
+    mov 8(%rax), %rdx
+    mov %rdx, 40(%rsp)
+    andq $~0x40000, 56(%rsp)
+    pop %rdx
+    pop %rcx
+    pop %rax
+    add $16, %rsp
+    iretq
+.Lno_fixup:
+    pop %rdx
+    pop %rcx
+.Lkernel_fault:
+    pop %rax
     and $-16, %rsp
     call kernel_trap
     ud2
@@ -318,24 +378,10 @@ trap_common:
     call kernel_user_fault
     jmp .Luser_return
 
-.globl pit_entry
-pit_entry:
+.globl net_entry
+net_entry:
     testb $3, 8(%rsp)
-    jnz .Lpit_user
-    push %rax
-.Lpic_eoi:
-    mov $0x20, %al
-    outb %al, $0x20
-    pop %rax
-    iretq
-.Lpit_user:
-    user_irq 32
-
-.macro net_irq irq
-.globl net_irq_\irq
-net_irq_\irq:
-    testb $3, 8(%rsp)
-    jnz .Lnet_user\@
+    jnz .Lnet_user
     push %rax
     push %rcx
     push %rdx
@@ -362,13 +408,8 @@ net_irq_\irq:
     pop %rcx
     pop %rax
     iretq
-.Lnet_user\@:
-    user_irq (32 + \irq)
-.endm
-net_irq 9
-net_irq 10
-net_irq 11
-net_irq 12
+.Lnet_user:
+    user_irq NET_VECTOR
 
 .globl serial_entry
 serial_entry:
@@ -380,9 +421,10 @@ serial_entry:
     xor %eax, %eax
     outb %al, %dx
     pop %rdx
-    jmp .Lpic_eoi
+    pop %rax
+    jmp .Llapic_eoi
 .Lserial_user:
-    user_irq 36
+    user_irq SERIAL_VECTOR
 
 .globl quantum_entry
 quantum_entry:
@@ -400,8 +442,8 @@ xhci_entry:
     user_irq XHCI_VECTOR
 #endif
 
-.globl pic_spurious_entry
-pic_spurious_entry:
+.globl lapic_spurious_entry
+lapic_spurious_entry:
     iretq
 
 .globl ap_work_entry
@@ -416,8 +458,21 @@ dispatch_entry:
 #endif
 .Llapic_eoi:
     push %rax
+    cmpb $0, lapic_x2(%rip)
+    jne .Lx2_eoi
     movabs $(LAPIC_BASE + LAPIC_EOI), %rax
     movl $0, (%rax)
+    pop %rax
+    iretq
+.Lx2_eoi:
+    push %rcx
+    push %rdx
+    mov $0x80b, %ecx
+    xor %eax, %eax
+    xor %edx, %edx
+    wrmsr
+    pop %rdx
+    pop %rcx
     pop %rax
     iretq
 #ifdef GREENFIELD_AP_READY
@@ -434,6 +489,10 @@ ap_resume:
 
 .section .rodata,"a",@progbits
 .balign 8
+.Lexception_table:
+    .quad .Lcopy, .Lcopy_fixup
+    .quad .Lsmap_test, .Lsmap_test_fixup
+.Lexception_table_end:
 .globl trap_entries
 trap_entries:
 .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31

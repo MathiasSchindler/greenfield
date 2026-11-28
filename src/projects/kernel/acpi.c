@@ -62,9 +62,18 @@ static bool madt(const u8 *p, usize len, AcpiInfo *info) {
             if ((le32(p + at + 4) & 1) && !madt_cpu(info, p[at + 3])) return false;
             break;
         case 1:
-            if (entry != 12) return false;
-            info->io_apics++;
+            if (entry != 12 || info->io_apics == sizeof info->io_apic / sizeof *info->io_apic)
+                return false;
+            info->io_apic[info->io_apics++] = (AcpiIoApic){le32(p + at + 4), le32(p + at + 8)};
             break;
+        case 2: {
+            if (entry != 10 || p[at + 2] || p[at + 3] >= 16) return false;
+            AcpiIsaIrq *irq = &info->isa[p[at + 3]];
+            u16 flags = (u16)(p[at + 8] | (u16)p[at + 9] << 8);
+            if (irq->present || flags > 15 || (flags & 3) == 2 || (flags >> 2) == 2) return false;
+            *irq = (AcpiIsaIrq){le32(p + at + 4), flags, true};
+            break;
+        }
         case 9:
             if (entry != 16) return false;
             if ((le32(p + at + 8) & 1) && !madt_cpu(info, le32(p + at + 4))) return false;

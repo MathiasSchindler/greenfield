@@ -41,7 +41,7 @@ function guest(backend, image, cpus, threads, commands) {
         ? [image, "--cpus", String(cpus), "--threads-per-core", String(threads),
             "--max-steps", "1200000000", "--serial-input", `${commands.join("\n")}\n`]
         : ["-machine", "q35", "-accel", accel, "-cpu",
-            accel === "kvm" ? "host" : threads === 2 ? "qemu64,topoext=on" : "qemu64",
+            accel === "kvm" ? "host" : threads === 2 ? "qemu64,+rdrand,topoext=on" : "qemu64,+rdrand",
             "-m", "64M", "-smp", `${cpus},sockets=1,cores=${cpus / threads},threads=${threads}`,
             "-nodefaults", "-monitor", "none", "-nic", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-kernel", image, "-display", "none", "-serial", "stdio"];

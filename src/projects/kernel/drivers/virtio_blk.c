@@ -2,6 +2,7 @@
 #include "kernel.h"
 #include "kernel_boot.h"
 #include "port.h"
+#include "vm.h"
 
 enum {
     PCI_ADDR = 0xcf8, PCI_DATA = 0xcfc, FEATURES = 0, DRIVER_FEATURES = 4,
@@ -100,7 +101,7 @@ static bool transfer(usize offset, usize count) {
     return ok;
 }
 
-i64 virtio_blk_read(usize offset, u8 *dst, usize size_bytes) {
+i64 virtio_blk_read(const VmSpace *vm, usize offset, usize dst, usize size_bytes) {
     i64 ready = virtio_blk_size();
     if (ready < 0) return ready;
     if (offset > capacity || size_bytes > capacity - offset) return BOOT_INVALID;
@@ -110,14 +111,12 @@ i64 virtio_blk_read(usize offset, u8 *dst, usize size_bytes) {
         usize take = min_size(len, sizeof buffer - skip);
         usize physical = (skip + take + SECTOR - 1) & ~(usize)(SECTOR - 1);
         if (!transfer(offset - skip, physical)) return fail("kernel: virtio-blk request failed or timed out\n");
-        const u8 *src = buffer + skip;
-        u8 *out = dst;
-        usize copy = take;
-        __asm__ volatile("rep movsb" : "+D"(out), "+S"(src), "+c"(copy) :: "memory");
+        bool copied = copy_to_user(vm, dst, buffer + skip, take);
 #ifdef GREENFIELD_DOCS_TLS
         u8 *wipe = buffer;
         __asm__ volatile("rep stosb" : "+D"(wipe), "+c"(physical) : "a"(0u) : "memory");
 #endif
+        if (!copied) return BOOT_INVALID;
         dst += take;
         offset += take;
         len -= take;

@@ -4,10 +4,16 @@
 #include "vm.h"
 #include "elf.h"
 #include "drivers/virtio_net.h"
-#include "port.h"
+#include "cpu.h"
 #include "kernel_boot.h"
 
 enum { NET_ENDPOINTS = 12, ENDPOINT_PAGES = 4, ENDPOINT_DEPTH = NET_RX_BUDGET };
+typedef struct NetFrameHeader {
+    u32 len, tail_len;
+    const u8 *tail;
+} NetFrameHeader;
+_Static_assert(sizeof(NetFrameHeader) == __builtin_offsetof(BootNetFrame, bytes), "network ABI header");
+
 typedef struct QueuedFrame {
     u16 len;
     u8 bytes[NET_FRAME_MAX];
@@ -212,8 +218,7 @@ void net_distribute(usize budget) {
 void net_interrupt_ack(void) {
     virtio_net_ack();
     net_irqs++;
-    out8(0xa0, 0x20);
-    out8(0x20, 0x20);
+    lapic_eoi();
 }
 
 void net_space_destroy(Space *space) {
@@ -231,9 +236,11 @@ void net_note_wait(bool timer) {
 i64 net_call(Space *current, u64 op, usize arg, usize len) {
     i64 status = 0;
     switch (op) {
-    case BOOT_NET_OPEN:
+    case BOOT_NET_OPEN: {
+        u8 mac[6];
         if (!current->may_net || len != 6 || !user_range(&current->vm, arg, len, true)) break;
-        if (virtio_net_open((u8 *)arg)) {
+        if (virtio_net_open(mac)) {
+            if (!copy_to_user(&current->vm, arg, mac, sizeof mac)) break;
             bool up = virtio_net_link();
             u32 generation = virtio_net_generation();
             if (config_generation != generation) {
@@ -246,18 +253,20 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             status = 0;
         } else status = BOOT_NOT_FOUND;
         return status;
+    }
     case BOOT_NET_CONFIG:
     case BOOT_NET_SET_CONFIG: {
         bool set = op == BOOT_NET_SET_CONFIG;
         if (!current->may_net || (set && !current->may_configure_net) ||
             len != sizeof(BootNetConfig) || arg % _Alignof(BootNetConfig) ||
             !user_range(&current->vm, arg, len, !set)) break;
-        BootNetConfig *config = (BootNetConfig *)arg;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
-        if (set) network_config = *config;
-        else *config = network_config;
-        status = 0;
-        return status;
+        if (set) {
+            BootNetConfig config;
+            if (!copy_from_user(&current->vm, &config, arg, len)) break;
+            network_config = config;
+        } else if (!copy_to_user(&current->vm, arg, &network_config, len)) break;
+        return 0;
     }
     case BOOT_NET_BIND:
         if (!current->net_opened || arg > (u32)-1) break;
@@ -266,15 +275,18 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     case BOOT_NET_READ:
     case BOOT_NET_WRITE: {
         bool read = op == BOOT_NET_READ;
+        u8 bytes[NET_FRAME_MAX];
         if (!current->may_net || len < 14 || len > NET_FRAME_MAX ||
             !user_range(&current->vm, arg, len, read)) break;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
+        if (!read && !copy_from_user(&current->vm, bytes, arg, len)) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
         if (read) {
             usize budget = 16;
-            status = net_read(current, (u8 *)arg, len, &budget);
+            status = net_read(current, bytes, len, &budget);
             virtio_net_kick();
-        } else status = virtio_net_write((const u8 *)arg, len);
+            if (status > 0 && !copy_to_user(&current->vm, arg, bytes, (usize)status)) break;
+        } else status = virtio_net_write(bytes, len);
         return status;
     }
     case BOOT_NET_BATCH: {
@@ -284,40 +296,50 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             arg % _Alignof(BootNetFrame) || !user_range(&current->vm, arg, count * sizeof(BootNetFrame), read))
             break;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
-        BootNetFrame *packet = (BootNetFrame *)arg;
-        bool valid = true;
+        NetFrameHeader headers[BOOT_NET_BATCH_MAX];
         if (!read) for (usize i = 0; i < count; i++) {
-            u32 size = packet[i].len, tail = packet[i].tail_len;
+            NetFrameHeader *p = &headers[i];
+            if (!copy_from_user(&current->vm, p, arg + i * sizeof(BootNetFrame), sizeof *p))
+                return BOOT_INVALID;
+            u32 size = p->len, tail = p->tail_len;
             if (size < 14 || size > NET_FRAME_MAX || tail > size - 14 ||
-                (tail && !user_range(&current->vm, (usize)packet[i].tail, tail, false))) {
-                valid = false;
-                break;
-            }
+                (tail && !user_range(&current->vm, (usize)p->tail, tail, false)))
+                return BOOT_INVALID;
         }
-        if (!valid) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
         usize done = 0;
         usize budget = 16;
         i64 result = 0;
+        u8 bytes[NET_FRAME_MAX];
         while (done < count) {
-            BootNetFrame *p = &packet[done];
-            if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget);
-            else if (!p->tail_len) result = virtio_net_queue(p->bytes, p->len);
-            else {
-                NetDmaSpan span[2];
-                u32 spans = 0, left = p->tail_len;
-                usize addr = (usize)p->tail;
-                while (left) {
-                    usize offset = addr % PAGE;
-                    u32 size = (u32)min_size(left, PAGE - offset);
-                    span[spans++] = (NetDmaSpan){user_physical(&current->vm, addr) + offset, size};
-                    addr += size;
-                    left -= size;
+            usize slot = arg + done * sizeof(BootNetFrame);
+            usize payload = slot + __builtin_offsetof(BootNetFrame, bytes);
+            if (read) {
+                result = net_read(current, bytes, sizeof bytes, &budget);
+                u32 received = (u32)result;
+                if (result > 0 && (!copy_to_user(&current->vm, payload, bytes, received) ||
+                    !copy_to_user(&current->vm, slot, &received, sizeof received))) result = BOOT_INVALID;
+            } else {
+                const NetFrameHeader *p = &headers[done];
+                usize head = p->len - p->tail_len;
+                if (!copy_from_user(&current->vm, bytes, payload, head)) result = BOOT_INVALID;
+                else if (!p->tail_len) result = virtio_net_queue(bytes, head);
+                else {
+                    NetDmaSpan span[2];
+                    u32 spans = 0, left = p->tail_len;
+                    usize addr = (usize)p->tail;
+                    /* The BSP owns the VM and pins these DMA pages until completion. */
+                    while (left) {
+                        usize offset = addr % PAGE;
+                        u32 size = (u32)min_size(left, PAGE - offset);
+                        span[spans++] = (NetDmaSpan){user_physical(&current->vm, addr) + offset, size};
+                        addr += size;
+                        left -= size;
+                    }
+                    result = virtio_net_queue_loan(bytes, head, span, spans, current);
                 }
-                result = virtio_net_queue_loan(p->bytes, p->len - p->tail_len, span, spans, current);
             }
             if (result <= 0) break;
-            if (read) packet[done].len = (u32)result;
             done++;
         }
         virtio_net_kick();

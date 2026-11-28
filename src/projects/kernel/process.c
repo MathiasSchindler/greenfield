@@ -197,11 +197,12 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     u32 depth = chain ? chain->depth : BOOT_DEPTH - 1;
     switch (frame->rax) {
     case BOOT_RUN: {
-        if (!chain || depth >= BOOT_DEPTH - 1 || len != sizeof(BootArgs) ||
-            arg % _Alignof(BootArgs) || !user_range(&current->vm, arg, len, false))
+        BootArgs args;
+        if (!chain || depth >= BOOT_DEPTH - 1 || len != sizeof args ||
+            arg % _Alignof(BootArgs) || !copy_from_user(&current->vm, &args, arg, len))
             break;
         Space *child = &chain->spaces[depth + 1];
-        i64 status = prepare_child(depth, current->pid, child, (const BootArgs *)arg);
+        i64 status = prepare_child(depth, current->pid, child, &args);
         if (status < 0) {
             frame->rax = (u64)status;
             return frame;

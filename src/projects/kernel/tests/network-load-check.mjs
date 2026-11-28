@@ -249,7 +249,7 @@ async function trial(disk, keepAlive) {
     const diskArgs = disk ? ["-drive", `if=none,id=gfdata,format=raw,readonly=on,file=${disk}`,
         "-device", "virtio-blk-pci,drive=gfdata,disable-modern=on"] : [];
     const guest = spawn(process.env.QEMU ?? "qemu-system-x86_64", [
-        "-machine", "q35,accel=tcg", "-cpu", process.env.KERNEL_LOAD_QEMU_CPU ?? (docs ? "qemu64,+rdrand" : "qemu64"),
+        "-machine", "q35,accel=tcg", "-cpu", process.env.KERNEL_LOAD_QEMU_CPU ?? "qemu64,+rdrand",
         "-m", docs ? "64M" : ram ? "7G" : "2G", "-smp", "1",
         "-nodefaults", "-monitor", "none", "-display", "none", "-serial", "stdio", "-no-reboot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-kernel", resolve(image),

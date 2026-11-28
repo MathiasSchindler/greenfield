@@ -10,9 +10,21 @@ typedef struct AmdIommu {
     u16 requester, capability;
 } AmdIommu;
 
+typedef struct AcpiIoApic {
+    u32 base, gsi;
+} AcpiIoApic;
+
+typedef struct AcpiIsaIrq {
+    u32 gsi;
+    u16 flags;
+    bool present;
+} AcpiIsaIrq;
+
 typedef struct AcpiInfo {
     u32 cpus, io_apics;
     u32 apic_ids[BOOT_MAX_CPUS];
+    AcpiIoApic io_apic[4];
+    AcpiIsaIrq isa[16];
     PciEcam ecam;
     bool ivrs_present, ivrs_valid, ivrs_units_valid;
     u32 iommu_count;

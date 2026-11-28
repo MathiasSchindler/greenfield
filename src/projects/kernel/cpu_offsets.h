@@ -4,6 +4,9 @@
 #define CPU_SYSCALL_STACK 0
 #define CPU_SELF 8
 #define CPU_WORK_IPIS 16
+#define CPU_SMAP 24
+#define SERIAL_VECTOR 36
+#define NET_VECTOR 41
 #define XHCI_VECTOR 0xf3
 #define MB_AP_TRAMPOLINE 0x8000
 #define LAPIC_BASE 0xfee00000

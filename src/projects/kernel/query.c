@@ -2,7 +2,7 @@
 #include "kernel.h"
 #include "process.h"
 
-enum { WORKERS = 3, WATCHDOG_TICKS = 250000000 };
+enum { WORKERS = 3, WATCHDOG_NS = 250000000 };
 static Space *pool_owner;
 static u32 next_worker;
 static struct QuerySlot {
@@ -13,9 +13,7 @@ static struct QuerySlot {
 } slots[WORKERS];
 
 void query_watchdog(bool enable) {
-    *lapic_reg(0x320) = QUANTUM_VECTOR;
-    *lapic_reg(0x3e0) = 0x0b;
-    *lapic_reg(0x380) = enable ? WATCHDOG_TICKS : 0;
+    lapic_timer(enable ? WATCHDOG_NS : 0);
 }
 
 static void copy(void *dst, const void *src, usize size) {
@@ -23,8 +21,7 @@ static void copy(void *dst, const void *src, usize size) {
 }
 
 _Noreturn void query_worker_done(Cpu *cpu, usize value, usize size) {
-    if (size) copy(cpu->dispatch.result_bytes, (const void *)value, size);
-    else cpu->dispatch.result = value;
+    if (!size) cpu->dispatch.result = value;
     cpu->dispatch.result_size = (u32)size;
     exit_secondary(cpu, 0);
 }
@@ -99,13 +96,12 @@ i64 query_call(Space *owner, u64 op, usize arg, usize len) {
         query_close(owner);
         return 0;
     }
-    if (!arg || !user_range(&owner->vm, arg, op == BOOT_QUERY_SUBMIT ? sizeof(BootQuery) :
-                            sizeof(BootQueryResult), op != BOOT_QUERY_SUBMIT)) return BOOT_INVALID;
     if (op == BOOT_QUERY_SUBMIT) {
-        if (len != sizeof(BootQuery) || arg % _Alignof(BootQuery)) return BOOT_INVALID;
-        const BootQuery *request = (const BootQuery *)arg;
+        BootQuery request;
+        if (len != sizeof request || arg % _Alignof(BootQuery) ||
+            !copy_from_user(&owner->vm, &request, arg, len)) return BOOT_INVALID;
         usize end = owner->vm.sealed.size;
-        if (request->reserved || request->offset > end || request->length > end - request->offset)
+        if (request.reserved || request.offset > end || request.length > end - request.offset)
             return BOOT_INVALID;
         for (u32 n = 0; n < WORKERS; n++) {
             u32 i = (next_worker + n) % WORKERS;
@@ -117,7 +113,7 @@ i64 query_call(Space *owner, u64 op, usize arg, usize len) {
                 i64 status = prepare_query_worker(&slot->space, owner);
                 if (status) return status;
             }
-            copy(slot->space.vm.args, request, sizeof *request);
+            copy(slot->space.vm.args, &request, sizeof request);
             slot->running = cpu;
             next_worker = (i + 1) % WORKERS;
             dispatch_to(cpu, &slot->space);
@@ -125,13 +121,14 @@ i64 query_call(Space *owner, u64 op, usize arg, usize len) {
         }
         return BOOT_NO_SPACE;
     }
-    if (op != BOOT_QUERY_COLLECT || !len || len > WORKERS || arg % _Alignof(BootQueryResult))
+    if (op != BOOT_QUERY_COLLECT || !len || len > WORKERS || arg % _Alignof(BootQueryResult) ||
+        !user_range(&owner->vm, arg, sizeof(BootQueryResult), true))
         return BOOT_INVALID;
     struct QuerySlot *slot = &slots[len - 1];
     collect(slot);
     if (slot->running) return BOOT_JOB_RUNNING;
     if (!slot->complete) return BOOT_NOT_FOUND;
-    copy((void *)arg, &slot->result, sizeof slot->result);
+    if (!copy_to_user(&owner->vm, arg, &slot->result, sizeof slot->result)) return BOOT_INVALID;
     slot->complete = false;
     return 0;
 }

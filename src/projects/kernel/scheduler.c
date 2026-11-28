@@ -1,12 +1,11 @@
 #include "scheduler.h"
 #include "kernel.h"
 #include "net.h"
-#include "port.h"
 #include "process.h"
 #include "query.h"
 #include "drivers/virtio_net.h"
 
-enum { QUANTUM_TICKS = 5000000, TASKS = BOOT_BACKGROUND_MAX + 1 };
+enum { QUANTUM_NS = 5000000, TASKS = BOOT_BACKGROUND_MAX + 1 };
 _Static_assert(BOOT_PROC_MAX >= BOOT_BACKGROUND_MAX + BOOT_DEPTH + BOOT_MAX_CPUS,
                "process snapshot capacity");
 typedef enum TaskState {
@@ -38,7 +37,7 @@ static u64 job_full;
 static BootSchedResult samples[BOOT_BACKGROUND_MAX];
 
 static void quantum(bool enable) {
-    *lapic_reg(0x380) = enable ? QUANTUM_TICKS : 0;
+    lapic_timer(enable ? QUANTUM_NS : 0);
 }
 
 static void save_exit(Task *task, u32 status, u32 cpu) {
@@ -99,8 +98,7 @@ static u32 reap(Task *job) {
 }
 
 static void net_finish_wait(void) {
-    out8(0xa1, 0xff);
-    out8(0x21, 0xff);
+    net_irq_disable();
     virtio_net_disarm();
 }
 
@@ -215,31 +213,17 @@ static IdleWait service_waiters(bool idle) {
 }
 
 static void wait_for_interrupt(IdleWait wait) {
-    u32 irq = wait.network ? virtio_net_irq() : 0;
-    bool timer = wait.deadline || (wait.network && !irq);
-    u8 master = 0xff;
-    if (wait.console) master &= (u8)~0x10u;
-    if (timer) {
+    bool net_irq = wait.network && net_irq_enable(virtio_net_irq());
+    bool poll = (wait.network && !net_irq) || (wait.console && !console_irq_available());
+    if (wait.deadline || poll) {
         u64 now = clock_ns();
         u64 ns = !wait.deadline ? 1000000 : wait.deadline > now ? wait.deadline - now : 1;
-        ns = min_size(ns, wait.network && !irq ? 1000000 : 50000000);
-        u32 count_ticks = (u32)((ns * PIT_HZ + 999999999) / 1000000000);
-        out8(0x43, 0x30);
-        out8(0x40, (u8)count_ticks);
-        out8(0x40, (u8)(count_ticks >> 8));
-        master &= (u8)~1u;
+        lapic_timer(min_size(ns, poll ? 1000000 : 50000000));
     }
-    if (wait.network) net_note_wait(timer);
-    if (irq) {
-        u8 bit = (u8)(1u << (irq - 8));
-        out8(0x4d1, (u8)(in8(0x4d1) | bit));
-        out8(0xa1, (u8)~bit);
-        master &= (u8)~4u;
-    }
-    out8(0x21, master);
+    if (wait.network) net_note_wait(wait.deadline || poll);
     interrupt_wait();
-    out8(0xa1, 0xff);
-    out8(0x21, 0xff);
+    lapic_timer(0);
+    net_irq_disable();
 }
 
 static SysFrame *dispatch(Cpu *cpu) {
@@ -289,13 +273,13 @@ static SysFrame *block(Cpu *cpu, SysFrame *frame, TaskState state, u64 deadline)
 SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
 #ifdef GREENFIELD_AP_READY
     if (vector == DISPATCH_VECTOR) {
-        *lapic_reg(LAPIC_EOI) = 0;
+        lapic_eoi();
         if (!cpu->id) collect_workers();
         return frame;
     }
 #endif
     if (vector == QUANTUM_VECTOR) {
-        *lapic_reg(LAPIC_EOI) = 0;
+        lapic_eoi();
         if (cpu->id) {
             if (cpu->current && cpu->current->query_worker) exit_secondary(cpu, BOOT_QUERY_TIMEOUT);
             return frame;
@@ -312,11 +296,10 @@ SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
         enqueue(running, process_pause(task->space));
         return dispatch(cpu);
     }
-    if (vector >= 41 && vector <= 44) net_interrupt_ack();
-    else if (vector == XHCI_VECTOR) *lapic_reg(LAPIC_EOI) = 0;
+    if (vector == NET_VECTOR) net_interrupt_ack();
     else {
-        if (vector == 36) console_irq(false);
-        out8(0x20, 0x20);
+        if (vector == SERIAL_VECTOR) console_irq(false);
+        lapic_eoi();
     }
     return frame;
 }
@@ -358,7 +341,8 @@ bool scheduler_is_job(const Cpu *cpu) {
 }
 
 bool scheduler_allows_call(const Cpu *cpu, u64 op) {
-    if (!scheduler_is_job(cpu) || op == BOOT_EXIT || op == BOOT_CPU_ID || op == BOOT_CLOCK_SCALE) return true;
+    if (!scheduler_is_job(cpu) || op == BOOT_EXIT || op == BOOT_CPU_ID ||
+        op == BOOT_CLOCK_SCALE || op == BOOT_RANDOM) return true;
     return cpu->current->may_net && op != BOOT_READ && op != BOOT_RUN &&
            op != BOOT_START && op != BOOT_JOB;
 }
@@ -367,22 +351,21 @@ SysFrame *scheduler_sample(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     Space *space = cpu->current;
     frame->rax = (u64)BOOT_INVALID;
     if (!space->may_sched_bench) return frame;
+    BootSchedSample sample;
     if (len == sizeof(BootSchedSample) && arg % _Alignof(BootSchedSample) == 0 &&
-        scheduler_is_job(cpu) && user_range(&space->vm, arg, len, false)) {
-        const BootSchedSample *sample = (const BootSchedSample *)arg;
-        if (!sample->start || sample->end < sample->start) return frame;
-        space->sched_sample = *sample;
+        scheduler_is_job(cpu) && copy_from_user(&space->vm, &sample, arg, len)) {
+        if (!sample.start || sample.end < sample.start) return frame;
+        space->sched_sample = sample;
         return process_exit_status(cpu, 0);
     }
     if (!cpu->id && !scheduler_is_job(cpu) && len == sizeof(BootSchedResult) &&
         arg % _Alignof(BootSchedResult) == 0 && user_range(&space->vm, arg, len, true)) {
-        BootSchedResult *out = (BootSchedResult *)arg;
-        const BootSchedResult *sample = &samples[out->id % BOOT_BACKGROUND_MAX];
-        if (!out->id || out->id != sample->id) frame->rax = (u64)BOOT_NOT_FOUND;
-        else {
-            *out = *sample;
-            frame->rax = 0;
-        }
+        u32 id;
+        if (!copy_from_user(&space->vm, &id, arg + __builtin_offsetof(BootSchedResult, id), sizeof id))
+            return frame;
+        const BootSchedResult *result = &samples[id % BOOT_BACKGROUND_MAX];
+        if (!id || id != result->id) frame->rax = (u64)BOOT_NOT_FOUND;
+        else if (copy_to_user(&space->vm, arg, result, sizeof *result)) frame->rax = 0;
     }
     return frame;
 }
@@ -448,12 +431,19 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     Space *current = cpu->current;
     BootChain *chain = cpu->chain;
     switch (frame->rax) {
-    case BOOT_PROCESSES:
+    case BOOT_PROCESSES: {
         if (!chain || cpu->id || len != sizeof(BootProcessList) || arg % _Alignof(BootProcessList) ||
             !user_range(&current->vm, arg, len, true)) break;
-        snapshot(cpu, (BootProcessList *)arg);
+        BootProcessList list;
+        void *bytes = &list;
+        usize size = sizeof list;
+        __asm__ volatile("rep stosb" : "+D"(bytes), "+c"(size) : "a"(0u) : "memory");
+        snapshot(cpu, &list);
+        usize used = __builtin_offsetof(BootProcessList, rows) + list.count * sizeof(BootProcess);
+        if (!copy_to_user(&current->vm, arg, &list, used)) break;
         frame->rax = 0;
         return frame;
+    }
     case BOOT_SLEEP:
         if (!chain || cpu->id || len || !arg || arg > 5000) break;
         return block(cpu, frame, TASK_SLEEP, clock_ns() + arg * 1000000ull);
@@ -471,8 +461,9 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         return frame;
     }
     case BOOT_START: {
-        if (!chain || chain->depth != 1 || len != sizeof(BootArgs) ||
-            arg % _Alignof(BootArgs) || !user_range(&current->vm, arg, len, false)) break;
+        BootArgs args;
+        if (!chain || chain->depth != 1 || len != sizeof args ||
+            arg % _Alignof(BootArgs) || !copy_from_user(&current->vm, &args, arg, len)) break;
         collect_workers();
         u32 slot = 1;
         while (slot < TASKS && tasks[slot].state != TASK_FREE) slot++;
@@ -481,10 +472,9 @@ SysFrame *scheduler_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
             frame->rax = (u64)BOOT_NO_SPACE;
             return frame;
         }
-        const BootArgs *args = (const BootArgs *)arg;
-        if (args->output[0]) break;
+        if (args.output[0]) break;
         Space *space = &background[slot - 1];
-        i64 status = prepare_child(chain->depth, current->pid, space, args);
+        i64 status = prepare_child(chain->depth, current->pid, space, &args);
         if (status < 0) {
             frame->rax = (u64)status;
             return frame;
