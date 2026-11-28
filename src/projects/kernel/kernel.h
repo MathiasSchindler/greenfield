@@ -49,8 +49,12 @@ static inline void interrupt_wait(void) {
 }
 
 extern u64 clock_scale;
+#ifdef __x86_64__
 static inline u64 clock_ns(void) {
     return boot_clock_ns(clock_scale);
 }
+#else
+u64 clock_ns(void);
+#endif
 
 #endif

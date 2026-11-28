@@ -280,6 +280,16 @@ async function checkShell(command) {
         assert.equal(usbReady < smpReady, overlap, "unexpected USB/SMP initialization order");
     }
     assert.match(output, /kernel: TSC calibrated to [1-9]\d* kHz using PIT\n/);
+    assert.match(output, /kernel: x2?APIC active; legacy PIC masked\nkernel: (?:calibrated local APIC one-shot|local APIC TSC-deadline) timer ready\n/);
+    const features = qemu[qemu.indexOf("-cpu") + 1].split(",");
+    if (features.includes("+smap")) assert.match(output, /kernel: SMAP blocked an unguarded user read\n/);
+    if (features.includes("+x2apic")) assert.match(output, /kernel: x2APIC active/);
+    const protectedBits = [["smep", 20], ["smap", 21], ["umip", 11]].reduce((mask, [feature, bit]) =>
+        features.includes("+" + feature) ? mask | 1 << bit : mask, 0);
+    const registers = await command("human-monitor-command", { "command-line": "info registers -a" });
+    const cr4 = [...registers.matchAll(/\bCR4=([0-9a-f]+)/gi)].map(match => parseInt(match[1], 16));
+    assert.equal(cr4.length, Number(cpus));
+    for (const flags of cr4) assert.equal(flags & protectedBits, protectedBits);
     await checkConsoleLine(command, "greenfield> ", 10);
 
     const key = async (...codes) => {

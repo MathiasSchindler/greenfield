@@ -10,6 +10,11 @@ export async function createEmulator(wasm, image, usb = false) {
         host: {
             output(offset, size) { output += serialDecoder.decode(view(offset, size), { stream: true }); },
             report(offset, size) { diagnostic = decoder.decode(view(offset, size)); },
+            random(offset, size) {
+                if (!globalThis.crypto?.getRandomValues) return -1;
+                globalThis.crypto.getRandomValues(view(offset, size));
+                return 0;
+            },
         },
     });
     const core = instance.exports;

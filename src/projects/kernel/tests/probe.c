@@ -26,6 +26,22 @@ static void probe_memory(u64 *private_kib, u64 *reserved_kib) {
     FAIL("ps/current");
 }
 
+static void probe_random(void) {
+    u8 first[64], second[64];
+    for (usize i = 0; i < sizeof first; i++) first[i] = second[i] = 0;
+    if (boot_call(BOOT_RANDOM, (usize)first, sizeof first) ||
+        boot_call(BOOT_RANDOM, (usize)second, sizeof second)) FAIL("syscall/random");
+    u8 changed = 0, distinct = 0;
+    for (usize i = 0; i < sizeof first; i++) {
+        changed |= first[i];
+        distinct |= first[i] ^ second[i];
+    }
+    if (!changed || !distinct) FAIL("syscall/random-output");
+    if (boot_call(BOOT_RANDOM, (usize)"read only", 1) != BOOT_INVALID ||
+        boot_call(BOOT_RANDOM, (usize)first, BOOT_RANDOM_MAX + 1) != BOOT_INVALID)
+        FAIL("syscall/random-inaccessible");
+}
+
 static _Noreturn void probe_fault(void) {
     i64 base = boot_call(BOOT_VM_RESERVE, 0, 2 * VM_GRANULE);
     if (base <= 0) FAIL("fault/reserve");
@@ -36,6 +52,11 @@ static _Noreturn void probe_fault(void) {
     *live = 42;
     *page = 42;
     if (boot_call(BOOT_VM_DECOMMIT, (usize)page, VM_GRANULE)) FAIL("fault/decommit");
+    page[-1] = 93;
+    if (boot_call(BOOT_WRITE, (usize)page, 1) != BOOT_INVALID ||
+        boot_call(BOOT_WRITE, (usize)page - 1, 2) != BOOT_INVALID ||
+        boot_call(BOOT_RANDOM, (usize)page - 1, 2) != BOOT_INVALID || page[-1] != 93)
+        FAIL("fault/invalid-copy");
     BOOT_WARN("probe: expecting a page fault on decommitted memory\n");
     (void)*page;
     FAIL("fault/read-did-not-fault");
@@ -118,6 +139,7 @@ _Noreturn void probe_main(const BootArgs *args) {
     if (boot_call(BOOT_WRITE, 0, 1) != BOOT_INVALID) FAIL("syscall/write-null");
     if (boot_call(BOOT_SHUTDOWN, 0, 0) != BOOT_INVALID) FAIL("syscall/shutdown-permission");
     if (boot_call(BOOT_RUN, (usize)"probe", 5) != BOOT_INVALID) FAIL("syscall/run-arguments");
+    probe_random();
     i64 cpu = boot_call(BOOT_CPU_ID, 0, 0);
     if (cpu < 0 || (u64)cpu > (u32)-1) FAIL("syscall/cpu-id");
     if (verbose) BOOT_PRINT("probe: PASS syscall checks\n");

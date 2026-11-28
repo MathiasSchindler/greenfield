@@ -597,7 +597,7 @@ OVMF firmware directory:
 ```sh
 sh src/projects/kernel/uefi-qemu.sh "$EFI_DIR" \
     build/kernel/x86_64/uefi/rtl815x-test/esp qemu-system-x86_64 \
-    -machine q35,accel=tcg -cpu qemu64 -m 128M -nodefaults -nic none \
+    -machine q35,accel=tcg -cpu qemu64,+rdrand -m 128M -nodefaults -nic none \
     -display none -serial stdio -monitor none -no-reboot -device VGA \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
     -device qemu-xhci,id=xhci,msi=on,msix=off \
@@ -842,8 +842,8 @@ finished inside the window.
 Record the elapsed sample time, RX polls with no ready descriptor, drain
 budget hits with more work pending, and scheduler network-service time. The
 latter is time spent in the instrumented service/drain paths, not total
-network or system CPU time. PIT timer waits count arms; timer wakes count
-actual PIT wakes while a network task was waiting, and polling wakes are the
+network or system CPU time. LAPIC timer waits count arms; timer wakes count
+actual timer wakes while a network task was waiting, and polling wakes are the
 subset with no NIC interrupt route. The sampler itself keeps the network wait
 path active even on a quiet link. Check `netinfo` before and after for NIC
 completions, rejects and ring faults; an RX budget hit is not a dropped frame.
@@ -858,7 +858,7 @@ same checks without a NIC interrupt route.
 SSH is not in the default image and does not start at boot. An SSH build
 accepts one RSA public key for the `greenfield` user. Start it with `sshd`
 at the local prompt after IPv4 is configured (default port 2222). Use
-local Ctrl+C to stop the listener. It requires RDRAND and uses
+local Ctrl+C to stop the listener. It uses the kernel's random source and
 Curve25519/SHA-256, RSA/SHA-256 and AES-128-GCM. It accepts one session at
 a time, allows 10 seconds for login, and limits established sessions to
 two minutes idle and 15 minutes total. It does not rekey. Use only on a
@@ -947,13 +947,14 @@ The actual [Docs server](../docs/) runs in ring 3 against the
 the configured guest address; if no address has been set, the built-in
 QEMU Docs profile uses `10.0.2.15`. The QEMU forwarding and HTTP origin
 remain host-loopback-only. The virtio driver batches
-up to eight packets per syscall and uses PCI interrupts when the guest's
-PIC can route them. It publishes each descriptor batch once and honors
+up to eight packets per syscall and uses legacy PCI INTx interrupts when
+the I/O APIC can route them. The 8259 PIC stays masked. It publishes each
+descriptor batch once and honors
 the device's notification thresholds (`EVENT_IDX` when offered, split-ring
 flags otherwise). The driver arms interrupts before checking for work
 and sleeping; TX interrupts are needed only when waiting for space or a
 DMA completion. The I/O loop waits without arming a timer when there is
-no deadline. It uses a one-shot PIT timer for deadlines and falls back to
+no deadline. It uses the local APIC timer for deadlines and falls back to
 millisecond polling if an interrupt is unavailable.
 TCP has eight payload buffer sets shared by up to 24 connection records,
 with a separate cap of eight pending handshakes. It buffers reordered data
@@ -1167,8 +1168,8 @@ forwarded port. Use a client that trusts the certificate and verifies
 `127.0.0.1`. The credential image contains a plaintext private key, is
 created with owner-only permissions, and is attached as a read-only
 virtio-blk device. It is not embedded in the kernel. TLS startup fails
-without readable credentials or working RDRAND; there is no plaintext
-fallback for `docs --tls`. QEMU is part of the trust boundary.
+without readable credentials or access to kernel randomness; there is
+no plaintext fallback for `docs --tls`. QEMU is part of the trust boundary.
 
 This profile does not add authentication, durable guest storage, or a
 physical NIC driver. It is a QEMU loopback development profile, not a
@@ -1220,14 +1221,16 @@ launch commands, sample and full-snapshot checks, and benchmark limits.
 
 ## Experimental multicore
 
-Greenfield can bring up to 16 logical CPUs online in xAPIC mode. The
-Multiboot VM path gets the count from fw_cfg and assumes consecutive APIC IDs.
+Greenfield can bring up to 16 logical CPUs online in xAPIC or x2APIC mode.
+It uses x2APIC when advertised by the processor or already enabled by firmware.
+The Multiboot VM path gets the count from fw_cfg and assumes consecutive APIC IDs.
 UEFI takes enabled APIC IDs from the ACPI MADT and reserves a low-memory page
 for startup before leaving boot services. If no suitable page is available,
-the kernel logs the reason and continues on the boot CPU. An x2APIC firmware
-handoff is rejected: interrupt delivery and device MSI destinations use xAPIC.
-MADT entries marked only Online Capable are not started; Greenfield does
-not implement CPU hotplug.
+the kernel logs the reason and continues on the boot CPU. Legacy I/O APIC and
+MSI routes still require a destination APIC ID below 255; high APIC IDs can
+receive IPIs and timer interrupts, but unrestricted device routing requires
+interrupt remapping. MADT entries marked only Online Capable are not started;
+Greenfield does not implement CPU hotplug.
 
 `make kernel-run KERNEL_CPUS=16 KERNEL_THREADS=2` models eight cores with two
 threads each; add `KERNEL_BOOT=uefi` to use OVMF. The default remains one logical
@@ -1237,8 +1240,21 @@ on its own guarded stacks and completes two interrupt-driven kernel jobs.
 Each CPU has its own GDT, TSS, IDT, and GS-based CPU state. Secondary CPUs
 halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
 per core when CPUID describes the topology, and online hardware APIC IDs.
-Every CPU enables SMEP when CPUID advertises it. To verify the CR4 bit on
-each emulated CPU, run `KERNEL_CHECK_SMEP=1 make kernel-check KERNEL_BOOT=uefi KERNEL_CPUS=4`.
+The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
+
+The PIT is used only to calibrate the TSC at boot. Each CPU uses a TSC-deadline
+timer when available, otherwise calibrates its local APIC one-shot timer against
+the TSC. Runtime idle deadlines, scheduling quanta, and AP query watchdogs share
+this timer interface. Multiboot retains its nominal 1 GHz virtual TSC scale for
+scheduling; UEFI uses the measured scale. Each CPU enables SMEP, SMAP, and UMIP
+when supported; syscalls copy through fault-checked kernel buffers instead of
+operating on user pointers directly.
+
+All boot profiles require usable entropy at boot. The kernel seeds its ChaCha20
+generator from RDSEED (falling back to RDRAND) and mixes in the UEFI RNG protocol's
+output when available. It stops booting if neither source succeeds. Userland
+gets random bytes through `BOOT_RANDOM`; the default QEMU CPU enables RDRAND
+and exposes SMEP, SMAP, and UMIP.
 
 `probe` and the AP-enabled file tools can run on a secondary CPU while
 the boot CPU waits without servicing jobs. This gives the command exclusive

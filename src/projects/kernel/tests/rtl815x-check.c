@@ -9,6 +9,12 @@ static u8 registers[2][2][65536];
 static u8 reply[2 * REPLY_BYTES];
 static const u8 mac[2][6] = {{2, 1, 2, 3, 4, 5}, {2, 5, 4, 3, 2, 1}};
 u64 clock_scale = BOOT_CLOCK_UNIT;
+#ifndef __x86_64__
+u64 clock_ns(void) {
+    static u64 now;
+    return now += 1000000;
+}
+#endif
 static u32 writes;
 static bool bulk_out, bad_request, corrupt;
 

@@ -28,10 +28,11 @@ until_symbol() {
 }
 
 initial='tr=0x0 idt-limit=0x0 lstar=0x0 apic-spurious=0xff pic-mask=0x0'
+masked='tr=0x0 idt-limit=0x0 lstar=0x0 apic-spurious=0xff pic-mask=0xffff'
 args='rdi=0x[0-9a-f]+ rsi=0x[0-9a-f]+'
 until_symbol kernel_main 'rdi=0x2badb002 rsi=0x5000' 0 boot_pml4 "$initial"
-until_symbol pages_init 'rdi=0x5000 rsi=0x5000' 1 boot_pml4 "$initial"
-until_symbol kernel_start "$args" 1 kernel_root "$initial"
+until_symbol pages_init 'rdi=0x5000 rsi=0x5000' 1 boot_pml4 "$masked"
+until_symbol kernel_start "$args" 1 kernel_root "$masked"
 syscall=$(symbol_address syscall_entry)
 until_symbol start_program "$args" 1 kernel_root \
     "tr=0x28 idt-limit=0xfff lstar=0x$syscall apic-spurious=0x1ff pic-mask=0xffff"
@@ -47,6 +48,7 @@ exit
 transcript=$(printf '%s\n' "$result" | tr -d '\r')
 printf '%s\n' "$transcript"
 if [ "$status" -ne 0 ] ||
+    ! printf '%s\n' "$transcript" | grep -Fxq 'kernel: local APIC TSC-deadline timer ready' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'greenfield> echo editing-ok' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'editing-oK' ||
     ! printf '%s\n' "$transcript" | grep -Fxq 'greenfield> echo emulator-ok' ||

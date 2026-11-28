@@ -97,7 +97,7 @@ void space_destroy(Space *s) {
 }
 
 #ifdef GREENFIELD_SSH
-static BootCapture *capture_target;
+static usize capture_target;
 static char capture_data[BOOT_CAPTURE_MAX];
 static usize capture_size;
 static bool capture_truncated;
@@ -224,27 +224,27 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     case BOOT_RUN_CAPTURE:
 #endif
     {
-        const BootArgs *args;
+        BootArgs args;
         u64 required = 0;
 #ifdef GREENFIELD_SSH
-        BootCapture *capture = 0;
+        usize capture = 0;
         if (frame->rax == BOOT_RUN_CAPTURE) {
             if (!chain || depth != 2 || !current->may_run_remote || capture_target ||
                 len != sizeof(BootCapture) || arg % _Alignof(BootCapture) ||
-                !user_range(&current->vm, arg, len, true)) break;
-            capture = (BootCapture *)arg;
-            args = &capture->args;
-            if (args->output[0] || args->append) break;
+                !user_range(&current->vm, arg, len, true) ||
+                !copy_from_user(&current->vm, &args, arg + __builtin_offsetof(BootCapture, args),
+                                sizeof args)) break;
+            capture = arg;
+            if (args.output[0] || args.append) break;
             required = IMAGE_REMOTE;
         } else
 #endif
         {
-            if (!chain || depth >= 2 || len != sizeof(BootArgs) || arg % _Alignof(BootArgs) ||
-                !user_range(&current->vm, arg, len, false)) break;
-            args = (const BootArgs *)arg;
+            if (!chain || depth >= 2 || len != sizeof args || arg % _Alignof(BootArgs) ||
+                !copy_from_user(&current->vm, &args, arg, len)) break;
         }
         Space *child = &chain->spaces[depth + 1];
-        i64 status = prepare_program(depth, current->pid, child, args, required);
+        i64 status = prepare_program(depth, current->pid, child, &args, required);
         if (status < 0) {
             frame->rax = (u64)status;
             return frame;
@@ -316,16 +316,21 @@ SysFrame *process_exit_status(Cpu *cpu, u32 status) {
         u32 depth = --chain->depth;
         process_wait_end(&chain->spaces[depth], false, clock_ns());
         enter_space(cpu, &chain->spaces[depth]);
+        chain->resume[depth].rax = status;
 #ifdef GREENFIELD_SSH
         if (captured) {
-            for (usize i = 0; i < capture_size; i++) capture_target->data[i] = capture_data[i];
-            capture_target->size = capture_size;
-            capture_target->truncated = capture_truncated;
+            const VmSpace *vm = &cpu->current->vm;
+            if (!copy_to_user(vm, capture_target + __builtin_offsetof(BootCapture, data),
+                              capture_data, capture_size) ||
+                !copy_to_user(vm, capture_target + __builtin_offsetof(BootCapture, size),
+                              &capture_size, sizeof capture_size) ||
+                !copy_to_user(vm, capture_target + __builtin_offsetof(BootCapture, truncated),
+                              &capture_truncated, sizeof capture_truncated))
+                chain->resume[depth].rax = (u64)BOOT_INVALID;
             capture_target = 0;
         }
 #endif
         scheduler_refresh_quantum(cpu);
-        chain->resume[depth].rax = status;
         return &chain->resume[depth];
     }
     scheduler_discard_job();

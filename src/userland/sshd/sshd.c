@@ -300,7 +300,7 @@ BOOT_MAIN void _start(const BootArgs *args) {
         crypto_rsa2048_parse_private_key_der(&host_key, der.data, der.size))
         die("sshd: invalid host or authorized RSA key");
     u8 check[32], signature[256];
-    if (crypto_random_bytes(check, sizeof check)) die("sshd: RDRAND unavailable");
+    if (crypto_random_bytes(check, sizeof check)) die("sshd: kernel randomness unavailable");
     if (crypto_rsa2048_pkcs1_v15_sha256_sign(signature, check, &host_key) ||
         !ssh_verify(&host_pub, (SshBytes){signature, sizeof signature}, check))
         die("sshd: host key does not match the provisioned public key");

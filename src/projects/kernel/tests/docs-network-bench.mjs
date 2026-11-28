@@ -47,7 +47,7 @@ async function trial(image, label) {
     const deadline = AbortSignal.timeout(35_000);
     const port = await portNumber(), origin = `http://127.0.0.1:${port}`;
     const guest = spawn(process.env.QEMU || "qemu-system-x86_64", [
-        "-machine", "q35,accel=tcg", "-cpu", "qemu64", "-m", "64M", "-smp", "1",
+        "-machine", "q35,accel=tcg", "-cpu", "qemu64,+rdrand", "-m", "64M", "-smp", "1",
         "-nodefaults", "-monitor", "none", "-display", "none", "-serial", "stdio", "-no-reboot",
         "-kernel", resolve(image), "-netdev", `user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:${port}-10.0.2.15:${port}`,
         "-device", `virtio-net-pci,netdev=gf,disable-modern=on,event_idx=${noEventIndex ? "off" : "on"}`,

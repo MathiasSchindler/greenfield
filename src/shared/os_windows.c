@@ -97,6 +97,50 @@ u64 platform_unix_seconds(void) {
     return (u64)(time - 116444736000000000ll) / 10000000;
 }
 
+typedef i32 (*ProcessPrng)(u8 *, usize);
+
+static ProcessPrng load_process_prng(void) {
+    static const u16 suffix[] = u"\\System32\\bcryptprimitives.dll";
+    static const char name[] = "ProcessPrng";
+    const u16 *root = RtlGetNtSystemRoot();
+    if (!root) return 0;
+    u16 path[512];
+    usize n = 0;
+    while (n < sizeof path / sizeof *path - sizeof suffix / sizeof *suffix && root[n]) {
+        path[n] = root[n];
+        n++;
+    }
+    if (!n || root[n]) return 0;
+    for (usize i = 0; i < sizeof suffix / sizeof *suffix; i++) path[n + i] = suffix[i];
+    u16 length = (u16)(n * sizeof *path + sizeof suffix - sizeof *suffix);
+    NtString dll = {length, (u16)(length + sizeof *path), path};
+    NtAnsiString entry = {sizeof name - 1, sizeof name, name};
+    void *module = 0, *proc = 0;
+    if (LdrLoadDll(0, 0, &dll, &module) < 0) return 0;
+    if (LdrGetProcedureAddress(module, &entry, 0, &proc) < 0) {
+        (void)LdrUnloadDll(module);
+        return 0;
+    }
+    return (ProcessPrng)proc;
+}
+
+int platform_random_bytes(u8 *out, usize len) {
+    if (!len) return 0;
+    static ProcessPrng prng;
+    static bool loading;
+    ProcessPrng generate = load_acquire(&prng);
+    if (!generate) {
+        while (__atomic_test_and_set(&loading, __ATOMIC_ACQUIRE)) cpu_relax();
+        generate = load_relaxed(&prng);
+        if (!generate) {
+            generate = load_process_prng();
+            store_release(&prng, generate);
+        }
+        __atomic_clear(&loading, __ATOMIC_RELEASE);
+    }
+    return generate && generate(out, len) ? 0 : -1;
+}
+
 void sleep_ns(u64 ns) {
     i64 interval = -(i64)(ns / 100 + (ns % 100 != 0));
     if (!interval) return;

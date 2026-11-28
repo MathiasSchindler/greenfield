@@ -1,5 +1,8 @@
 LIBRARY ntdll.dll
 EXPORTS
+    LdrGetProcedureAddress
+    LdrLoadDll
+    LdrUnloadDll
     NtAllocateVirtualMemory
     NtClose
     NtCreateFile
@@ -19,6 +22,7 @@ EXPORTS
     RtlDosPathNameToNtPathName_U_WithStatus
     RtlFreeUnicodeString
     RtlGetCurrentPeb
+    RtlGetNtSystemRoot
     RtlGetVersion
     RtlUnicodeToUTF8N
     RtlUTF8ToUnicodeN

@@ -821,7 +821,7 @@ i64 rtl8168_queue_loan(const u8 *head, usize len, const u8 *tail, usize tail_len
     if (left) return BOOT_INVALID;
     usize size = len + tail_len;
     if (size < FRAME_BYTES || TX_COUNT - tx_pending <= count)
-        return rtl8168_queue(head, len, tail, tail_len);
+        return tail ? rtl8168_queue(head, len, tail, tail_len) : BOOT_UNSUPPORTED;
     u32 slot = tx_head;
     for (usize i = 0; i < len; i++) tx_buffers[slot][i] = head[i];
     u64 deadline = nic.now() + RTL_TX_NS;

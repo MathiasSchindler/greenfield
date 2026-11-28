@@ -24,6 +24,12 @@ function finish() {
         output.includes("netprobe: HTTP response sent\ngreenfield> ")) {
         phase = 4;
         connection.destroy();
+        child.stdin.write("netinfo\n");
+    }
+    const stats = /greenfield> netinfo\n[\s\S]*interrupts: (\d+)\n[\s\S]*greenfield> $/.exec(output);
+    if (phase === 4 && stats) {
+        if (!Number(stats[1])) failure ??= new Error("virtio INTx did not reach the guest");
+        phase = 5;
         child.stdin.end("shutdown\n");
     }
 }
@@ -60,8 +66,8 @@ child.on("close", status => {
     clearTimeout(deadline);
     connection?.destroy();
     process.stdout.write(output);
-    if (failure || status !== 33 || phase !== 4 || !output.includes("netprobe: ARP reply sent\n")) {
-        console.error("FAIL: expected guest ARP reply, exact HTTP response and clean shutdown", failure ?? status);
+    if (failure || status !== 33 || phase !== 5 || !output.includes("netprobe: ARP reply sent\n")) {
+        console.error("FAIL: expected guest ARP reply, exact HTTP response, virtio IRQ and clean shutdown", failure ?? status);
         process.exitCode = 1;
-    } else console.log("PASS: user fault released TCP endpoint; replacement served HTTP over virtio");
+    } else console.log("PASS: user fault released TCP endpoint; replacement served HTTP over interrupt-driven virtio");
 });

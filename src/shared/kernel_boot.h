@@ -55,11 +55,13 @@
 #define BOOT_RTL8168_TEST 50
 #define BOOT_NET_TRAFFIC 51
 #define BOOT_RUN_CAPTURE 52
+#define BOOT_RANDOM 53
 
 #ifndef __ASSEMBLER__
 #include "base.h"
 
 #define BOOT_CLOCK_UNIT (1ull << 32)
+#ifdef __x86_64__
 static inline u64 boot_tsc(void) {
     u32 lo, hi;
     __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
@@ -70,6 +72,7 @@ static inline u64 boot_tsc(void) {
 static inline u64 boot_clock_ns(u64 scale) {
     return (u64)(((__uint128_t)boot_tsc() * scale) >> 32);
 }
+#endif
 
 enum {
     BOOT_ARG_MAX = 8, BOOT_WORD = 65, BOOT_FILE_MAX = 1024, BOOT_FILE_SLOTS = 16,
@@ -79,7 +82,7 @@ enum {
     BOOT_JOB_RUNNING = 256, BOOT_MAX_CPUS = 16, BOOT_BACKGROUND_MAX = 8,
     BOOT_FAULT_BASE = 128, BOOT_INTERRUPTED = 130, BOOT_QUERY_TIMEOUT = 160
 };
-enum { BOOT_BLOCK_MAX = 64 * 1024 };
+enum { BOOT_BLOCK_MAX = 64 * 1024, BOOT_RANDOM_MAX = VM_GRANULE };
 typedef struct BootBlockRead {
     u64 offset;
     void *buffer;
@@ -257,6 +260,7 @@ typedef struct BootNetTraffic {
     BootNetLatency irq_to_endpoint;
 } BootNetTraffic;
 
+#ifdef __x86_64__
 static inline i64 boot_call(usize number, usize arg, usize len) {
     i64 result;
     __asm__ volatile("syscall"
@@ -274,6 +278,7 @@ static inline _Noreturn void boot_exit(usize status) {
     boot_call(BOOT_EXIT, status, 0);
     __builtin_trap();
 }
+#endif
 #endif
 
 #endif

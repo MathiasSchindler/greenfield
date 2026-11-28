@@ -290,10 +290,9 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         elf ? multiboot2_load(cpus, ram, ram_size, image.data, image.size) :
         multiboot_load(cpus, ram, ram_size, image.data, image.size);
     if (error) die(error);
-#ifndef _WIN32
     cpus->random = platform_random_bytes;
-#endif
     if (apic) linux_apic_tables(cpus, cpu_count);
+    if (!is_linux) cpus->apic.advertised = true;
     arena_destroy(files);
     Keys keys = keyboard ? encode_keys(a, keyboard) : (Keys){0};
     Pc pc;
@@ -496,7 +495,9 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         }
         out_text(&o, ": "); out_text(&o, report->why);
     }
-    if (stdin_mode && state == X86_EXITED) { out_text(&o, " serial-irqs="); out_u64(&o, pc.delivered[IRQ_SERIAL]); }
+    if (stdin_mode && state == X86_EXITED) {
+        out_text(&o, " serial-irqs="); out_u64(&o, pc.delivered[IRQ_SERIAL] + pc.serial_apic_irqs);
+    }
     if (apic) {
         out_text(&o, " apic-irqs="); out_u64(&o, report->apic.delivered);
         out_text(&o, " deadline-irqs="); out_u64(&o, report->apic.deadline_raised);

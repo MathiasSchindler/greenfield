@@ -3,10 +3,17 @@ import { spawn } from "node:child_process";
 
 const [timeout, seconds, cpus, threads, ...qemu] = process.argv.slice(2);
 const prompt = "greenfield> ";
+const cpuArg = qemu.indexOf("-cpu") + 1;
+const cpuFeatures = qemu[cpuArg].split(",");
+const apicLine = `kernel: ${cpuFeatures.includes("+x2apic") ? "x2APIC" : "xAPIC"} active; legacy PIC masked`;
+const timerLine = "kernel: calibrated local APIC one-shot timer ready";
+const smapLine = "kernel: SMAP blocked an unguarded user read";
 const secondary = Number(cpus) - 1;
 const probeCpu = index => secondary ? 1 + index % secondary : 0;
 const boot = [
+    apicLine, timerLine,
     ...(Number(cpus) > 1 ? [`kernel: SMP verified ${cpus} CPUs`] : []),
+    ...(cpuFeatures.includes("+smap") ? [smapLine] : []),
     "kernel: x86-64 booted",
     "init: starting shell",
 ];
@@ -142,6 +149,9 @@ function check(commands, transcript, guestArgs = qemu, exit = 33) {
     });
 }
 
+const noEntropy = [...qemu];
+noEntropy[cpuArg] = "qemu64,-rdrand,-rdseed";
+await check([], ["kernel: no working hardware entropy source"], noEntropy, 35);
 await check(files.map(([line]) => line + "\n"), [
     ...boot, ...files.flatMap(([line, ...output]) => [prompt + line, ...output]),
 ]);
@@ -264,7 +274,7 @@ if (secondary > 4) {
     console.log(`PASS: ring-3 work and page reclamation on all ${secondary} secondary CPUs`);
 }
 const lowMemoryQemu = [...qemu];
-lowMemoryQemu[lowMemoryQemu.indexOf("-m") + 1] = "2624K";
+lowMemoryQemu[lowMemoryQemu.indexOf("-m") + 1] = "2688K";
 lowMemoryQemu[lowMemoryQemu.indexOf("-smp") + 1] = "1";
 await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "probe\n", "meminfo\n", "exit\n"], output => {
     const start = output.indexOf(`${prompt}meminfo\n`);
@@ -275,7 +285,7 @@ await check(["echo keep > saved\n", "docs > saved\n", "docs\n", "cat saved\n", "
     const peak = Number(/^MemPeakUsed: (\d+) KiB$/m.exec(metrics)?.[1]);
     assert(peak > used, metrics);
     assert.equal(output.slice(0, start) + output.slice(end), [
-    ...boot.slice(-2),
+    ...boot.filter(line => !line.startsWith("kernel: SMP verified")),
     prompt + "echo keep > saved",
     prompt + "docs > saved",
     "cannot run command: out of physical memory",

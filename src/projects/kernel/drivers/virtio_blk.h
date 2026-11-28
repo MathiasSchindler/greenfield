@@ -5,6 +5,7 @@
 
 i64 virtio_blk_size(void);
 int virtio_blk_slot(void);
-i64 virtio_blk_read(usize offset, u8 *dst, usize size);
+struct VmSpace;
+i64 virtio_blk_read(const struct VmSpace *vm, usize offset, usize dst, usize size);
 
 #endif

@@ -18,5 +18,5 @@ execFileSync(clang, [
 
 const module = new WebAssembly.Module(readFileSync(new URL(`../../../${out}`, import.meta.url)));
 assert.deepEqual(WebAssembly.Module.imports(module).map(({ module, name, kind }) => `${module}.${name}:${kind}`).sort(),
-    ['host.output:function', 'host.report:function']);
+    ['host.output:function', 'host.random:function', 'host.report:function']);
 console.log(`Built ${out} (wasm64, no libc or WASI imports)`);

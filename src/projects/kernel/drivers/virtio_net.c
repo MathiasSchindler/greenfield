@@ -1,4 +1,5 @@
 #include "virtio_net.h"
+#include "cpu.h"
 #include "kernel_boot.h"
 #include "port.h"
 
@@ -103,8 +104,13 @@ bool virtio_net_open(u8 *mac) {
         u32 bar = pci_read(dev, 16);
         if (!(bar & 1) || (bar & ~3u) > 0xffe0 || !(bar & ~3u)) return false;
         ports = (u16)(bar & ~3u);
-        u32 line = pci_read(dev, 0x3c) & 255;
-        if (line >= 9 && line <= 12) irq = line;
+        u32 interrupt = pci_read(dev, 0x3c);
+        u32 pin = interrupt >> 8 & 255, line = interrupt & 255;
+        /* Q35 routes root-bus slots below 25 to I/O APIC PIRQs E-H (GSIs 20-23). */
+        if (dev < 25 && pin >= 1 && pin <= 4 && pci_read(31, 0) == 0x29188086u)
+            irq = 20 + (dev + pin - 1) % 4;
+        else if (line >= 9 && line <= 12) irq = line;
+        if (!net_irq_prepare(irq)) irq = 0;
         (void)pci_read(dev, 4);
         out16(PCI_DATA, (u16)((in16(PCI_DATA) & ~0x400u) | (irq ? 5 : 0x405)));
 

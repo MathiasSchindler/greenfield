@@ -18,7 +18,7 @@ _Static_assert(sizeof(SysFrame) == 160 && __builtin_offsetof(SysFrame, ip) == 12
 
 /* The vector and error code followed by the hardware return frame in entry.S. */
 typedef struct TrapFrame {
-    u64 vector, error, ip, cs;
+    u64 vector, error, ip, cs, flags;
 } TrapFrame;
 _Static_assert(__builtin_offsetof(TrapFrame, cs) == 24, "exception frame layout");
 
@@ -49,6 +49,8 @@ typedef struct Cpu {
     usize syscall_stack;
     struct Cpu *self;
     u32 work_ipis, id;
+    bool smap, tsc_deadline;
+    u32 timer_hz;
     struct Space *current;
     struct BootChain *chain;
     usize trap_stack;
@@ -62,13 +64,19 @@ typedef struct Cpu {
 } Cpu;
 _Static_assert(__builtin_offsetof(Cpu, syscall_stack) == CPU_SYSCALL_STACK &&
                __builtin_offsetof(Cpu, self) == CPU_SELF &&
-               __builtin_offsetof(Cpu, work_ipis) == CPU_WORK_IPIS, "CPU assembly offsets");
+               __builtin_offsetof(Cpu, work_ipis) == CPU_WORK_IPIS &&
+               __builtin_offsetof(Cpu, id) == CPU_ID &&
+               __builtin_offsetof(Cpu, smap) == CPU_SMAP, "CPU assembly offsets");
 
 enum { WORK_VECTOR = 0xf0, DISPATCH_VECTOR = 0xf1, QUANTUM_VECTOR = 0xf2, LAPIC_SPURIOUS = 0xff };
 
-static inline volatile u32 *lapic_reg(usize offset) {
-    return (volatile u32 *)((usize)LAPIC_BASE + offset);
-}
+void lapic_eoi(void);
+u32 lapic_id(void);
+void lapic_timer(u64 ns);
+bool console_irq_available(void);
+bool net_irq_prepare(u32 irq);
+bool net_irq_enable(u32 irq);
+void net_irq_disable(void);
 
 Cpu *idle_secondary(void);
 void dispatch_to(Cpu *target, struct Space *child);

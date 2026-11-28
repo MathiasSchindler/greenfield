@@ -13,6 +13,12 @@ __attribute__((import_module("host"), import_name("output")))
 void host_output(u32 offset, u32 size);
 __attribute__((import_module("host"), import_name("report")))
 void host_report(u32 offset, u32 size);
+__attribute__((import_module("host"), import_name("random")))
+int host_random(u32 offset, u32 size);
+
+static int random_bytes(u8 *out, usize len) {
+    return host_random((u32)(usize)out, (u32)len);
+}
 
 void write_all(u32 fd, const void *data, usize size) {
     if (fd != 1) __builtin_trap();
@@ -81,6 +87,8 @@ EXPORT(boot) bool boot(u32 size, u32 usb) {
         report(error);
         return false;
     }
+    cpu.random = random_bytes;
+    cpu.apic.advertised = true;
     pc_init(&pc, &cpu);
     network = usb >= 2;
     if (usb && !usb_xhci_attach(&cpu, usb == 3, network)) {
@@ -132,12 +140,18 @@ EXPORT(step) u32 step(u32 budget, u32 idle_ns) {
         if ((cpu.irq_pending || cpu.apic.ready) && x86_irq_ready(&cpu)) {
             if (!pc_deliver(&pc)) goto failed;
         } else if (state == X86_HALTED) {
-            u64 wake = pc_irq_unmasked(&pc, IRQ_PIT) ? cpu.bus_deadline : USIZE_MAX;
+            u64 pit_wake = pc_irq_unmasked(&pc, IRQ_PIT) ? cpu.bus_deadline : USIZE_MAX;
+            u64 wake = min_size(pit_wake, pc_apic_wake(&pc));
             if (network && wake != USIZE_MAX && x86_irq_ready(&cpu)) {
                 idle_until = wake;
                 return WASM_IDLE;
             }
             if (awaiting_input()) return WASM_INPUT;
+            if (wake != USIZE_MAX && x86_irq_ready(&cpu)) {
+                pc_advance(&pc, wake);
+                pc_tick(&pc);
+                continue;
+            }
             report("guest halted without serial input enabled");
             stopped = true;
             return WASM_ERROR;

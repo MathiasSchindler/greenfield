@@ -147,7 +147,13 @@ BOOT_MAIN void _start(const BootArgs *args) {
             BOOT_WARN("netprobe: receive failed\n");
             boot_exit(1);
         }
-        if (!n) { cpu_relax(); continue; }
+        if (!n) {
+            if (boot_call(BOOT_NET_IDLE, BOOT_NET_NO_DEADLINE, 0)) {
+                BOOT_WARN("netprobe: network wait failed\n");
+                boot_exit(1);
+            }
+            continue;
+        }
         if (n >= 42 && be16(frame + 12) == 0x0806 && be16(frame + 14) == 1 &&
             be16(frame + 16) == 0x0800 && frame[18] == 6 && frame[19] == 4 &&
             be16(frame + 20) == 1 && same(frame + 38, guest_ip, 4)) {

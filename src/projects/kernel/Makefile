@@ -245,7 +245,7 @@ endif
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
-OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o process.o scheduler.o query.o elf.o ramfs.o pci.o virtio_net.o rtl8168.o images.o)
+OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o random.o process.o scheduler.o query.o elf.o ramfs.o pci.o virtio_net.o rtl8168.o images.o)
 ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
@@ -308,7 +308,8 @@ CFLAGS := $(TARGET) -std=c11 -O2 -ffreestanding -fno-builtin -fno-pic \
 	-mno-red-zone -mgeneral-regs-only -Wall -Wextra -Werror -Wconversion \
 	-Wshadow -Wstrict-prototypes -Wframe-larger-than=4096 -Wvla -I. -I$(ROOT)/src/shared
 DOCS_AES_CPU := $(if $(filter 1,$(KERNEL_DOCS_AES)),$(comma)+aes$(comma)+ssse3$(comma)+pclmulqdq)
-QEMU_ARGS := -machine q35,accel=tcg -cpu qemu64$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on)$(if $(filter 1,$(KERNEL_DOCS_TLS))$(KERNEL_SSH_DIR),$(comma)+rdrand)$(DOCS_AES_CPU) -m $(QEMU_MEMORY) \
+QEMU_CPU ?= qemu64,+rdrand,+smep,+smap,+umip
+QEMU_ARGS := -machine q35,accel=tcg -cpu $(QEMU_CPU)$(if $(filter 2,$(KERNEL_THREADS)),$(comma)topoext=on)$(DOCS_AES_CPU) -m $(QEMU_MEMORY) \
 	-smp $(KERNEL_CPUS),sockets=1,cores=$(KERNEL_CORES),threads=$(KERNEL_THREADS) -nodefaults \
 	-monitor none -nic none -no-reboot \
 	-device isa-debug-exit,iobase=0xf4,iosize=4 $(QEMU_BOOT_ARGS)
@@ -497,7 +498,7 @@ $(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drive
 $(BUILD)/kernel.o: drivers/virtio_blk.h
 $(BUILD)/kernel.o: drivers/amdvi.h
 
-$(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h kernel.h port.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h $(KERNEL_PRIVATE_HEADERS) port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl8168.h port.h Makefile | $(BUILD)
@@ -505,6 +506,9 @@ $(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl
 
 $(BUILD)/net.o: drivers/amdvi.h
 $(BUILD)/vm.o: vm.c $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/random.o: random.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/process.o: process.c $(KERNEL_PRIVATE_HEADERS) boot_image.h ramfs.h Makefile | $(BUILD)
@@ -554,7 +558,7 @@ $(BUILD)/rtl815x-check: tests/rtl815x-check.c $(RTL815X_SOURCES) drivers/rtl815x
 $(BUILD)/uefi_platform.o: uefi_platform.c uefi_platform.h $(KERNEL_PRIVATE_HEADERS) pci.h acpi.h drivers/amdvi.h drivers/rtl8168.h drivers/xhci.h $(SHARED)/rtl8168_info.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+$(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h cpu.h cpu_offsets.h port.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_NET_TX_FAULT)),-DNET_TX_FAULT_TEST) -c $< -o $@
 
 $(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h kernel.h cpu_offsets.h pci.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)

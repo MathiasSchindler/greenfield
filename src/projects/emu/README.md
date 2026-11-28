@@ -22,7 +22,8 @@ node src/projects/emu/tests/check-wasm.mjs
 The smoke test expects the normal `build/kernel/x86_64/kernel.bin`
 (`make kernel KERNEL_BOOT=multiboot`). It boots the unchanged image, sends
 `echo wasm-ok` after the prompt, then sends `exit` and checks clean shutdown.
-The module imports two JavaScript output callbacks and no libc or WASI.
+The module imports JavaScript output and Web Crypto entropy callbacks, but
+no libc or WASI. Web Crypto supplies the guest's emulated CPU entropy source.
 
 To try it in a browser, serve the repository root over local HTTP (for
 example, `python -m http.server 8000 --bind 127.0.0.1`) and open
@@ -168,10 +169,10 @@ byte-stream pipe, not a direct Windows console or a file handle. With
 `-Check -KernelImage`, the prompt-driven test sends two commands, checks
 clean shutdown and EOF, and repeats with two guest CPUs. For direct use
 from a terminal, use `--serial-input`. `--net-local`/`--net-peer` and
-`--host-workers` remain unavailable on Windows. The emulator does not
-advertise guest `RDRAND` or `RDSEED` on Windows because this backend has no
-host entropy API. Use QEMU, not this interpreter, for physical USB
-passthrough.
+`--host-workers` remain unavailable on Windows. Emulated `RDRAND` and
+`RDSEED` use the OS `ProcessPrng` provider loaded from `System32`, without
+adding a static DLL import. Use QEMU, not this interpreter, for physical
+USB passthrough.
 
 ### Linux and macOS builds
 

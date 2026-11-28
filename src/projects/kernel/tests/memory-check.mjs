@@ -51,7 +51,8 @@ try {
     const transcript = output.replace(
         /^MemTotal: (\d+) KiB\nMemFree: (\d+) KiB\nMemUsed: (\d+) KiB\nMemAbove4GiB: (\d+) KiB\nMemPeakUsed: (\d+) KiB\nMemAllocFailures: 0\nMemQuarantined: 0 KiB\n/gm,
         (_, ...fields) => { memory.push(fields.slice(0, 5).map(Number)); return ""; });
-    assert.equal(transcript, [
+    assert.match(transcript, /^kernel: x2?APIC active; legacy PIC masked\nkernel: calibrated local APIC one-shot timer ready\n/);
+    assert.equal(transcript.replace(/^kernel: x2?APIC active;[^\n]*\n|^kernel: calibrated local APIC[^\n]*\n|^kernel: SMAP blocked an unguarded user read\n/gm, ""), [
         "kernel: SMP verified 4 CPUs", "kernel: x86-64 booted", "init: starting shell",
         ...commands.flatMap(([command, lines]) => [prompt + command, ...lines]), "",
     ].join("\n"));

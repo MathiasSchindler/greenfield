@@ -26,8 +26,10 @@ static _Alignas(PAGE) u64 rtl8168_pt[512];
 static const AcpiInfo *uefi_devices;
 static PciDevice uefi_xhci[XHCI_CONTROLLERS];
 static u32 uefi_xhci_count;
+#if defined(UEFI_RTL8168_NET) || defined(UEFI_RTL8168_TEST)
 static const PciDevice *rtl8168_pci;
 static const bool *rtl8168_ambiguous;
+#endif
 static bool efi_qemu;
 static void (*record_pci)(const PciDevice *);
 #ifdef UEFI_LENOVO_XHCI
@@ -41,7 +43,7 @@ static bool lenovo_xhci_matches(const PciDevice *dev) {
     return (chipset || cpu) && pci_read32(dev, 0x2c) == 0x372817aau;
 }
 #endif
-#if defined(UEFI_RTL8168_TEST) || defined(UEFI_RTL8168_NET)
+#if defined(UEFI_RTL8168_TEST) || (defined(UEFI_RTL8168_NET) && !defined(UEFI_AMDVI))
 static bool efi_iommu_pci;
 #endif
 
@@ -69,7 +71,7 @@ volatile u32 *uefi_framebuffer_map(const UefiBoot *boot) {
 
 static void uefi_record_pci(const PciDevice *dev) {
     record_pci(dev);
-#if defined(UEFI_RTL8168_TEST) || defined(UEFI_RTL8168_NET)
+#if defined(UEFI_RTL8168_TEST) || (defined(UEFI_RTL8168_NET) && !defined(UEFI_AMDVI))
     if (dev->class_code >> 8 == 0x0806 || (dev->vendor == 0x1af4 && dev->device == 0x1057))
         efi_iommu_pci = true;
 #endif
@@ -103,8 +105,13 @@ void uefi_pci_init(const AcpiInfo *info, bool qemu, void (*record)(const PciDevi
     uefi_devices = info;
     efi_qemu = qemu;
     record_pci = record;
+#if defined(UEFI_RTL8168_NET) || defined(UEFI_RTL8168_TEST)
     rtl8168_pci = rtl;
     rtl8168_ambiguous = ambiguous;
+#else
+    (void)rtl;
+    (void)ambiguous;
+#endif
     const PciEcam *range = &info->ecam;
     usize first = (usize)range->first_bus << 20, end = ((usize)range->last_bus + 1) << 20;
     if (range->base + first < PHYS_LOW_LIMIT) panic("PCI ECAM overlaps low memory");
@@ -360,7 +367,7 @@ void uefi_rtl8168_net_init(void) {
             if (!status) {
                 net_select_rtl8168();
 #ifdef UEFI_RTL8168_MSI
-                rtl8168_enable_msi(*lapic_reg(0x20) >> 24);
+                rtl8168_enable_msi(lapic_id());
 #endif
                 serial_text(net_link() ? "kernel: RTL8168H ready, link up\n" :
                                          "kernel: RTL8168H ready, link down\n");
@@ -408,7 +415,7 @@ void uefi_keyboard_init(void) {
     serial_text("kernel: experimental xHCI DMA preflight passed\n");
 #endif
     BootUsbInput devices = {0};
-    const u32 apic = *(const volatile u32 *)((usize)LAPIC_BASE + 0x20) >> 24;
+    const u32 apic = lapic_id();
     for (u32 i = 0; i < uefi_xhci_count && !(devices.keyboard.port && devices.mouse.port); i++) {
         const PciDevice *dev = &uefi_xhci[i];
         const char *failure;

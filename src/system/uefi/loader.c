@@ -62,13 +62,18 @@ typedef struct Graphics {
     const GraphicsMode *mode;
 } Graphics;
 
+typedef struct Rng {
+    void *get_info;
+    Status (*get_rng)(struct Rng *self, const Guid *algorithm, usize size, u8 *out);
+} Rng;
+
 _Static_assert(__builtin_offsetof(BootServices, handle_protocol) == 152 &&
                __builtin_offsetof(BootServices, exit_boot_services) == 232 &&
                __builtin_offsetof(BootServices, stall) == 248 &&
                __builtin_offsetof(BootServices, locate_protocol) == 320 &&
                __builtin_offsetof(SystemTable, boot) == 96, "x64 UEFI table layout");
 
-typedef void (__attribute__((sysv_abi)) *KernelEntry)(const UefiBoot *);
+typedef void (__attribute__((sysv_abi)) *KernelEntry)(UefiBoot *);
 extern const u8 *const payload_base;
 extern const usize payload_size;
 static UefiBoot handoff;
@@ -162,6 +167,7 @@ static KernelEntry load_kernel(BootServices *bs, Status *allocation) {
 Status efi_main(Handle image, SystemTable *st) {
     static const Guid acpi = {0x8868e871, 0xe4f1, 0x11d3, {0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81}};
     static const Guid gop = {0x9042a9de, 0x23dc, 0x4a38, {0x96,0xfb,0x7a,0xde,0xd0,0x80,0x51,0x6a}};
+    static const Guid rng = {0x3152bca5, 0xeade, 0x433d, {0x86,0x2e,0xc0,0x1c,0xdc,0x29,0x1f,0x44}};
     BootServices *bs = st->boot;
     report(st, L"Greenfield: UEFI loader entered\r\n");
     void *protocol = 0;
@@ -203,6 +209,12 @@ Status efi_main(Handle image, SystemTable *st) {
         if (low >= 4096 && low <= UEFI_AP_TRAMPOLINE_MAX - 4095 && !(low % 4096))
             handoff.ap_trampoline = (u32)low;
         else (void)bs->free_pages(low, 1);
+    }
+
+    protocol = 0;
+    if (!bs->locate_protocol(&rng, 0, &protocol) && protocol) {
+        Rng *source = protocol;
+        handoff.entropy_available = !source->get_rng(source, 0, sizeof handoff.entropy, handoff.entropy);
     }
 
     report(st, L"Greenfield: leaving UEFI boot services\r\n");

@@ -55,7 +55,7 @@ bool pci_assigned_memory_bar0(const PciDevice *dev, u64 *address) {
 }
 
 u8 pci_enable_msi(const PciDevice *dev, u32 apic_id, u8 vector) {
-    if (!(pci_read32(dev, 4) & (1u << 20)) || apic_id > 255) return 0;
+    if (!(pci_read32(dev, 4) & (1u << 20)) || apic_id >= 255) return 0;
     u32 offset = pci_read32(dev, 0x34) & 0xfcu, msi = 0, msix = 0;
     for (u32 n = 0; n < 48 && offset >= 0x40; n++) {
         u32 value = pci_read32(dev, offset);

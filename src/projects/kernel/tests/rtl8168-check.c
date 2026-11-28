@@ -265,7 +265,8 @@ static int wired(const PciDevice *dev) {
     NetDmaSpan parts[] = {{(usize)body, 31}, {(usize)(body + 31), 29}};
     for (u32 i = 1; i < TX_SLOTS - 1; i++)
         if (rtl8168_queue(head, sizeof head, 0, 0) != 14) return 62;
-    if (rtl8168_queue_loan(head, sizeof head, body, sizeof body, parts, 2, body) != 74 ||
+    if (rtl8168_queue_loan(head, sizeof head, 0, sizeof body, parts, 2, body) != BOOT_UNSUPPORTED ||
+        rtl8168_queue_loan(head, sizeof head, body, sizeof body, parts, 2, body) != 74 ||
         rtl8168_loan_busy((usize)body, sizeof body) ||
         ((const u8 *)(usize)tx[TX_SLOTS - 1].address)[sizeof head] != 17) return 63;
     for (u32 i = 1; i < TX_SLOTS; i++) tx[i].status &= 0x7fffffffu;
@@ -276,7 +277,7 @@ static int wired(const PciDevice *dev) {
     }
     if (!rtl8168_service(ticks)) return 66;
     u64 completed = rtl8168_stat(BOOT_NET_TX_COMPLETED);
-    if (rtl8168_queue_loan(head, sizeof head, body, sizeof body, parts, 2, body) != 74 ||
+    if (rtl8168_queue_loan(head, sizeof head, 0, sizeof body, parts, 2, body) != 74 ||
         tx[TX_SLOTS - 1].status != 0xe000000eu || tx[0].status != 0x8000001fu ||
         tx[1].status != 0x9000001du || tx[0].address != parts[0].addr || tx[1].address != parts[1].addr ||
         rtl8168_stat(BOOT_NET_DMA_BYTES) != sizeof body) return 67;

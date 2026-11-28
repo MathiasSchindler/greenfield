@@ -103,7 +103,7 @@ try {
                                       "$build\base.obj", "$build\memory.obj", "$build\windows-unset-cookie.obj",
                                       "$build\arch.obj", "$build\ntdll.lib"))
         $null = Invoke-Guest '' -ExitCode 126 -Executable 'windows-unset-cookie.exe'
-        Write-Output 'PASS: loader canary, unset-cookie rejection, VM decommit/recommit, and arena recovery'
+        Write-Output 'PASS: loader canary, unset-cookie rejection, OS entropy, VM decommit/recommit, and arena recovery'
 
         $image = Build-Guest "mini guest $([char]0x00e4)"
         $full = Invoke-Guest $image

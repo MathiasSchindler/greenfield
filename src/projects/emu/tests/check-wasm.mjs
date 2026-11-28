@@ -20,6 +20,9 @@ function runToStop() {
 assert.equal(runToStop().status, state.input);
 assert.match(transcript, /greenfield> $/);
 assert.throws(() => machine.send('x'.repeat(1025)), /1024/);
+machine.send('probe --quick\n');
+assert.equal(runToStop().status, state.input);
+assert.match(transcript, /^probe: hello from ring 3 on CPU 0\r?\nexit status 7\r?$/m);
 machine.send('echo wasm-ok\n');
 assert.equal(runToStop().status, state.input);
 assert.match(transcript, /^wasm-ok\r?$/m);

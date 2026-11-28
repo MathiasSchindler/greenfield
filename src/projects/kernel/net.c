@@ -13,10 +13,22 @@
 #ifdef UEFI_AMDVI
 #include "drivers/amdvi.h"
 #endif
-#include "port.h"
+#include "cpu.h"
 #include "kernel_boot.h"
 
-enum { NET_ENDPOINTS = 12, ENDPOINT_PAGES = 4, ENDPOINT_DEPTH = NET_RX_BUDGET };
+enum { NET_ENDPOINTS = 12, ENDPOINT_PAGES = 4, ENDPOINT_DEPTH = NET_RX_BUDGET,
+       NET_TRAFFIC_PREFIX = 14 + 8 + 60 + 4 };
+typedef struct NetFrameHeader {
+    u32 len, tail_len;
+    const u8 *tail;
+} NetFrameHeader;
+_Static_assert(sizeof(NetFrameHeader) == __builtin_offsetof(BootNetFrame, bytes), "network ABI header");
+typedef struct NetFrameTiming {
+    u64 delivered_ns, device_ns;
+} NetFrameTiming;
+_Static_assert(sizeof(NetFrameTiming) == sizeof(BootNetFrame) - __builtin_offsetof(BootNetFrame, delivered_ns),
+               "network ABI timing");
+
 typedef struct QueuedFrame {
     u16 len;
 #ifdef UEFI_RTL8168_RX_LOAN
@@ -98,7 +110,7 @@ void net_msi_interrupt_ack(void) {
     rtl8168_ack();
 #endif
     net_irqs++;
-    *lapic_reg(LAPIC_EOI) = 0;
+    lapic_eoi();
 }
 #endif
 
@@ -288,7 +300,7 @@ static void traffic_add(BootTrafficCount *counts, usize bucket, usize len) {
 
 static void traffic_record(BootTrafficCount *counts, const u8 *head, usize len,
                            const u8 *tail, usize tail_len) {
-    u8 prefix[14 + 8 + 60 + 4];
+    u8 prefix[NET_TRAFFIC_PREFIX];
     if (tail_len && len < sizeof prefix) {
         // Inspect only the headers; leave the validated TX loan in place.
         net_copy(prefix, head, len);
@@ -311,8 +323,8 @@ bool net_owner_ready(const Space *space) {
     return false;
 }
 
-static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool stop_on_delivery,
-                    BootNetFrame *timing) {
+static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool stop_on_delivery,
+                    NetFrameTiming *timing) {
 #ifndef GREENFIELD_DOCS_BENCH_TRACE
     (void)timing;
 #endif
@@ -324,11 +336,12 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
 #ifdef UEFI_RTL8168_RX_LOAN
         if (frame->loan) bytes = rtl8168_rx_data(frame->loan);
 #endif
-        if (frame->len <= capacity) net_copy(out, bytes, frame->len);
+        bool copied = frame->len <= capacity && copy_to_user(&space->vm, out, bytes, frame->len);
 #ifdef UEFI_RTL8168_RX_LOAN
         if (frame->loan) rtl8168_rx_return(frame->loan);
 #endif
         if (frame->len > capacity) continue;
+        if (!copied) return BOOT_INVALID;
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
         if (timing) {
             timing->delivered_ns = frame->delivered_ns;
@@ -361,7 +374,7 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
             if (control == NET_ENDPOINTS) control = i;
             if (endpoints[i].listener) { control = i; break; }
         }
-        bool direct = false, delivered = false, released = false;
+        bool direct = false, delivered = false, released = false, copy_failed = false;
         for (usize i = 0; key && i < NET_ENDPOINTS; i++) {
             Space *owner = endpoints[i].owner;
             if (!owner || !net_link_current(owner)) continue;
@@ -374,8 +387,11 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
                         endpoints[j].key == key) { bound = true; break; }
                 if (bound && endpoints[i].key != key) continue;
             }
-            if (owner == space && out && !direct && (usize)n <= capacity) {
-                net_copy(out, p, (usize)n);
+            if (owner == space && out && !direct && !copy_failed && (usize)n <= capacity) {
+                if (!copy_to_user(&space->vm, out, p, (usize)n)) {
+                    copy_failed = true;
+                    continue;
+                }
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
                 if (timing) {
                     timing->delivered_ns = clock_ns();
@@ -412,6 +428,7 @@ static i64 net_read(Space *space, u8 *out, usize capacity, usize *budget, bool s
             rx_irq_at = 0;
         } else if (rx_irq_at && !net_rx_ready()) rx_irq_at = 0;
 #endif
+        if (copy_failed) return BOOT_INVALID;
         if (direct) return n;
         if (stop_on_delivery && delivered) break;
     }
@@ -439,8 +456,7 @@ void net_interrupt_ack(void) {
     virtio_net_ack();
 #endif
     net_irqs++;
-    out8(0xa0, 0x20);
-    out8(0x20, 0x20);
+    lapic_eoi();
 }
 
 void net_space_destroy(Space *space) {
@@ -459,31 +475,39 @@ bool net_page_busy(usize address) {
 }
 
 #ifndef EMU_RTL8153_NET
-static i64 net_queue_packet(Space *space, const BootNetFrame *p) {
-    usize head = p->len - p->tail_len;
-#ifdef UEFI_RTL8168_NET
-    if (rtl_selected) {
-#ifdef UEFI_RTL8168_TX_SG
-        if (!user_image_readonly(&space->vm, (usize)p->tail, p->tail_len))
-#endif
-            return rtl8168_queue(p->bytes, head, p->tail, p->tail_len);
-    }
-#endif
-    if (!p->tail_len) return virtio_net_queue(p->bytes, p->len);
-    NetDmaSpan span[2];
+static u32 net_tail_spans(const VmSpace *vm, const NetFrameHeader *p, NetDmaSpan span[2]) {
     u32 spans = 0, left = p->tail_len;
     usize addr = (usize)p->tail;
+    /* The BSP owns the VM and the driver retains these pages until DMA completes. */
     while (left) {
         usize offset = addr % PAGE;
         u32 size = (u32)min_size(left, PAGE - offset);
-        span[spans++] = (NetDmaSpan){user_physical(&space->vm, addr) + offset, size};
+        span[spans++] = (NetDmaSpan){user_physical(vm, addr) + offset, size};
         addr += size;
         left -= size;
     }
+    return spans;
+}
+
+static i64 net_queue_packet(Space *space, const NetFrameHeader *p, u8 *bytes) {
+    usize head = p->len - p->tail_len;
+    NetDmaSpan span[2];
+#ifdef UEFI_RTL8168_NET
+    if (rtl_selected) {
 #ifdef UEFI_RTL8168_TX_SG
-    if (rtl_selected) return rtl8168_queue_loan(p->bytes, head, p->tail, p->tail_len, span, spans, space);
+        if (user_image_readonly(&space->vm, (usize)p->tail, p->tail_len)) {
+            u32 spans = net_tail_spans(&space->vm, p, span);
+            i64 status = rtl8168_queue_loan(bytes, head, 0, p->tail_len, span, spans, space);
+            if (status != BOOT_UNSUPPORTED) return status;
+        }
 #endif
-    return virtio_net_queue_loan(p->bytes, head, span, spans, space);
+        if (!copy_from_user(&space->vm, bytes + head, (usize)p->tail, p->tail_len)) return BOOT_INVALID;
+        return rtl8168_queue(bytes, head, bytes + head, p->tail_len);
+    }
+#endif
+    if (!p->tail_len) return virtio_net_queue(bytes, head);
+    u32 spans = net_tail_spans(&space->vm, p, span);
+    return virtio_net_queue_loan(bytes, head, span, spans, space);
 }
 #endif
 
@@ -502,12 +526,14 @@ void net_note_service(u64 start) { traffic.service_ns += clock_ns() - start; }
 i64 net_call(Space *current, u64 op, usize arg, usize len) {
     i64 status = 0;
     switch (op) {
-    case BOOT_NET_OPEN:
+    case BOOT_NET_OPEN: {
+        u8 mac[6];
         if (!current->may_net || len != 6 || !user_range(&current->vm, arg, len, true)) break;
 #ifdef UEFI_RTL8168_NET
         if (rtl_selected && current->may_configure_net) rtl8168_retry_stopped_tx();
 #endif
-        if (NIC(open, (u8 *)arg)) {
+        if (NIC(open, mac)) {
+            if (!copy_to_user(&current->vm, arg, mac, sizeof mac)) break;
             bool up = net_link();
             u32 generation = NIC(generation);
             if (config_generation != generation) {
@@ -520,18 +546,20 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             status = 0;
         } else status = BOOT_NOT_FOUND;
         return status;
+    }
     case BOOT_NET_CONFIG:
     case BOOT_NET_SET_CONFIG: {
         bool set = op == BOOT_NET_SET_CONFIG;
         if (!current->may_net || (set && !current->may_configure_net) ||
             len != sizeof(BootNetConfig) || arg % _Alignof(BootNetConfig) ||
             !user_range(&current->vm, arg, len, !set)) break;
-        BootNetConfig *config = (BootNetConfig *)arg;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
-        if (set) network_config = *config;
-        else *config = network_config;
-        status = 0;
-        return status;
+        if (set) {
+            BootNetConfig config;
+            if (!copy_from_user(&current->vm, &config, arg, len)) break;
+            network_config = config;
+        } else if (!copy_to_user(&current->vm, arg, &network_config, len)) break;
+        return 0;
     }
     case BOOT_NET_BIND:
         if (!current->net_opened || arg > (u32)-1) break;
@@ -540,30 +568,32 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     case BOOT_NET_READ:
     case BOOT_NET_WRITE: {
         bool read = op == BOOT_NET_READ;
+        u8 bytes[NET_FRAME_MAX];
         if (!current->may_net || len < 14 || len > NET_FRAME_MAX ||
             !user_range(&current->vm, arg, len, read)) break;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
+        if (!read && !copy_from_user(&current->vm, bytes, arg, len)) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
 #ifdef EMU_RTL8153_NET
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
 #endif
         if (read) {
             usize budget = 16;
-            status = net_read(current, (u8 *)arg, len, &budget, false, 0);
+            status = net_read(current, arg, len, &budget, false, 0);
             NIC(kick);
         } else {
 #ifdef EMU_RTL8153_NET
-            status = rtl8153_net_write((const u8 *)arg, len);
+            status = rtl8153_net_write(bytes, len);
 #else
 #ifdef UEFI_RTL8168_NET
             if (rtl_selected) {
-                status = rtl8168_queue((const u8 *)arg, len, 0, 0);
+                status = rtl8168_queue(bytes, len, 0, 0);
                 rtl8168_kick();
             } else
 #endif
-                status = virtio_net_write((const u8 *)arg, len);
+                status = virtio_net_write(bytes, len);
 #endif
-            if (status > 0) traffic_record(traffic.tx, (const u8 *)arg, len, 0, 0);
+            if (status > 0) traffic_record(traffic.tx, bytes, len, 0, 0);
         }
         return status;
     }
@@ -574,24 +604,28 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             arg % _Alignof(BootNetFrame) || !user_range(&current->vm, arg, count * sizeof(BootNetFrame), read))
             break;
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
-        BootNetFrame *packet = (BootNetFrame *)arg;
-        bool valid = true;
-        if (!read) for (usize i = 0; i < count; i++) {
-            u32 size = packet[i].len, tail = packet[i].tail_len;
-            if (size < 14 || size > NET_FRAME_MAX || tail > size - 14 ||
-                (tail && !user_range(&current->vm, (usize)packet[i].tail, tail, false))) {
-                valid = false;
-                break;
-            }
+        NetFrameHeader headers[BOOT_NET_BATCH_MAX];
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-            if (packet[i].delivered_ns &&
-                !user_range(&current->vm, (usize)&packet[i].device_ns, sizeof packet[i].device_ns, true)) {
-                valid = false;
-                break;
-            }
+        bool trace_tx[BOOT_NET_BATCH_MAX];
+#endif
+        if (!read) for (usize i = 0; i < count; i++) {
+            NetFrameHeader *p = &headers[i];
+            usize slot = arg + i * sizeof(BootNetFrame);
+            if (!copy_from_user(&current->vm, p, slot, sizeof *p))
+                return BOOT_INVALID;
+            u32 size = p->len, tail = p->tail_len;
+            if (size < 14 || size > NET_FRAME_MAX || tail > size - 14 ||
+                (tail && !user_range(&current->vm, (usize)p->tail, tail, false)))
+                return BOOT_INVALID;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+            u64 requested;
+            if (!copy_from_user(&current->vm, &requested, slot + __builtin_offsetof(BootNetFrame, delivered_ns),
+                                sizeof requested) ||
+                (requested && !user_range(&current->vm, slot + __builtin_offsetof(BootNetFrame, device_ns),
+                                           sizeof requested, true))) return BOOT_INVALID;
+            trace_tx[i] = requested != 0;
 #endif
         }
-        if (!valid) break;
         if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
 #ifdef EMU_RTL8153_NET
         if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
@@ -599,20 +633,50 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         usize done = 0;
         usize budget = 16;
         i64 result = 0;
+        u8 bytes[NET_FRAME_MAX];
         while (done < count) {
-            BootNetFrame *p = &packet[done];
-            if (read) result = net_read(current, p->bytes, sizeof p->bytes, &budget, false, p);
-#ifdef EMU_RTL8153_NET
-            else result = rtl8153_net_queue(p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
-#else
-            else result = net_queue_packet(current, p);
-#endif
-            if (result <= 0) break;
+            usize slot = arg + done * sizeof(BootNetFrame);
+            usize payload = slot + __builtin_offsetof(BootNetFrame, bytes);
+            if (read) {
+                NetFrameTiming timing = {0};
+                result = net_read(current, payload, sizeof bytes, &budget, false, &timing);
+                if (result <= 0) break;
+                u32 received = (u32)result;
+                if (!copy_to_user(&current->vm, slot, &received, sizeof received)) {
+                    result = BOOT_INVALID;
+                    break;
+                }
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
-            if (!read && p->delivered_ns) p->device_ns = clock_ns();
+                if (!copy_to_user(&current->vm, slot + __builtin_offsetof(BootNetFrame, delivered_ns),
+                                  &timing, sizeof timing)) { result = BOOT_INVALID; break; }
 #endif
-            if (read) packet[done].len = (u32)result;
-            else traffic_record(traffic.tx, p->bytes, p->len - p->tail_len, p->tail, p->tail_len);
+            } else {
+                const NetFrameHeader *p = &headers[done];
+                usize head = p->len - p->tail_len;
+                usize tail_copy = p->tail_len;
+#ifndef EMU_RTL8153_NET
+                tail_copy = head < NET_TRAFFIC_PREFIX ? min_size(tail_copy, NET_TRAFFIC_PREFIX - head) : 0;
+#endif
+                if (!copy_from_user(&current->vm, bytes, payload, head) ||
+                    !copy_from_user(&current->vm, bytes + head, (usize)p->tail, tail_copy)) {
+                    result = BOOT_INVALID;
+                    break;
+                }
+#ifdef EMU_RTL8153_NET
+                result = rtl8153_net_queue(bytes, head, bytes + head, p->tail_len);
+#else
+                result = net_queue_packet(current, p, bytes);
+#endif
+                if (result <= 0) break;
+#ifdef GREENFIELD_DOCS_BENCH_TRACE
+                if (trace_tx[done]) {
+                    u64 queued_at = clock_ns();
+                    if (!copy_to_user(&current->vm, slot + __builtin_offsetof(BootNetFrame, device_ns),
+                                      &queued_at, sizeof queued_at)) { result = BOOT_INVALID; break; }
+                }
+#endif
+                traffic_record(traffic.tx, bytes, head, bytes + head, p->tail_len);
+            }
             done++;
         }
 #ifdef EMU_RTL8153_NET
@@ -668,7 +732,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         traffic.irq_waits = net_irq_waits;
         traffic.interrupts = net_irqs;
         traffic.endpoint_drops = endpoint_drops;
-        net_copy((u8 *)arg, (const u8 *)&traffic, sizeof traffic);
+        if (!copy_to_user(&current->vm, arg, &traffic, sizeof traffic)) break;
         return 0;
     default:
         break;

@@ -256,7 +256,10 @@ static void ioapic_raise(Pc *pc, u32 irq, bool edge) {
     if (!target) return;
     if (level ? !(pc->io_lines & pin) || (pc->io_remote & pin) : !edge) return;
     if (level) { pc->io_remote |= pin; pc->io_vector[irq] = (u8)entry; pc->io_target[irq] = target->apic_id; }
-    x86_apic_raise(target, (u8)entry, level);
+    u8 vector = (u8)entry;
+    if (irq == IRQ_SERIAL && !(target->apic.irr[vector >> 5] & (1u << (vector & 31))))
+        pc->serial_apic_irqs++;
+    x86_apic_raise(target, vector, level);
 }
 
 static void ioapic_eoi(void *bus, u8 id, u8 vector) {

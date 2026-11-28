@@ -14,6 +14,7 @@
 #define NT_TIMEOUT 0x102
 
 typedef struct NtString { u16 length, capacity; u16 *text; } NtString;
+typedef struct NtAnsiString { u16 length, capacity; const char *text; } NtAnsiString;
 typedef struct NtObject {
     u32 length;
     void *root;
@@ -42,6 +43,10 @@ NT i32 NtSetIoCompletion(void *, void *, void *, i32, usize);
 NT i32 NtRemoveIoCompletionEx(void *, NtCompletion *, u32, u32 *, const i64 *, u8);
 NT i32 RtlGetVersion(void *);
 NT const void *RtlGetCurrentPeb(void);
+NT const u16 *RtlGetNtSystemRoot(void);
+NT i32 LdrLoadDll(const u16 *, u32 *, const NtString *, void **);
+NT i32 LdrGetProcedureAddress(void *, const NtAnsiString *, u32, void **);
+NT i32 LdrUnloadDll(void *);
 NT i32 RtlUnicodeToUTF8N(char *, u32, u32 *, const u16 *, u32);
 NT i32 RtlUTF8ToUnicodeN(u16 *, u32, u32 *, const char *, u32);
 NT i32 RtlDosPathNameToNtPathName_U_WithStatus(const u16 *, NtString *, void *, void *);

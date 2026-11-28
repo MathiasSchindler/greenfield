@@ -56,15 +56,11 @@ const refuses = message => async (until, output) => {
     assert(!output().includes(`\nhttp://${host}:${port}`));
 };
 
-const noRandom = [...boot];
-const cpu = noRandom.indexOf("-cpu");
+const cpu = boot.indexOf("-cpu");
 assert(cpu >= 0);
-noRandom[cpu + 1] = noRandom[cpu + 1].replace(",+rdrand", ",-rdrand");
-assert.notEqual(noRandom[cpu + 1], boot[cpu + 1]);
-await run(noRandom, drive("on"), refuses("docs: TLS requires a working RDRAND source"));
 await run(boot, [], refuses("open TLS credential"));
 await run(boot, drive("off"), refuses("virtio-blk refuses writable media"));
-console.log("PASS: Docs TLS did not start without entropy, a credential disk, or read-only media");
+console.log("PASS: Docs TLS did not start without a credential disk or read-only media");
 
 await run(boot, drive("on"), async (until, transcript, input) => {
     await until(`${origin}\n`);
