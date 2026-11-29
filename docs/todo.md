@@ -141,3 +141,12 @@ Nothing above justifies exposing a Greenfield kernel host to the open Internet w
 - [ ] **Audit the external attack surface.** Complete an independent review of the three public-facing parsers/boundaries: the freestanding TLS 1.3 implementation ([src/shared/tls/](../src/shared/tls/), [src/shared/crypto/](../src/shared/crypto/)), the TCP/IP stack, and the kernel syscall / `copy_from_user` boundary.
 
 **Done when:** the 72-hour bare-metal soak passes with zero regressions, all automated fuzz/conformance suites pass in CI, and the audit findings for TLS, TCP, and the syscall boundary are closed.
+
+---
+
+## Open architecture decisions
+
+These are design questions rather than defects. Each needs a written decision before the milestones that depend on it.
+
+- [ ] **Make completion-based I/O the native network ABI.** [threading.md](./threading.md#io) defines I/O as submit/complete (`IoOp`). The kernel's block path already follows that shape (`BOOT_BLOCK_SUBMIT` / `BOOT_BLOCK_COLLECT`), but networking uses raw frame batches (`BOOT_NET_BATCH`) plus a readiness-style wait (`BOOT_NET_IDLE`), and the `Io` contract is emulated in userspace on top. Decide whether per-CPU shared submission/completion rings (one per NIC queue and owning loop) should replace the syscall-per-batch interface. This interacts with the AF_XDP-style UMEM item in [network.md](../src/projects/kernel/docs/network.md) and with per-core loops ([cleanup.md](./cleanup.md) C18).
+- [ ] **Decide the role of the Multiboot boot path.** The default QEMU and [emulator](../src/projects/emu/) path is Multiboot 1: entry in 32-bit protected mode, a temporary identity map, the PIT for clock calibration, and legacy virtio transports in some fixtures. The stated primary target is bare-metal UEFI. Decide whether to keep Multiboot as a fast development harness, or to replace it with a 64-bit-only entry (PVH-like or a Greenfield-defined handoff) that both QEMU and the in-tree emulator implement, so that development builds stop exercising legacy paths the target never uses.
