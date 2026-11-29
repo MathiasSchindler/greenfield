@@ -32,6 +32,7 @@ bool net_bind(u32 protocol, u32 id, bool listener);
 void net_unbind(u32 protocol, u32 id);
 void net_idle(void);
 void net_wait(u64 deadline);
+i64 net_wait_status(u64 deadline);
 bool net_config_valid(const BootNetConfig *config);
 bool net_probe_address(Net *net, u32 address);
 bool net_answer_arp(u8 *frame, usize len, const u8 *mac, u32 address);

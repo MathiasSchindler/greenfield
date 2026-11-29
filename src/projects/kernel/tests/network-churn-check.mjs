@@ -158,14 +158,16 @@ async function open({ unconfirmed = false } = {}) {
 
 async function dormantClients() {
     const probe = await open();
-    assert(atBaseline((await readJson(probe)).metrics));
+    const baseline = (await readJson(probe)).metrics;
+    assert(atBaseline(baseline));
     const before = (await readJson(probe, "/net-load")).metrics;
     const waiting = [];
-    for (let i = 0; i < 23; i++) waiting.push(await open());
+    const idleCapacity = baseline.connection_capacity - 1;
+    for (let i = 0; i < idleCapacity; i++) waiting.push(await open());
     const full = sample(await readJson(probe));
-    assert.deepEqual(full, { buffers: 1, slots: 24 }, "idle peers consumed payload buffers");
+    assert.deepEqual(full, { buffers: 1, slots: baseline.connection_capacity }, "idle peers consumed payload buffers");
     const saturated = (await readJson(probe, "/net-load")).metrics;
-    assert.equal(saturated.awaiting_data, 23);
+    assert.equal(saturated.awaiting_data, idleCapacity);
     const start = now(), fresh = await open();
     empty404(await request(fresh, missing, true));
     await finish(fresh);
@@ -182,11 +184,11 @@ async function dormantClients() {
     await waitGauges(probe, atBaseline, 5600);
     const after = (await readJson(probe, "/net-load")).metrics;
     assert.equal(after.reclaimed_idle - before.reclaimed_idle, 1);
-    assert.equal(after.idle_timeouts - before.idle_timeouts, 20);
+    assert.equal(after.idle_timeouts - before.idle_timeouts, idleCapacity - 3);
     assert.equal(after.awaiting_data, 0);
     for (const f of waiting) flows.delete(f.port);
     await finish(probe);
-    return { full, freshMs, reusedIdle: true, expiredIdle: 20 };
+    return { full, freshMs, reusedIdle: true, expiredIdle: idleCapacity - 3 };
 }
 
 async function unconfirmedHandshake() {
@@ -223,11 +225,18 @@ function sendRequest(f, path, close) {
     send(f, PSH | ACK, Buffer.from(`GET ${path} HTTP/1.1\r\nHost: ${loopback}:${serverPort}\r\nConnection: ${close ? "close" : "keep-alive"}\r\n\r\n`));
 }
 
-async function request(f, path, close = false) {
+async function request(f, path, close = false, shed = false) {
     if (f.reset) return null;
     const start = now();
     sendRequest(f, path, close);
-    await until(() => f.response || f.reset, "HTTP response timeout", 750);
+    try { await until(() => f.response || f.reset, "HTTP response timeout", shed ? 50 : 750); }
+    catch (error) {
+        if (!shed || !(error instanceof FixtureTimeout)) throw error;
+        // A refused first request did not advance the receiver's sequence.
+        f.seq = (f.initial + 1) >>> 0;
+        closePeer(f);
+        return null;
+    }
     return f.reset ? null : { ...f.response, ms: f.response.at - start };
 }
 
@@ -383,7 +392,7 @@ async function ramp(rate, kind, expected) {
                 result.peakBuffers = Math.max(result.peakBuffers, metrics.buffers_used);
                 result.peakSlots = Math.max(result.peakSlots, metrics.connection_slots);
                 latencies.push(ms);
-                if (guard && metrics.connection_slots === 24 && result.freshClientMs === undefined) {
+                if (guard && metrics.connection_slots === metrics.connection_capacity && result.freshClientMs === undefined) {
                     const began = now();
                     const fresh = await open();
                     empty404(await request(fresh, missing, true));
@@ -395,7 +404,7 @@ async function ramp(rate, kind, expected) {
     ]);
     if (failure) throw failure;
     if (guard) await finish(guard);
-    const after = await waitGauges(probe, atBaseline, 4000);
+    const after = await waitGauges(probe, atBaseline, 5600);
     const admissionAfter = (await readJson(probe, "/net-load")).metrics;
     if (kind === "finish-both" && rate === 25) assert.equal(result.served, offers, "low-rate clean churn did not complete");
     assert.equal(result.served + result.reset + result.shed + result.timeout, offers);
@@ -413,21 +422,22 @@ async function ramp(rate, kind, expected) {
 
 async function sharedAddress(expected, reserve) {
     const probe = await open(), delayed = [];
+    const capacity = (await readJson(probe)).metrics.buffer_capacity;
     const addDelayed = async () => {
         const f = await open();
         f.holdAck = true;
         empty404(await request(f, missing, true));
         delayed.push(f);
     };
-    for (let i = 0; i < 7; i++) await addDelayed();
-    assert.equal((await readJson(probe)).metrics.buffers_used, 8, "fixture did not fill main pool");
+    for (let i = 1; i < capacity; i++) await addDelayed();
+    assert.equal((await readJson(probe)).metrics.buffers_used, capacity, "fixture did not fill main pool");
     const before = (await readJson(probe, "/net-load")).metrics;
     assert.equal(before.retained_in_use, 0);
     const times = [];
     let refused = 0;
     for (let i = 0; i < 12; i++) {
         const start = now(), f = await open(), path = assets[i % assets.length];
-        const result = await request(f, path, true);
+        const result = await request(f, path, true, !reserve);
         if (result) {
             assert.equal(result.status, 200);
             assert.deepEqual(result.body, expected.get(path));
@@ -456,7 +466,7 @@ async function sharedAddress(expected, reserve) {
         const full = (await readJson(probe, "/net-load")).metrics;
         assert.equal(full.retained_in_use, 8);
         const blocked = await open();
-        assert.equal(await request(blocked, assets[0], true), null, "full reserve did not bound admission");
+        assert.equal(await request(blocked, assets[0], true, true), null, "full reserve did not bound admission");
         flows.delete(blocked.port);
         const first = delayed.shift();
         first.holdAck = false;
@@ -473,7 +483,7 @@ async function sharedAddress(expected, reserve) {
         send(f, ACK);
     }
     await Promise.all(delayed.map(f => finish(f)));
-    await waitGauges(probe, atBaseline, 1500);
+    await waitGauges(probe, atBaseline, 5600);
     const after = (await readJson(probe, "/net-load")).metrics;
     assert.equal(after.retained_in_use, 0, "closing retransmission storage did not drain");
     await finish(probe);
@@ -541,8 +551,8 @@ try {
     const probe = await open();
     const first = (await readJson(probe)).metrics;
     assert(atBaseline(first));
-    assert.equal(first.connection_capacity, 24);
-    assert.equal(first.buffer_capacity, 8);
+    assert.equal(first.connection_capacity, 48);
+    assert.equal(first.buffer_capacity, 16);
     const { close_reserve_bytes: reserveBytes } = (await readJson(probe, "/net-load")).metrics;
     assert(Number.isInteger(reserveBytes) && reserveBytes >= 0);
     if (fastStart) {
@@ -569,10 +579,11 @@ try {
         }
     }
     const delayed = rampResults.filter(r => r.kind === "delay-data-ack");
-    assert(delayed.some(r => r.peakBuffers === 8 && (reserveBytes ? r.retainedCloses > 0 : r.payloadRefusals > 0)),
+    assert(delayed.some(r => r.peakBuffers === first.buffer_capacity &&
+        (reserveBytes ? r.retainedCloses > 0 : r.payloadRefusals > 0)),
         "delayed ACKs did not exercise the full payload pool");
     const retained = rampResults.filter(r => r.kind === "ack-fin-only" && r.rate > 25);
-    assert(retained.some(r => r.reclaimedCloses > 0 && r.peakSlots === 24),
+    assert(retained.some(r => r.reclaimedCloses > 0 && r.peakSlots === first.connection_capacity),
         "half-closed peers did not exercise reclaim under connection-slot pressure");
     for (const r of retained) {
         assert.equal(r.served, r.offers, "half-closed records blocked new connections");

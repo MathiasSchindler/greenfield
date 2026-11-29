@@ -329,7 +329,7 @@ DOCS_COMMON := base memory \
 	crypto/aes crypto/aes_gcm crypto/crypto_util crypto/curve25519 crypto/hkdf_sha256 \
 	crypto/hmac_sha2 crypto/rsa crypto/sha256 crypto/sha512 \
 	tls/tls13 tls/tls13_record tls/tls13_transcript tls/tls13_server
-GUEST_TRANSPORT := $(addprefix $(BUILD)/guest/runtime/,os_greenfield.o net_greenfield.o tcp_greenfield.o)
+GUEST_TRANSPORT := $(addprefix $(BUILD)/guest/runtime/,os_greenfield.o net_greenfield.o net_ipv6.o tcp_greenfield.o tcp_key.o tcp_options.o)
 GUEST_IO := $(BUILD)/guest/runtime/io_greenfield.o
 SMP_RUNTIME := $(addprefix $(BUILD)/guest/,base.o memory.o arch.o threading.o runtime/os_greenfield.o)
 DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) arch server websocket doc)) \
@@ -737,6 +737,22 @@ $(BUILD)/guest/bench_start.o: tests/bench_start.c $(BOOT_HEADER) Makefile
 
 $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(SMP_PROGRAMS))): $(BUILD)/%.user.elf: $(BUILD)/guest/%.o $(BUILD)/guest/bench_start.o $(SMP_RUNTIME) user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@
+
+.PHONY: kernel-tcp-host-check kernel-tcp-fuzz kernel-tcp-ipv6-check
+TCP_HOST_SOURCES := tests/tcp-host-check.c $(GUEST)/tcp_key.c $(GUEST)/tcp_options.c $(GUEST)/net_ipv6.c
+TCP_HOST_HEADERS := $(wildcard $(GUEST)/tcp_*.h) $(GUEST)/net_ipv6.h $(GUEST)/tcp_greenfield.c $(BOOT_HEADER) $(SHARED)/base.h
+$(BUILD)/tcp-host-check: $(TCP_HOST_SOURCES) $(TCP_HOST_HEADERS) Makefile | $(BUILD)
+	$(CC) -std=c11 -O1 -g -fsanitize=address,undefined -I$(SHARED) -I$(GUEST) $(TCP_HOST_SOURCES) -o $@
+$(BUILD)/tcp-fuzz: $(TCP_HOST_SOURCES) $(TCP_HOST_HEADERS) Makefile | $(BUILD)
+	$(CC) -std=c11 -O1 -g -DGREENFIELD_TCP_FUZZ -fsanitize=fuzzer,address,undefined \
+		-I$(SHARED) -I$(GUEST) $(TCP_HOST_SOURCES) -o $@
+kernel-tcp-host-check: $(BUILD)/tcp-host-check
+	$(BUILD)/tcp-host-check
+kernel-tcp-ipv6-check: $(IMAGE)
+	node tests/tcp-ipv6-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+KERNEL_TCP_FUZZ_TIME ?= 15
+kernel-tcp-fuzz: $(BUILD)/tcp-fuzz
+	$(BUILD)/tcp-fuzz -runs=100000000 -max_total_time=$(KERNEL_TCP_FUZZ_TIME) -max_len=1514
 
 .PHONY: kernel-smp-check
 ifeq ($(KERNEL_SMP_TEST),1)

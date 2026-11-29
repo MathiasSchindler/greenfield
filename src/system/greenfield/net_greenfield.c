@@ -51,8 +51,10 @@ bool net_open(Net *net, bool need_lease) {
         BOOT_WARN("network: no usable Ethernet NIC\n");
         return false;
     }
-    if (boot_call(BOOT_NET_CONFIG, (usize)&net->config, sizeof net->config))
-        die("cannot read guest network configuration");
+    if (boot_call(BOOT_NET_CONFIG, (usize)&net->config, sizeof net->config)) {
+        warn("cannot read guest network configuration");
+        return false;
+    }
     if (need_lease && (net->config.kind == BOOT_NET_DEFAULT || !net->config.address ||
                        time_ns() >= net->config.expires)) {
         BOOT_WARN("network: no active lease; run dhcp\n");
@@ -66,11 +68,13 @@ void net_idle(void) {
 }
 
 void net_wait(u64 deadline) {
+    if (net_wait_status(deadline)) sleep_ns(NET_SECOND / 1000);
+}
+
+i64 net_wait_status(u64 deadline) {
     u64 now = deadline ? time_ns() : 0;
-    if (deadline && now >= deadline) return;
-    i64 result = boot_call(BOOT_NET_IDLE, deadline ? deadline - now : 0, 0);
-    if (result == BOOT_NET_LINK_CHANGED) die("network: link changed; recheck IPv4 configuration");
-    if (result) die("guest network wait failed");
+    if (deadline && now >= deadline) return 0;
+    return boot_call(BOOT_NET_IDLE, deadline ? deadline - now : 0, 0);
 }
 
 static bool unicast(u32 address) {
@@ -93,8 +97,7 @@ bool net_send(Net *net, const u8 *packet, usize len) {
     i64 n = boot_call(BOOT_NET_WRITE, (usize)packet, len);
     if (n == (i64)len) return true;
     if (n == BOOT_NO_SPACE) return false;
-    if (n == BOOT_NET_LINK_CHANGED) die("network: link changed; recheck IPv4 configuration");
-    die("guest Ethernet transmit failed");
+    return false;
 }
 
 static bool valid_arp(const u8 *p, usize len) {
@@ -147,9 +150,11 @@ static bool probe_address(Net *net, u32 address) {
         if (!net_send(net, request, sizeof request)) return false;
         do {
             i64 n = boot_call(BOOT_NET_READ, (usize)frame, sizeof frame);
-            if (n == BOOT_NET_LINK_CHANGED) die("network: link changed during address probe");
-            if (n < 0) die("guest Ethernet receive failed during address probe");
-            if (!n) { net_wait(end); continue; }
+            if (n < 0) { warn("guest Ethernet receive failed during address probe"); return false; }
+            if (!n) {
+                if (net_wait_status(end)) return false;
+                continue;
+            }
             if (!valid_arp(frame, (usize)n) || !memcmp(frame + 6, net->mac, 6)) continue;
             u32 op = net_get16(frame + 20), source = net_get32(frame + 28);
             if ((op == 1 || op == 2) && (source == address ||
@@ -195,8 +200,7 @@ bool net_poll(Net *net, NetPacket *packet) {
     for (u32 i = 0; i < 16; i++) {
         u8 *p = packet->frame;
         i64 n = boot_call(BOOT_NET_READ, (usize)p, sizeof packet->frame);
-        if (n == BOOT_NET_LINK_CHANGED) die("network: link changed; recheck IPv4 configuration");
-        if (n < 0) die("guest Ethernet receive failed");
+        if (n < 0) return false;
         if (!n) return false;
         u32 type = net_get16(p + 12);
         if (type == 0x0806) { arp(net, p, (usize)n); continue; }
@@ -241,7 +245,10 @@ bool net_route(Net *net, u32 dest) {
                 net_unbind(BOOT_NET_ARP, 0);
                 return true;
             }
-            net_wait(end);
+            if (net_wait_status(end)) {
+                net_unbind(BOOT_NET_ARP, 0);
+                return false;
+            }
         } while (time_ns() < end);
     }
     net_unbind(BOOT_NET_ARP, 0);

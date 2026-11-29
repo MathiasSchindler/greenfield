@@ -965,17 +965,26 @@ and sleeping; TX interrupts are needed only when waiting for space or a
 DMA completion. The I/O loop waits without arming a timer when there is
 no deadline. It uses the local APIC timer for deadlines and falls back to
 millisecond polling if an interrupt is unavailable.
-TCP has eight payload buffer sets shared by up to 24 connection records,
-with a separate cap of eight pending handshakes. It buffers reordered data
-inside the receive window and uses duplicate ACKs to recover from loss
-before the retransmission timer where possible. This is still a small, single-listener IPv4
-implementation for QEMU, not a production or general-purpose TCP stack.
-TCP lowers its per-connection segment size on matching ICMPv4
-Fragmentation Needed messages and tries smaller segments after repeated
-timeouts when ICMP feedback is absent. It does not reassemble IPv4
-fragments or probe back up to a larger MTU. The active listener (or a
+TCP uses a SipHash-keyed flow table with 48 connection records, eight
+payload buffers, and a separate bounded TIME-WAIT cache. It uses keyed
+initial sequences and stateless cookies beyond eight pending handshakes.
+The receive path bounds out-of-order ranges and bytes. It negotiates
+window scaling, timestamps/PAWS and SACK, and uses NewReno-style
+recovery with RTT-based burst pacing. Link or NIC failure closes
+affected flows and retries the listener without restarting Docs.
+Inbound IPv6 TCP can use a SLAAC address; outbound routing and the
+network tools remain IPv4. TCP lowers its segment size on matching
+ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big messages. It does
+not reassemble IP fragments, process IPv6 extension headers, or probe
+back up to a larger MTU. The active listener (or a
 diagnostic if there is no listener) can answer unicast ICMP Echo Requests,
 rate-limited to one reply per 250 ms.
+
+Run `make kernel-tcp-host-check kernel-tcp-fuzz` for ASan/UBSan protocol
+checks and bounded in-process fuzzing. `KERNEL_TCP_FUZZ_TIME` sets the
+campaign duration in seconds. `make kernel-tcp-ipv6-check` verifies
+SLAAC, neighbor discovery and HTTP on isolated QEMU Ethernet. These
+are development checks, not a public-deployment certification.
 
 Docs sends static assets and committed journal records from their original
 buffers. The guest borrows large payloads for TCP retransmission until ACK

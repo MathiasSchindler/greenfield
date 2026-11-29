@@ -159,8 +159,8 @@ static bool advance(Pending *pending) {
             if (result == TCP_AGAIN) break;
             const void *body = op->send_tail_len ? op->send_tail : op->buf;
             i64 busy = boot_call(BOOT_NET_TX_PENDING, (usize)body, pending->loaned);
-            if (busy < 0) die("guest Ethernet TX completion unavailable");
-            if (busy) return false;
+            if (busy < 0) tcp_transport_error(busy);
+            if (busy) return false; /* Do not recycle buffers while their DMA status is unknown. */
             if (pending->cancelled) {
                 op->status = IO_ERR_CANCELLED;
                 return true;
@@ -287,9 +287,12 @@ u32 io_wait_until(Io *io, IoOp **done, u32 max, u64 deadline) {
         u64 at = tcp_deadline();
         if (!at || (deadline && deadline < at)) at = deadline;
         u64 delay = at ? (at > now ? at - now : 1000) : BOOT_NET_NO_DEADLINE;
+        if (!tcp_available()) {
+            sleep_ns(min_size(delay, 250000000));
+            continue;
+        }
         i64 slept = boot_call(BOOT_NET_IDLE, (usize)delay, 0);
-        if (slept == BOOT_NET_LINK_CHANGED) die("network: link changed; recheck IPv4 configuration");
-        if (slept) die("guest I/O wait failed");
+        if (slept) tcp_transport_error(slept);
     }
 }
 

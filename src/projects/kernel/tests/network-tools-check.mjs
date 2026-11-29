@@ -27,7 +27,7 @@ const commands = [
     "dhcp", "dhcp renew", "dhcp show", "dig fixture.test.", "ping fixture.test",
     "traceroute fixture.test 3", "netcat fixture.test 9000 'hello world!'",
     `netcat 192.0.2.80 9001 ${fastText}`, "dhcp renew", "docs 9002 &", "dig fixture.test.",
-    "ping fixture.test", "netprobe hold", "wait", "nettraffic", "shutdown",
+    "ping fixture.test", "netprobe hold", "nettraffic", "shutdown",
 ];
 let discovered = 0, requested = 0, renewed = 0, sourcePort = 0, peerNext = 0, received = "";
 let syns = 0, probes = 0, mssSegments = 0, overlapInFlight = false;
@@ -536,6 +536,8 @@ guest.stdout.setEncoding("utf8").on("data", chunk => {
 function feedCommands() {
     while (routeReady && command < commands.length) {
         if (commands[command - 1] === "docs 9002 &" && !docsStarted) break;
+        if (commands[command - 1] === "netprobe hold" &&
+            !output.includes("IPv4 lease expired; renew or reacquire it")) break;
         if (commands[command - 1] === "nettraffic 1 &" && !monitorStarted) break;
         const at = output.indexOf("greenfield> ", cursor);
         if (at < 0) break;
@@ -627,7 +629,7 @@ try {
     console.log(`DNS truncated UDP reply to TCP completion: ${dnsTcpMs.toFixed(2)} ms`);
     assert.equal(echoCount, 1);
     assert(overlappedHold);
-    assert.match(output, /netprobe: UDP queue isolated and drained in order\ngreenfield> wait/);
+    assert.match(output, /netprobe: UDP queue isolated and drained in order/);
     console.log("PASS: Docs served TCP while dig waited and while the foreground UDP queue was full");
     assert(flows.every(flow => flow.completed && flow.shrunkAt > flow.firstOversize));
     assert.deepEqual(flows[0].data.subarray(flows[0].data.indexOf("\r\n\r\n") + 4),

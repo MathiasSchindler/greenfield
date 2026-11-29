@@ -223,10 +223,10 @@ static u32 endpoint_cpu(void) {
 
 static i64 net_bind(Space *space, u32 key, usize operation) {
     u32 protocol = key >> 16, id = key & 65535;
-    if ((protocol == BOOT_NET_ARP && id) ||
+    if (((protocol == BOOT_NET_ARP || protocol == 58) && id) ||
         ((protocol == BOOT_NET_TCP || protocol == BOOT_NET_UDP) && !id) ||
         (protocol != BOOT_NET_ARP && protocol != BOOT_NET_ICMP &&
-         protocol != BOOT_NET_TCP && protocol != BOOT_NET_UDP) ||
+         protocol != BOOT_NET_TCP && protocol != BOOT_NET_UDP && protocol != 58) ||
         (operation == 2 && protocol != BOOT_NET_TCP) || operation > 2)
         return BOOT_INVALID;
     usize slot = NET_ENDPOINTS;
@@ -266,6 +266,18 @@ static u32 net_packet_key(const u8 *p, usize len) {
     u32 type = net_be16(p + 12);
     if (type == BOOT_NET_ARP)
         return len >= 42 ? BOOT_NET_ENDPOINT(BOOT_NET_ARP, 0) : 0;
+    if (type == 0x86dd && len >= 54 && (p[14] >> 4) == 6) {
+        usize payload = net_be16(p + 18);
+        if (payload > len - 54) return 0;
+        if (p[20] == BOOT_NET_TCP && payload >= 20)
+            return BOOT_NET_ENDPOINT(BOOT_NET_TCP, net_be16(p + 56));
+        if (p[20] == 58 && payload >= 4) {
+            if (p[54] == 2 && payload >= 56 && p[68] == BOOT_NET_TCP)
+                return BOOT_NET_ENDPOINT(BOOT_NET_TCP, net_be16(p + 102));
+            if (p[54] >= 134 && p[54] <= 136) return BOOT_NET_ENDPOINT(58, 0);
+        }
+        return 0;
+    }
     if (type != 0x0800) return 0;
     const u8 *ip = p + 14;
     usize header, total;
@@ -398,11 +410,12 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
         traffic_record(traffic.rx, p, (usize)n, 0, 0);
         u32 key = net_packet_key(p, (usize)n);
         bool arp_request = key == BOOT_NET_ENDPOINT(BOOT_NET_ARP, 0) && net_be16(p + 20) == 1;
-        bool echo_request = key == NET_ECHO_REQUEST;
+        bool echo_request = key == NET_ECHO_REQUEST || key == BOOT_NET_ENDPOINT(58, 0);
         usize control = NET_ENDPOINTS;
         if (arp_request || echo_request) for (usize i = 0; i < NET_ENDPOINTS; i++) {
             Space *owner = endpoints[i].owner;
             if (!owner || !net_link_current(owner)) continue;
+            if (key == BOOT_NET_ENDPOINT(58, 0) && endpoints[i].key == key) { control = i; break; }
             if (control == NET_ENDPOINTS) control = i;
             if (endpoints[i].listener) { control = i; break; }
         }
@@ -595,7 +608,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     }
     case BOOT_NET_BIND:
         if (!current->net_opened || arg > (u32)-1) break;
-        if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
+        if (len && !net_link_current(current)) return BOOT_NET_LINK_CHANGED;
         return net_bind(current, (u32)arg, len);
     case BOOT_NET_QUEUE:
         if (len || !current->net_opened || !thread_pinned(current_cpu())) break;
@@ -729,7 +742,8 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
     }
     case BOOT_NET_TX_PENDING: {
         if (!current->may_net || !len || len > VM_GRANULE || !user_range(&current->vm, arg, len, false)) break;
-        if (!net_service(clock_ns())) return BOOT_NOT_FOUND;
+        /* Outstanding DMA loans remain owned by the NIC even if its reset fails. */
+        (void)net_service(clock_ns());
 #ifdef EMU_RTL8153_NET
         return 0;
 #endif

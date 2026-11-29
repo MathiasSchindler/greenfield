@@ -142,6 +142,9 @@ bool docs_platform_net_metrics(Out *out, const u8 *path, usize size) {
         METRIC(awaiting_data, tcp.awaiting_data);
         METRIC(reclaimed_idle, tcp.reclaimed_idle);
         METRIC(handshake_timeouts, tcp.handshake_timeouts);
+        METRIC(resets_sent, tcp.resets_sent);
+        METRIC(resets_received, tcp.resets_received);
+        METRIC(cookie_accepted, tcp.cookie_accepted);
         METRIC(idle_timeouts, tcp.idle_timeouts);
     } else if (stats) {
         BootNetTraffic traffic;

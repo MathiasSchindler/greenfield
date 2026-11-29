@@ -15,6 +15,7 @@ typedef struct TcpMetrics {
     u64 connection_capacity, connection_peak, connection_full, buffer_capacity;
     u64 close_reserve_bytes, retained_closes, retained_in_use;
     u64 awaiting_data, reclaimed_idle, handshake_timeouts, idle_timeouts;
+    u64 resets_sent, resets_received, cookie_accepted;
 } TcpMetrics;
 TcpMetrics tcp_metrics(void);
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
@@ -29,8 +30,11 @@ bool tcp_listen_requests(unsigned short port);
 bool tcp_listen_connections(unsigned short port);
 i64 tcp_connect(Net *net, u32 address, unsigned short port);
 i64 tcp_connect_until(Net *net, u32 address, unsigned short port, u64 deadline);
+i64 tcp_connect6(Net *net, const u8 address[16], unsigned short port);
 void tcp_wait(u64 deadline);
 void tcp_pump(void);
+void tcp_transport_error(i64 status);
+bool tcp_available(void);
 u64 tcp_deadline(void);
 i64 tcp_accept(void);
 i64 tcp_recv(u64 handle, void *buf, usize len);

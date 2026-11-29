@@ -486,6 +486,10 @@ kernel kernel-run kernel-check kernel-net-check kernel-network-check kernel-chur
 kernel-rtl815x-check:
 	$(MAKE) -C src/projects/kernel $@
 
+.PHONY: kernel-tcp-host-check kernel-tcp-fuzz kernel-tcp-ipv6-check
+kernel-tcp-host-check kernel-tcp-fuzz kernel-tcp-ipv6-check:
+	$(MAKE) -C src/projects/kernel $@
+
 .PHONY: kernel-gnd-check kernel-gnd-run
 .PHONY: kernel-docs-tls-check kernel-docs-https-bench
 kernel-docs-tls-check kernel-docs-https-bench:

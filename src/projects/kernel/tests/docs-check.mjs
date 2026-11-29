@@ -116,18 +116,15 @@ async function checkFault() {
         const resp = await fetch(`${origin}/visual.mjs`, { signal: interrupted });
         await resp.arrayBuffer();
     });
-    await until(() => transcript, value =>
-        /virtio TX stalled or invalid[^\r]*\r?\n[\s\S]*greenfield> $/.test(value), "shell after TX watchdog");
-    const previous = transcript.length;
-    guest.stdin.write(`docs ${port}\n`);
-    await until(() => transcript.slice(previous), value => value.includes(`${origin}\r\n`), "reopened NIC");
+    await until(() => transcript, value => /virtio TX stalled or invalid[\s\S]*TCP listener reopened/.test(value),
+        "listener recovery after TX watchdog");
     const asset = await fetch(`${origin}/visual.mjs`, { signal: deadline });
     assert.equal(asset.status, 200);
     assert((await asset.arrayBuffer()).byteLength > 4096);
     const metric = await fetch(`${origin}/net-health`, { signal: deadline });
     assert.equal(metric.status, 200);
     assert.equal((await metric.json()).tx_resets, 1);
-    console.log("PASS: stalled loan reset the NIC, returned to the shell, and a fresh Docs process sent the asset");
+    console.log("PASS: stalled loan reset the NIC; the original Docs process resumed serving");
 }
 
 async function checkLink() {
@@ -152,21 +149,16 @@ async function checkLink() {
         const before = transcript.length;
         const downAt = performance.now();
         await command("set_link", { name: "gfnic", up: false });
-        await until(() => transcript.slice(before), value => /network: link changed[\s\S]*greenfield> $/.test(value),
-            "network command to exit after link loss");
+        await until(() => transcript.slice(before), value => /network: link changed/.test(value),
+            "listener to observe link loss");
         const downMs = performance.now() - downAt;
-        const down = transcript.length;
-        guest.stdin.write("dhcp show\n");
-        await until(() => transcript.slice(down), value => /network: link is down[\s\S]*greenfield> $/.test(value),
-            "link-down diagnostic");
-        await command("set_link", { name: "gfnic", up: true });
         const restored = transcript.length, upAt = performance.now();
-        guest.stdin.write(`docs ${port}\n`);
-        await until(() => transcript.slice(restored), value => value.includes(`${origin}\r\n`), "listener after link restored");
+        await command("set_link", { name: "gfnic", up: true });
+        await until(() => transcript.slice(restored), value => value.includes("TCP listener reopened"), "restored listener");
         const health = await fetch(`${origin}/health`, { signal: deadline });
         assert.equal(health.status, 200);
         await health.json();
-        console.log(`PASS: link loss returned to shell in ${downMs.toFixed(2)} ms; restored Docs in ` +
+        console.log(`PASS: Docs noticed link loss in ${downMs.toFixed(2)} ms and resumed in ` +
                     `${(performance.now() - upAt).toFixed(2)} ms`);
     } finally {
         reader.close();
@@ -193,7 +185,7 @@ async function checkPool() {
         });
         assert.equal(stats.status, 200);
         const net = await stats.json();
-        assert.equal(net.pool_peak, 8);
+        assert(net.pool_peak >= 8 && net.pool_peak <= net.buffer_capacity);
         assert.equal(net.event_idx, noEventIndex ? 0 : 1);
         assert(net.queue_frames > net.queue_publishes, "queue entries were not coalesced");
         assert(net.rx_kicks + net.tx_kicks < net.queue_publishes, "no device kicks were suppressed");
