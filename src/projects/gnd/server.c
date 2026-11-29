@@ -835,7 +835,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
 #endif
     usize configured = argc >= 3 ? parse_size(argv[2], "gnd: invalid port") : 18084;
     if (configured > 65535) die("gnd: invalid port");
-    Arena *perm = arena_create(32 * MiB, 32 * MiB);
+    Arena *perm = arena_create(64 * GiB, 32 * MiB);
     if (!perm) die("gnd: cannot allocate server arena");
     Server *s = new(perm, Server);
     s->ctx = ctx;

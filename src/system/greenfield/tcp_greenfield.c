@@ -7,10 +7,17 @@
 #include "net_ipv6.h"
 
 enum {
+#ifdef GREENFIELD_TCP_LARGE_POOLS
+    CONNECTIONS = 512, FLOW_SLOTS = 1024, TIME_SETS = 256, TIME_WAYS = 4,
+    HANDSHAKES = 64, BUFFERS = 256,
+#else
     CONNECTIONS = 48, FLOW_SLOTS = 128, TIME_SETS = 16, TIME_WAYS = 4,
-    HANDSHAKES = 8, BUFFERS = 16, RX_BASE = 8192, RX_SIZE = 128 * KiB, MSS = 1460, TX_SIZE = 16 * MSS,
+    HANDSHAKES = 8, BUFFERS = 16,
+#endif
+    RX_BASE = 8192, RX_SIZE = 128 * KiB, MSS = 1460, TX_SIZE = 128 * KiB,
     RX_SHIFT = 2, RX_RANGES = 8, TX_RANGES = 8, AHEAD_MAX = 32 * KiB, AHEAD_POOL = BUFFERS * AHEAD_MAX,
-    ETHER = 14, IP = 20, TCP = 20,
+    ETHER = 14, IP = 20, TCP = 20, MIN_MTU4 = 576, MIN_MTU6 = 1280,
+    MIN_MSS4 = MIN_MTU4 - IP - TCP, MIN_MSS6 = MIN_MTU6 - NET_IP6 - TCP,
     FIN = 1, SYN = 2, RST = 4, PSH = 8, ACK = 16, MAX_RETRIES = 12
 };
 enum { FREE, HANDSHAKE, CONNECTING, WAIT_DATA, ESTABLISHED, DEAD };
@@ -80,10 +87,13 @@ _Static_assert(sizeof(TimeWait) <= 64, "compact TIME-WAIT entry");
 
 typedef struct TcpStorage {
     Conn connections[CONNECTIONS];
-    Payload payloads[BUFFERS];
     TimeWait time_wait[TIME_SETS][TIME_WAYS];
-    u8 flow[FLOW_SLOTS], free_slots[CONNECTIONS];
+    u16 flow[FLOW_SLOTS], free_slots[CONNECTIONS];
 } TcpStorage;
+
+#define TCP_POOL_OFFSET ((sizeof(TcpStorage) + VM_GRANULE - 1) & ~(usize)(VM_GRANULE - 1))
+#define TCP_POOL_SIZE ((BUFFERS * sizeof(Payload) + VM_GRANULE - 1) & ~(usize)(VM_GRANULE - 1))
+_Static_assert(CONNECTIONS <= 65535 && FLOW_SLOTS > CONNECTIONS, "TCP flow index capacity");
 
 static u8 guest_ip[4];
 static u8 mac[6];
@@ -98,7 +108,8 @@ static u64 challenge_period;
 static u32 challenges;
 static TcpStorage *storage;
 #define connections (storage->connections)
-#define pool (storage->payloads)
+static Payload *pool;
+static usize pool_committed;
 static u8 keys[3][16];
 static usize free_count;
 static u32 pending_handshakes;
@@ -174,17 +185,17 @@ static bool ensure_storage(void) {
         warn("TCP: kernel randomness unavailable");
         return false;
     }
-    usize size;
-    if (!round_size(sizeof *storage, VM_GRANULE, &size)) return false;
+    usize size = TCP_POOL_OFFSET + TCP_POOL_SIZE;
     TcpStorage *p = vm_reserve(size);
     if (!p) { warn("TCP: cannot reserve connection pool"); return false; }
-    if (!vm_commit(p, size)) {
+    if (!vm_commit(p, TCP_POOL_OFFSET)) {
         vm_release(p, size);
         warn("TCP: cannot commit connection pool");
         return false;
     }
     storage = p;
-    for (usize i = 0; i < CONNECTIONS; i++) storage->free_slots[i] = (u8)(CONNECTIONS - i - 1);
+    pool = (Payload *)((u8 *)p + TCP_POOL_OFFSET);
+    for (usize i = 0; i < CONNECTIONS; i++) storage->free_slots[i] = (u16)(CONNECTIONS - i - 1);
     free_count = CONNECTIONS;
     ephemeral = (u32)tcp_siphash(keys[1], guest_ip, sizeof guest_ip);
     return true;
@@ -249,6 +260,15 @@ static bool claim_payload(Conn *c) {
     }
 #endif
     for (usize i = 0; i < BUFFERS; i++) {
+        usize end = (i + 1) * sizeof(Payload);
+        if (end > pool_committed) {
+            end = (end + VM_GRANULE - 1) & ~(usize)(VM_GRANULE - 1);
+            if (!vm_commit((u8 *)pool + pool_committed, end - pool_committed)) {
+                if (!payload_full) warn("TCP: cannot commit payload pool");
+                break;
+            }
+            pool_committed = end;
+        }
         Payload *p = &pool[i];
         if (p->used) continue;
         p->used = true;
@@ -286,7 +306,7 @@ static void claim_conn(Conn *c, u32 state) {
     c->state = state;
     usize slot = flow_slot(c);
     if (storage->flow[slot]) die("TCP flow already registered");
-    storage->flow[slot] = (u8)(c - connections + 1);
+    storage->flow[slot] = (u16)(c - connections + 1);
     if (state == HANDSHAKE) pending_handshakes++;
     connections_used++;
     connections_peak = (u32)max_size(connections_peak, connections_used);
@@ -299,7 +319,7 @@ static void free_conn(Conn *c) {
     release_buffers(c);
     if (c->outbound && c->local) net_unbind(BOOT_NET_TCP, c->local);
     c->state = FREE;
-    storage->free_slots[free_count++] = (u8)(c - connections);
+    storage->free_slots[free_count++] = (u16)(c - connections);
     connections_used--;
 }
 
@@ -525,8 +545,20 @@ static void retain_time_wait(const Conn *c, u64 now) {
 
 static bool seq_before(u32 a, u32 b) { return (a - b) >= (1u << 31); }
 
+static u32 min_mss(const Conn *c) { return c->ipv6 ? MIN_MSS6 : MIN_MSS4; }
+
+static u32 tcp_ip_header(const Conn *c) {
+    return (c->ipv6 ? NET_IP6 : IP) + TCP + (c->timestamps ? 12u : 0u);
+}
+
+static u32 min_payload(const Conn *c) {
+    return (c->ipv6 ? MIN_MTU6 : MIN_MTU4) - tcp_ip_header(c);
+}
+
 static void init_sender(Conn *c, u32 mss) {
-    c->peer_mss = (u32)min_size(mss, MSS - (c->ipv6 ? NET_IP6 - IP : 0u) - (c->timestamps ? 12u : 0u));
+    /* MSS offers exclude TCP options; all sender limits count actual payload. */
+    c->peer_mss = (u32)min_size(max_size(mss, min_mss(c)) - (c->timestamps ? 12u : 0u),
+                               1500 - tcp_ip_header(c));
     c->path_mss = c->peer_mss;
     c->cwnd = 2 * c->peer_mss;
     c->ssthresh = TX_SIZE;
@@ -545,6 +577,8 @@ static void negotiate(Conn *c, const TcpOptions *o, u64 now) {
 }
 
 static void shrink_path(Conn *c, u32 mss) {
+    mss = (u32)max_size(mss, min_payload(c));
+    if (mss >= c->path_mss) return;
     c->path_mss = mss;
     c->resend = 0;
     c->mtu_recovery = true;
@@ -564,12 +598,12 @@ static void icmp(u8 *frame, usize len) {
     if (quoted[0] != 0x45 || quoted[9] != 6 || get16(quoted + 6) != 0x4000 ||
         checksum(sum16(0, quoted, IP)) || memcmp(quoted + 12, guest_ip, 4) ||
         mtu >= original || original > IP + TCP + MSS) return;
-    if (!mtu) mtu = original > 1280 ? 1280 : 576;
-    if (mtu < 576 || mtu >= original) return;
+    if (!mtu) mtu = original > 1280 ? 1280 : MIN_MTU4;
+    if (mtu < MIN_MTU4 || mtu >= original) return;
     u32 local = get16(tcp), remote = get16(tcp + 2), seq = get32(tcp + 4);
     for (usize i = 0; i < CONNECTIONS; i++) {
         Conn *c = &connections[i];
-        u32 header = IP + TCP + (c->timestamps ? 12u : 0u);
+        u32 header = tcp_ip_header(c);
         if (mtu <= header || original <= header) continue;
         u32 offset = seq - c->snd, payload_size = original - header;
         if (c->ipv6 || c->state != ESTABLISHED || c->flight != PSH || offset >= c->sent ||
@@ -680,7 +714,10 @@ static Conn *reserve_inbound(void) {
     return allocate_conn();
 }
 
-static const u16 cookie_mss[] = {1, 64, 256, 536, 1024, 1200, 1360, MSS};
+static const u16 cookie_mss[2][8] = {
+    {MIN_MSS4, 768, 1024, 1200, 1280, 1360, 1440, MSS},
+    {MIN_MSS6, 1240, 1280, 1320, 1360, 1400, 1420, 1440},
+};
 #define COOKIE_BUCKET (16 * NET_SECOND)
 
 static u32 cookie(const Conn *c, u32 isn, u8 state, u64 bucket) {
@@ -702,7 +739,7 @@ static bool consume_cookie(Conn *c, u32 seq, u32 ack, u64 now) {
     c->scaled = scale != TCP_NO_SCALE;
     c->peer_shift = c->scaled ? scale : 0;
     c->sack = (state & 128) != 0;
-    init_sender(c, cookie_mss[state & 7]);
+    init_sender(c, cookie_mss[c->ipv6][state & 7]);
     c->snd = ack;
     c->rcv = seq;
     c->window_seq = seq;
@@ -727,12 +764,12 @@ static void ipv6_too_big(const u8 *ip, const u8 *icmp, usize n, u64 now) {
     Conn peer = {.ipv6 = true, .local = get16(tcp), .remote = get16(tcp + 2)};
     memcpy(peer.local_ip, quoted + 8, 16);
     memcpy(peer.ip, quoted + 24, 16);
-    u8 slot = storage->flow[flow_slot(&peer)];
+    u16 slot = storage->flow[flow_slot(&peer)];
     if (!slot) return;
     Conn *c = &connections[slot - 1];
     u32 offset = get32(tcp + 4) - c->snd;
-    u32 header = NET_IP6 + TCP + (c->timestamps ? 12u : 0u);
-    mtu = (u32)max_size(mtu, 1280);
+    u32 header = tcp_ip_header(c);
+    mtu = (u32)max_size(mtu, MIN_MTU6);
     if (total <= header || mtu >= total || c->state != ESTABLISHED || c->flight != PSH ||
         offset >= c->sent || total - header > c->sent - offset) return;
     if (mtu - header < c->path_mss) shrink_path(c, mtu - header);
@@ -950,7 +987,7 @@ static void incoming(u8 *packet, usize len, u64 delivered, u64 observed) {
     u32 port = get16(tcp), local = get16(tcp + 2), seq = get32(tcp + 4), ack = get32(tcp + 8);
     if (!port) return;
     Conn peer = peer_conn(packet, local, port, v6);
-    u8 entry = storage->flow[flow_slot(&peer)];
+    u16 entry = storage->flow[flow_slot(&peer)];
     Conn *c = entry ? &connections[entry - 1] : 0;
     if (!c && listener == local) {
         TimeWait *wait = time_wait_lookup(&peer, now);
@@ -973,8 +1010,7 @@ static void incoming(u8 *packet, usize len, u64 delivered, u64 observed) {
         if (!c) {
             backlog_full++;
             u8 state = 0;
-            while ((usize)state + 1 < sizeof cookie_mss / sizeof *cookie_mss &&
-                   cookie_mss[state + 1] <= options.mss) state++;
+            while (state < 7 && cookie_mss[v6][state + 1] <= options.mss) state++;
             state |= (u8)(options.scale << 3);
             if (options.sack) state |= 128;
             peer.scaled = options.scale != TCP_NO_SCALE;
@@ -1169,7 +1205,8 @@ static void incoming(u8 *packet, usize len, u64 delivered, u64 observed) {
 static void send_queued(Conn *c, u64 now) {
     usize mss = c->path_mss;
     if (c->sent && c->window && c->retries >= 2 && now >= c->retry) {
-        u32 smaller = mss > 1240 ? 1240 : 536;
+        u32 smaller = 1280 - tcp_ip_header(c);
+        if (mss <= smaller) smaller = min_payload(c);
         if (mss > smaller && min_size(c->sent, c->window) > smaller) {
             shrink_path(c, smaller);
             mss = smaller;
@@ -1304,14 +1341,14 @@ static i64 connect_peer(const Conn *peer, u64 end) {
     unavailable = false;
     *c = *peer;
     if (!claim_payload(c)) {
-        storage->free_slots[free_count++] = (u8)(c - connections);
+        storage->free_slots[free_count++] = (u16)(c - connections);
         return TCP_CLOSED;
     }
     u64 now = time_ns();
     c->local = next_ephemeral();
     if (!c->local || !net_bind(BOOT_NET_TCP, c->local, false)) {
         release_payload(c);
-        storage->free_slots[free_count++] = (u8)(c - connections);
+        storage->free_slots[free_count++] = (u16)(c - connections);
         return TCP_CLOSED;
     }
     c->snd = initial_sequence(c, now);
@@ -1383,10 +1420,16 @@ void tcp_pump(void) {
     u64 now = time_ns();
     if (unavailable && !reopen_listener(now)) return;
     if (ipv4_enabled && lease_end != (u64)-1 && now >= lease_end) {
-        warn("network: IPv4 lease expired; renew or reacquire it");
-        ipv4_enabled = false;
-        for (usize i = 0; i < CONNECTIONS; i++)
-            if (!connections[i].ipv6 && connections[i].state != FREE) closed(&connections[i]);
+        BootNetConfig config;
+        if (!boot_call(BOOT_NET_CONFIG, (usize)&config, sizeof config) &&
+            config.address == get32(guest_ip) && now < config.expires) {
+            lease_end = config.expires;
+        } else {
+            warn("network: IPv4 lease expired; renew or reacquire it");
+            ipv4_enabled = false;
+            for (usize i = 0; i < CONNECTIONS; i++)
+                if (!connections[i].ipv6 && connections[i].state != FREE) closed(&connections[i]);
+        }
     }
     if (listener && !ipv4_enabled && now >= reopen_at) {
         BootNetConfig config;

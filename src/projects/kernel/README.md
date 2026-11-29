@@ -177,6 +177,8 @@ if the short measurement fails. Physical UEFI keeps the original
 calibration even in the fast image. The fast image is opt-in; its AP
 startup has not been validated on the physical Lenovo.
 
+#### Physical UEFI validation
+
 For a first physical smoke boot, copy the normal `BOOTX64.EFI` to
 `EFI/BOOT/BOOTX64.EFI` on a removable FAT32 USB drive. Use the firmware's
 one-time UEFI boot menu and an attached display. The loader is unsigned,
@@ -195,6 +197,17 @@ and could still write to the display. If physical COM1 is accessible,
 it also carries the kernel log at 115200 baud, 8N1.
 If an exception occurs, record the full `exception` line (including RIP
 and error code) and the `page fault address` line if present.
+
+For the Milestones 0–3 capture, record the build revision and profile,
+machine and firmware version, CPU topology, and the full boot log. At
+the prompt capture `cpuinfo`, `lspci`, `lsusb`, `meminfo`, and `dmesg`,
+including MADT/APIC IDs, LAPIC calibration, SMAP and IVRS or DMAR results
+where exposed. Run `probe --quick` repeatedly on SMP, check that `uptime`
+advances, and compare `MemFree` before and after the probes. For the Lenovo
+device profiles also capture `netinfo` and any AMD-Vi diagnostics. Keep
+network checks on an isolated LAN. Run NVMe validation only with an
+identified, dedicated test namespace, never the system disk. Record any
+differences from the OVMF checks before marking the physical milestone done.
 
 #### Lenovo USB 2 keyboard and mouse
 
@@ -588,6 +601,12 @@ These checks do not replace a physical RTL8168H test.
 
 ### Experimental RTL8152 and RTL8153 USB cable test
 
+The RTL8152 and RTL8153 are development transports for the
+[browser-Wasm emulator](../emu/README.md). WebUSB passes USB transfers to a
+dedicated physical NIC (WinUSB via Zadig on Windows), giving the guest raw
+Ethernet instead of browser HTTP APIs. This is separate from the bare-metal
+multi-queue PCIe NIC work.
+
 `make kernel KERNEL_BOOT=uefi KERNEL_UEFI_RTL815X_TEST=1` builds a separate
 QEMU UEFI image under `build/kernel/x86_64/uefi/rtl815x-test/esp`.
 Connect the two adapters directly with an Ethernet cable and pass **both**
@@ -681,13 +700,19 @@ metadata, and read buffers through the kernel DMA API. The kernel reclaims
 device-visible pages only after a confirmed reset; otherwise it quarantines
 them until platform reset. GND snapshots and Docs TLS credentials still
 require read-only media. GND uses the synchronous read interface; Docs TLS
-reads certificate and key data through async `Io` completion.
+reads certificate and key data through async `Io` completion. Synchronous
+reads use the same submit and collect paths. They release the big kernel lock
+between polls without accessing queue state or user memory while unlocked.
+An outstanding token reserves the queue until collection or teardown.
 
 `make kernel-block-check KERNEL_TIMEOUT=45` builds the separate
 `KERNEL_BLOCK_TEST=1` profile and uses a disposable raw disk. The test
 submits reads and writes to two queues, checks that flush waits for both
 queues and holds later requests, verifies a completed backend flush, and
-restarts QEMU to check data and neighboring sectors. Async writes must be
+restarts QEMU to check data and neighboring sectors. It also checks that a
+failed user copy retires its token, and that a detached write and flush do not
+strand a queue. With `KERNEL_CPUS=4`, a throttled-device trial checks that another
+CPU keeps making syscalls during synchronous reads. Async writes must be
 sector-aligned; overlapping operations need caller ordering. The test does
 not exercise physical power loss or make the Docs journal durable.
 
@@ -701,12 +726,20 @@ The QEMU fixture checks one dedicated namespace with 512-byte and 4 KiB
 logical blocks, async submission and completion, MSI-X-routed queues,
 flush, and raw readback after restart. Docs additionally verifies WebSocket
 edit replay after QEMU is killed and recovery from a corrupted newer bank.
-This is not a physical power-loss test.
+NVMe uses up to 32 entries per I/O ring (31 outstanding tokens), limited
+by the controller. DMA buffers and PRP lists are allocated on demand.
+The fixture fills the rings and collects data in reverse token order, in
+addition to verifying flush barriers. This is not a physical power-loss test.
 
 `make kernel KERNEL_BOOT=uefi KERNEL_DOCS_NVME=1` enables the journal
 backend without including the raw block test program. This profile requires
-one NVMe controller and one namespace, with no IOMMU advertised to UEFI.
-It refuses to start the NVMe controller if it has no safe DMA domain. It
+one NVMe controller and one namespace. With `KERNEL_PROFILE=lenovo-amdvi`,
+NVMe and modern VirtIO-net can use verified, separate requester domains
+for their low-memory DMA buffers. In that profile VirtIO-net copies user
+TX tails instead of loaning user pages. Other advertised IOMMUs without
+a configured domain still cause NVMe to refuse startup. Run
+`make kernel-block-check KERNEL_BLOCK_TEST=nvme KERNEL_PROFILE=lenovo-amdvi KERNEL_CPUS=4 KERNEL_TIMEOUT=75`
+to verify block I/O and Docs over VirtIO-net under QEMU AMD-Vi. The driver
 does not add namespaces or change their format. Create a **new disposable
 image file** with:
 
@@ -733,7 +766,8 @@ UEFI uses conventional-memory descriptors starting at or above 2 MiB.
 The final supervisor map uses 2 MiB pages for fully usable, aligned RAM and 4 KiB
 pages elsewhere. A locked pool supplies per-CPU caches of 4 KiB pages.
 Allocation zeroes pages before publishing them. Each program can reserve
-ranges in a 28 GiB user heap window and commit, decommit, or release them
+up to 4,096 ranges in the 124 TiB heap window from 4 TiB to the end of
+the lower canonical half, and commit, decommit, or release them
 in 64 KiB units. Aligned commits use 2 MiB pages when contiguous physical
 memory is available; partial unmaps and protection changes split them
 into 4 KiB mappings as needed. Reserved space does not require physical
@@ -845,10 +879,12 @@ check for address conflicts before installing the address.
 
 On virtio devices that report link status, a link loss stops the running
 network command. Reacquire a DHCP lease after link changes; a static
-configuration is retained. An expired lease also stops a running TCP
-listener. `dig` resolves IPv4 A records using the configured DNS server
-and retries a matching truncated UDP reply over TCP. `ping`,
-`traceroute`, and `netcat` accept IPv4 addresses or hostnames. `ping` sends
+configuration is retained. A same-address renewal installed before the
+old deadline preserves existing TCP connections. At actual lease expiry,
+the listener closes IPv4 connections and pauses IPv4 admission until a
+valid configuration appears; IPv6 continues. `dig` resolves IPv4 A records
+using the configured DNS server and retries a matching truncated UDP reply
+over TCP. `ping`, `traceroute`, and `netcat` accept IPv4 addresses or hostnames. `ping` sends
 one probe by default or accepts a count up to 8. `traceroute` uses ICMP
 with a default of 8 hops (maximum 16); QEMU user-mode networking and other
 routers may hide hops or not respond. `netcat` is a bounded TCP client:
@@ -1036,8 +1072,20 @@ rate-limited to one reply per 250 ms.
 Run `make kernel-tcp-host-check kernel-tcp-fuzz` for ASan/UBSan protocol
 checks and bounded in-process fuzzing. The host check also requires fast
 retransmit and at least 80% of lossless goodput on a simulated 1 Mbit/s,
-100 ms RTT path with 1% deterministic data loss. `KERNEL_TCP_FUZZ_TIME`
-sets the fuzz campaign duration in seconds. `make kernel-tcp-ipv6-check`
+100 ms RTT path with 1% deterministic data loss, and at least 5 Mbit/s
+with copy sends and 2.5 Mbit/s with loaned sends on a lossless 10 Mbit/s
+path at the same RTT. Each of the 16 payload slots
+has a 128 KiB copy-send buffer and TCP also caps the congestion window at
+128 KiB.
+For guests that need higher connection counts, `KERNEL_TCP_LARGE_POOLS=1`
+enables 512 connection records, 256 payload slots, and 1,024 TIME_WAIT
+entries. It uses 256 MiB in the standard QEMU profile. The payload pool
+reserves about 68 MiB but commits pages only as slots are first used.
+`make kernel-churn-check KERNEL_TCP_LARGE_POOLS=1 KERNEL_TIMEOUT=60`
+checks 224 concurrent retained response payloads over isolated Ethernet.
+`KERNEL_TCP_FUZZ_TIME`, `KERNEL_TCP_FUZZ_RUNS`, and `KERNEL_TCP_FUZZ_SEED`
+control the time budget in seconds, input budget, and seed, respectively.
+`make kernel-tcp-ipv6-check`
 verifies IPv6-only HTTP, SLAAC renewal and expiry, and link-local and
 routed outbound TCP on isolated QEMU Ethernet. These are development
 checks, not a public-deployment certification.
@@ -1047,9 +1095,13 @@ buffers. The guest borrows large payloads for TCP retransmission until ACK
 or cancellation and builds scatter/gather virtio descriptors for those
 payloads. Batch submission returns without waiting for the device; a
 loaned send completes only once neither TCP nor the NIC needs its buffer.
+Keep that buffer unchanged until completion: another thread can still
+write it. The VM rejects decommit and release while the NIC holds the loan.
 On a TX timeout, the driver resets the device and the network command
 exits with an error. Pages are not recycled if reset cannot be confirmed.
 `make kernel-docs-check KERNEL_NET_TX_FAULT=1` exercises reset and reopen.
+`make kernel-net-check KERNEL_NET_TX_FAULT=1 KERNEL_CPUS=4` checks unmap
+rejection on another CPU and page reuse after reset.
 Small sends and receive buffers still copy; loans do not imply the QEMU
 host backend avoids copies.
 
@@ -1059,9 +1111,11 @@ acknowledges a segment, delivers reordered and duplicate data, and drops
 a data segment to test fast retransmission. It also checks that a
 damaged segment is discarded and that a valid reordered segment carrying
 an older ACK still delivers its data without changing the send window.
-The test checks the exact bytes received by both peers. TCP respects the peer's MSS,
-backs off retransmissions, probes a closed receive window when data is
-pending, and lets an unconfirmed passive handshake expire after two seconds.
+The test checks the exact bytes received by both peers. TCP clamps MSS offers
+and path-MTU fallback to a base floor of 536 bytes for IPv4 and 1220 for
+IPv6, less the bytes occupied by TCP options. It backs off retransmissions,
+probes a closed receive window when data is pending, and lets an unconfirmed
+passive handshake expire after two seconds.
 Duplicate SYNs do not accelerate the SYN-ACK retry timer. Docs and GND are
 client-first: a confirmed connection consumes no payload buffer or application
 slot until request data arrives. Inbound connections not accepted by the
@@ -1334,24 +1388,31 @@ per core when CPUID describes the topology, and online hardware APIC IDs.
 The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
 
 Native workers share their process's page tables and have independent
-512 KiB stacks with unmapped guard space. `BOOT_THREAD_START` accepts a
+8 MiB stacks with unmapped guard space. Stacks are committed when a
+worker starts; each process has at most `BOOT_MAX_CPUS` (16) worker slots.
+`BOOT_THREAD_START` accepts a
 specific logical CPU or lets the kernel choose. Per-CPU FIFO queues, LAPIC
 quanta, and IPIs schedule these workers. `BOOT_WAIT32`, `BOOT_WAKE_ONE`,
 and `BOOT_WAKE_ALL` use a futex table keyed by address space and address.
 Exit detaches every worker before freeing its pages. Active CPUs reload CR3
 on shootdown and acknowledge before decommitted pages can be reused.
-Kernel operations still use a coarse lock; userspace runs concurrently.
+Native worker reservations take the address space's reservation lock
+without the big kernel lock. Mapping, futex, and runqueue operations
+still use the coarse lock; userspace runs concurrently.
 
 An application with network access can claim an available modern virtio
 RX/TX pair with `BOOT_NET_QUEUE` from a pinned thread. The queue's MSI-X
 vectors move to that CPU, its TX submissions select that pair, and frames
-for endpoints it binds are delivered to that event loop. This does not
-program hardware RSS or add an NVMe driver. Existing Docs, GND and shell
+for endpoints it binds are delivered to that event loop. AP-local queue
+interrupts service pinned waiters without a boot-CPU IPI. This does not
+program hardware RSS. Existing Docs, GND and shell
 network handling remains on the boot CPU unless an application opts in.
 
 `make kernel-smp-check KERNEL_TIMEOUT=60` runs the guest `bench_parallel`
 and `bench_stream` binaries, a faulting worker, and the shared VM/TLB stress
-probe on one and four vCPUs. `KERNEL_MEMORY_ABOVE_16G=1 make
+probe on one and four vCPUs. The four-vCPU run also repeatedly exits a
+process while workers are running on the other three CPUs.
+`KERNEL_MEMORY_ABOVE_16G=1 make
 kernel-memory-check` checks the larger physical limit with 17 GiB of guest
 RAM.
 
@@ -1366,8 +1427,11 @@ operating on user pointers directly.
 All boot profiles require usable entropy at boot. The kernel seeds its ChaCha20
 generator from RDSEED (falling back to RDRAND) and mixes in the UEFI RNG protocol's
 output when available. It stops booting if neither source succeeds. Userland
-gets random bytes through `BOOT_RANDOM`; the default QEMU CPU enables RDRAND
-and exposes SMEP, SMAP, and UMIP.
+gets random bytes through `BOOT_RANDOM`; it runs under the big kernel lock
+and rekeys the shared ChaCha20 state on every block without reseeding from
+hardware at runtime. Boot rejects equal-word entropy samples and any
+all-ones RDRAND word. The default QEMU CPU enables RDRAND and exposes SMEP,
+SMAP, and UMIP.
 
 `probe` and the AP-enabled file tools can run on a secondary CPU while
 the boot CPU waits without servicing jobs. This gives the command exclusive

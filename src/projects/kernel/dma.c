@@ -1,6 +1,10 @@
 #include "dma.h"
 #include "kernel.h"
 #include "vm.h"
+#include "pci.h"
+#ifdef UEFI_AMDVI
+#include "drivers/amdvi.h"
+#endif
 
 bool dma_alloc(DmaBuffer *buffer, usize size) {
     if (buffer->cpu || !size || size > PHYS_LOW_LIMIT) panic("invalid DMA allocation");
@@ -11,18 +15,20 @@ bool dma_alloc(DmaBuffer *buffer, usize size) {
     return true;
 }
 
-bool dma_map(DmaBuffer *buffer, DmaDirection direction) {
+bool dma_map(DmaBuffer *buffer, const PciDevice *dev, DmaDirection direction) {
     if (!buffer->cpu || buffer->direction != DMA_UNMAPPED ||
         direction < DMA_TO_DEVICE || direction > DMA_BIDIRECTIONAL)
         panic("invalid DMA mapping request");
 #ifdef UEFI_AMDVI
-    // The AMD-Vi profile does not grant identity DMA to new requesters.
-    return false;
+    u16 requester = pci_requester(dev);
+    if (!amdvi_map(requester, buffer->physical, buffer->pages, direction)) return false;
+    buffer->requester = requester;
 #else
+    (void)dev;
+#endif
     buffer->device = buffer->physical;
     buffer->direction = direction;
     return true;
-#endif
 }
 
 u64 dma_address(const DmaBuffer *buffer, usize offset, usize size) {
@@ -33,6 +39,9 @@ u64 dma_address(const DmaBuffer *buffer, usize offset, usize size) {
 
 void dma_unmap(DmaBuffer *buffer, bool stopped) {
     if (buffer->direction == DMA_UNMAPPED) panic("DMA buffer is not mapped");
+#ifdef UEFI_AMDVI
+    amdvi_unmap(buffer->requester, buffer->physical, buffer->pages);
+#endif
     if (!stopped) {
         vm_release_dma_pages((u64 *)buffer->cpu, buffer->pages, false);
         *buffer = (DmaBuffer){0};

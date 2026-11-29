@@ -33,7 +33,7 @@ void docs_prepare_tls(Ctx *ctx) {
     u8 random[32];
     if (crypto_random_bytes(random, sizeof random)) die("docs: TLS could not read kernel randomness");
     crypto_secure_bzero(random, sizeof random);
-    ctx->scratch[0] = arena_create(MiB, 0);
+    ctx->scratch[0] = arena_create(SCRATCH_RESERVE, 0);
     if (!ctx->scratch[0]) die("docs: cannot reserve TLS scratch memory");
 #endif
 }

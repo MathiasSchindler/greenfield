@@ -13,10 +13,12 @@ typedef struct DmaBuffer {
     u64 physical, device;
     usize size, pages;
     DmaDirection direction;
+    u16 requester;
 } DmaBuffer;
 
 bool dma_alloc(DmaBuffer *buffer, usize size);
-bool dma_map(DmaBuffer *buffer, DmaDirection direction);
+struct PciDevice;
+bool dma_map(DmaBuffer *buffer, const struct PciDevice *dev, DmaDirection direction);
 u64 dma_address(const DmaBuffer *buffer, usize offset, usize size);
 void dma_unmap(DmaBuffer *buffer, bool stopped);
 void dma_free(DmaBuffer *buffer);

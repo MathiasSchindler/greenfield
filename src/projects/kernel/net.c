@@ -125,6 +125,13 @@ bool net_thread_io(u64 op) {
 #endif
 }
 
+bool net_local_wait(const Space *space, u32 cpu) {
+    return cpu && virtio_net_pinned(space, cpu);
+}
+
+static u64 local_wakes;
+void net_note_local_wake(void) { local_wakes++; }
+
 #ifdef UEFI_RTL8168_MSI
 bool net_msi_pending(void) { return rtl_selected && rtl8168_irq_pending(); }
 
@@ -447,6 +454,8 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
                 direct = true;
             } else if (endpoints[i].count == ENDPOINT_DEPTH) endpoint_drops++;
             else {
+                u32 target = endpoints[i].cpu == BOOT_THREAD_ANY ? 0 : endpoints[i].cpu;
+                bool was_empty = !endpoints[i].count;
                 QueuedFrame *frame = net_queue_slot(i, endpoints[i].head + endpoints[i].count++);
                 frame->len = (u16)n;
 #ifdef UEFI_RTL8168_RX_LOAN
@@ -465,6 +474,7 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
                 frame->observed_ns = observed;
 #endif
                 delivered = true;
+                if (was_empty && target != current_cpu()->id) thread_kick(target);
             }
         }
         if (!released) NIC(rx_release);
@@ -519,11 +529,11 @@ bool net_page_busy(usize address) {
     return virtio_net_page_busy(address);
 }
 
-#ifndef EMU_RTL8153_NET
+#if !defined(EMU_RTL8153_NET) && !defined(UEFI_AMDVI)
 static u32 net_tail_spans(const VmSpace *vm, const NetFrameHeader *p, NetDmaSpan span[2]) {
     u32 spans = 0, left = p->tail_len;
     usize addr = (usize)p->tail;
-    /* The BSP owns the VM and the driver retains these pages until DMA completes. */
+    /* The BKL holds the mappings stable until the driver records the physical loan. */
     while (left) {
         usize offset = addr % PAGE;
         u32 size = (u32)min_size(left, PAGE - offset);
@@ -533,10 +543,14 @@ static u32 net_tail_spans(const VmSpace *vm, const NetFrameHeader *p, NetDmaSpan
     }
     return spans;
 }
+#endif
 
+#ifndef EMU_RTL8153_NET
 static i64 net_queue_packet(Space *space, const NetFrameHeader *p, u8 *bytes) {
     usize head = p->len - p->tail_len;
+#ifndef UEFI_AMDVI
     NetDmaSpan span[2];
+#endif
 #ifdef UEFI_RTL8168_NET
     if (rtl_selected) {
 #ifdef UEFI_RTL8168_TX_SG
@@ -551,8 +565,14 @@ static i64 net_queue_packet(Space *space, const NetFrameHeader *p, u8 *bytes) {
     }
 #endif
     if (!p->tail_len) return virtio_net_queue(bytes, head);
+#ifdef UEFI_AMDVI
+    /* The restricted domain maps driver buffers, never mutable user pages. */
+    if (!copy_from_user(&space->vm, bytes + head, (usize)p->tail, p->tail_len)) return BOOT_INVALID;
+    return virtio_net_queue(bytes, p->len);
+#else
     u32 spans = net_tail_spans(&space->vm, p, span);
     return virtio_net_queue_loan(bytes, head, span, spans, space);
+#endif
 }
 #endif
 
@@ -779,6 +799,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
 #endif
         if (arg == BOOT_NET_TIMER_ARMS) return (i64)net_timer_arms;
         if (arg == BOOT_NET_IRQ_WAITS) return (i64)net_irq_waits;
+        if (arg == BOOT_NET_LOCAL_WAKES) return (i64)local_wakes;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;
         if (arg == BOOT_NET_IRQS) return (i64)(load_relaxed(&net_irqs) + virtio_net_stat(BOOT_NET_IRQS));
         return (i64)NIC(stat, arg);

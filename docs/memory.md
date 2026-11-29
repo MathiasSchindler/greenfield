@@ -971,6 +971,17 @@ heap, checked VM release/decommit results.
 Constructs that make the compiler call a support library are not used: 128-bit
 division, `long double` arithmetic, `_Thread_local`.
 
+The experimental Greenfield x86-64 guest currently falls short of these
+requirements. [Milestone 5](todo.md#milestone-5-defense-in-depth-and-attack-surface-reduction)
+tracks removal of the exceptions:
+
+| Requirement | Guest exception |
+| --- | --- |
+| `-march=x86-64-v2` | Guest C and assembly target `x86-64` to boot the current QEMU CPU profile and firmware/emulator targets. The Docs AES profile adds explicit crypto instructions and CPU features, not a v2 baseline. |
+| `-fstack-protector-strong` | Disabled until guest startup can seed `__stack_chk_guard` and handle canary failures. |
+| `-static-pie -fPIE` | Guest programs use a fixed-address ELF linker layout (`-fno-pic`) until the guest loader can relocate static PIE binaries. |
+| `-fcf-protection=full`, user shadow stacks | Not enabled; the guest kernel does not yet set up CET, per-thread shadow stacks, or CET-aware context switches. |
+
 ## CONSTANTS
 
 | Name | Value |

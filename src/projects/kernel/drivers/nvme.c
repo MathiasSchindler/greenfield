@@ -8,7 +8,7 @@ enum {
     CAP = 0, CC = 0x14, CSTS = 0x1c, AQA = 0x24, ASQ = 0x28, ACQ = 0x30, DB = 0x1000,
     ENABLE = 1, READY = 1, FATAL = 2,
     ADMIN_CREATE_SQ = 1, ADMIN_CREATE_CQ = 5, ADMIN_IDENTIFY = 6, ADMIN_SET_FEATURE = 9,
-    CMD_FLUSH = 0, CMD_WRITE = 1, CMD_READ = 2, QUEUE_DEPTH = 4,
+    CMD_FLUSH = 0, CMD_WRITE = 1, CMD_READ = 2, ADMIN_DEPTH = 4, IO_DEPTH = 32,
     CLASS_NVME = 0x010802, MAX_IO_QUEUES = BOOT_MAX_CPUS
 };
 
@@ -25,13 +25,19 @@ typedef struct Result {
 
 _Static_assert(sizeof(Command) == 64 && sizeof(Result) == 16, "NVMe descriptor layout");
 
-typedef struct Queue {
-    DmaBuffer sq, cq, payload, prps;
-    IrqRoute irq;
-    u16 id, head, tail, cid, phase;
+typedef struct Request {
+    DmaBuffer payload, prps;
     const VmSpace *owner;
     u64 token, deadline;
-    u32 kind, len, skip;
+    u32 kind, len, skip, value;
+    u16 status;
+} Request;
+
+typedef struct Queue {
+    DmaBuffer sq, cq;
+    IrqRoute irq;
+    Request req[IO_DEPTH - 1];
+    u16 id, head, tail, depth, phase;
 } Queue;
 
 static Queue admin, io[MAX_IO_QUEUES];
@@ -65,8 +71,13 @@ static void release_queue(Queue *q, bool stopped) {
     if (q->irq.cpu) irq_release(&q->irq);
     dma_release(&q->sq, stopped);
     dma_release(&q->cq, stopped);
-    dma_release(&q->payload, stopped);
-    dma_release(&q->prps, stopped);
+    for (u16 i = 0; i + 1 < q->depth; i++) {
+        Request *r = &q->req[i];
+        dma_release(&r->payload, stopped);
+        dma_release(&r->prps, stopped);
+        r->deadline = r->token = 0;
+        r->owner = 0;
+    }
 }
 
 void block_shutdown(void) {
@@ -79,6 +90,7 @@ void block_shutdown(void) {
     release_queue(&admin, stopped);
     for (u32 i = 0; i < MAX_IO_QUEUES; i++) release_queue(&io[i], stopped);
     capacity = queue_count = 0;
+    lease = 0;
     owned = false;
     failed = true; // Controller ownership is not reopened after shutdown.
 }
@@ -91,16 +103,15 @@ static i64 fail(const char *message) {
 }
 
 static bool alloc(DmaBuffer *buffer, usize bytes, DmaDirection direction) {
-    return dma_alloc(buffer, bytes) && dma_map(buffer, direction);
+    return dma_alloc(buffer, bytes) && dma_map(buffer, &device, direction);
 }
 
-static bool init_queue(Queue *q, u16 id, u32 bytes) {
+static bool init_queue(Queue *q, u16 id, u16 depth) {
     q->id = id;
+    q->depth = depth;
     q->phase = 1;
-    return alloc(&q->sq, QUEUE_DEPTH * sizeof(Command), DMA_TO_DEVICE) &&
-           alloc(&q->cq, QUEUE_DEPTH * sizeof(Result), DMA_FROM_DEVICE) &&
-           alloc(&q->payload, bytes, id ? DMA_BIDIRECTIONAL : DMA_FROM_DEVICE) &&
-           (!id || alloc(&q->prps, PAGE, DMA_TO_DEVICE));
+    return alloc(&q->sq, depth * sizeof(Command), DMA_TO_DEVICE) &&
+           alloc(&q->cq, depth * sizeof(Result), DMA_FROM_DEVICE);
 }
 
 static void ring(const Queue *q, bool completion, u16 value) {
@@ -109,37 +120,47 @@ static void ring(const Queue *q, bool completion, u16 value) {
     *(volatile u32 *)(doorbells + index * stride) = value;
 }
 
-static void send(Queue *q, Command *cmd) {
-    q->cid++;
-    cmd->op |= (u32)q->cid << 16;
+static void send(Queue *q, Request *r, Command *cmd) {
+    cmd->op |= (u32)(r - q->req) << 16;
     ((Command *)q->sq.cpu)[q->tail] = *cmd;
-    q->tail = (u16)((q->tail + 1) % QUEUE_DEPTH);
-    q->deadline = clock_ns() + timeout_ns;
+    q->tail = (u16)((q->tail + 1) % q->depth);
+    r->deadline = clock_ns() + timeout_ns;
     ring(q, false, q->tail);
 }
 
-static i64 receive(Queue *q, u32 *value) {
-    const volatile Result *entry = (const volatile Result *)q->cq.cpu + q->head;
-    u16 status = __atomic_load_n(&entry->status, __ATOMIC_ACQUIRE);
-    if ((status & 1) != q->phase) {
-        if (clock_ns() >= q->deadline || (*(volatile u32 *)(mmio + CSTS) & FATAL))
-            return BOOT_BLOCK_ERROR;
-        return BOOT_BLOCK_BUSY;
+static bool receive(Queue *q) {
+    if (*(volatile u32 *)(mmio + CSTS) & FATAL) return false;
+    u16 head = q->head;
+    for (;;) {
+        const volatile Result *entry = (const volatile Result *)q->cq.cpu + q->head;
+        u16 status = __atomic_load_n(&entry->status, __ATOMIC_ACQUIRE);
+        if ((status & 1) != q->phase) break;
+        u16 cid = entry->id;
+        if (entry->sq_id != q->id || entry->sq_head >= q->depth || cid >= q->depth - 1 ||
+            !q->req[cid].deadline) return false;
+        Request *r = &q->req[cid];
+        r->value = entry->value;
+        r->status = status >> 1;
+        r->deadline = 0;
+        q->head = (u16)((q->head + 1) % q->depth);
+        if (!q->head) q->phase ^= 1;
     }
-    if (entry->sq_id != q->id || entry->sq_head != q->tail || entry->id != q->cid)
-        return BOOT_BLOCK_ERROR;
-    if (value) *value = entry->value;
-    q->head = (u16)((q->head + 1) % QUEUE_DEPTH);
-    if (!q->head) q->phase ^= 1;
-    ring(q, true, q->head);
-    return status >> 1;
+    if (head != q->head) ring(q, true, q->head);
+    u64 now = clock_ns();
+    for (u16 i = 0; i + 1 < q->depth; i++)
+        if (q->req[i].deadline && now >= q->req[i].deadline) return false;
+    return true;
 }
 
 static bool admin_command(Command cmd, u32 *value) {
-    send(&admin, &cmd);
-    i64 rc;
-    while ((rc = receive(&admin, value)) == BOOT_BLOCK_BUSY) cpu_relax();
-    return rc == 0;
+    Request *r = &admin.req[0];
+    send(&admin, r, &cmd);
+    while (r->deadline) {
+        if (!receive(&admin)) return false;
+        if (r->deadline) cpu_relax();
+    }
+    if (value) *value = r->value;
+    return r->status == 0;
 }
 
 static u32 le32(const u8 *p) {
@@ -147,9 +168,10 @@ static u32 le32(const u8 *p) {
 }
 
 static bool identify(void) {
-    u64 page = dma_address(&admin.payload, 0, PAGE);
+    DmaBuffer *payload = &admin.req[0].payload;
+    u64 page = dma_address(payload, 0, PAGE);
     if (!admin_command((Command){.op = ADMIN_IDENTIFY, .prp1 = page, .data = {1}}, 0)) return false;
-    const u8 *p = admin.payload.cpu;
+    const u8 *p = payload->cpu;
     u8 mdts = p[77];
     max_io = mdts && mdts < 4 ? (u32)PAGE << mdts : BOOT_BLOCK_MAX;
     u32 namespaces = le32(p + 516);
@@ -171,8 +193,9 @@ static bool identify(void) {
 }
 
 static void io_interrupt(void *context) {
+    /* Async clients poll their token; synchronous callers also poll the CQ.
+       No process is sleeping on the boot CPU for this completion. */
     (void)context;
-    irq_notify_boot_cpu();
 }
 
 static bool init_msix(PciBar bars[PCI_BARS]) {
@@ -187,7 +210,7 @@ static bool init_msix(PciBar bars[PCI_BARS]) {
     return pci_msix_init(&device, bars, &msix) && msix.count > 1;
 }
 
-static bool create_queues(u32 want) {
+static bool create_queues(u32 want, u16 depth) {
     u32 allocated;
     if (!admin_command((Command){.op = ADMIN_SET_FEATURE,
             .data = {7, ((want - 1) << 16) | (want - 1)}}, &allocated)) return false;
@@ -195,9 +218,9 @@ static bool create_queues(u32 want) {
     for (u32 i = 0; i < queue_count; i++) {
         Queue *q = &io[i];
         u16 id = (u16)(i + 1);
-        if (!init_queue(q, id, max_io) || !irq_allocate(i % irq_cpu_count(), io_interrupt, 0, &q->irq) ||
+        if (!init_queue(q, id, depth) || !irq_allocate_msi(i % irq_cpu_count(), io_interrupt, 0, &q->irq) ||
             !pci_msix_route(&msix, id, &q->irq)) return false;
-        u32 len_id = ((QUEUE_DEPTH - 1u) << 16) | id;
+        u32 len_id = ((u32)(depth - 1) << 16) | id;
         if (!admin_command((Command){.op = ADMIN_CREATE_CQ, .prp1 = dma_address(&q->cq, 0, q->cq.size),
                 .data = {len_id, (u32)id << 16 | 3u}}, 0) ||
             !admin_command((Command){.op = ADMIN_CREATE_SQ, .prp1 = dma_address(&q->sq, 0, q->sq.size),
@@ -209,19 +232,22 @@ static bool create_queues(u32 want) {
 i64 block_size(void) {
     if (failed) return BOOT_BLOCK_ERROR;
     if (capacity) return (i64)capacity;
-#ifdef GREENFIELD_UEFI
+#if defined(GREENFIELD_UEFI) && !defined(UEFI_AMDVI)
     if (!uefi_identity_dma_allowed()) return fail("kernel: NVMe has no IOMMU domain on this platform\n");
 #endif
     pci_enumerate(find_device);
     if (!device.vendor) return BOOT_NOT_FOUND;
     if (failed || !device.config) return fail("kernel: NVMe requires one unambiguous PCIe controller\n");
+#ifdef UEFI_AMDVI
+    if (!uefi_claim_dma(&device)) return fail("kernel: NVMe has no verified AMD-Vi domain\n");
+#endif
     PciBar bars[PCI_BARS] = {0};
     u16 flags = (u16)((pci_read32(&device, 4) & ~5u) | 0x402u);
     pci_write16(&device, 4, flags);
     if (((u16)pci_read32(&device, 4) & 7u) != 2u || !pci_probe_bar(&device, 0, &bars[0]) ||
         !(mmio = pci_map_bar(&bars[0], 0, DB))) return fail("kernel: NVMe register aperture unavailable\n");
     u64 cap = *(volatile u64 *)(mmio + CAP);
-    if ((cap & 65535u) < QUEUE_DEPTH - 1 || !(cap & (1ull << 37)) || (cap >> 48 & 15))
+    if ((cap & 65535u) < ADMIN_DEPTH - 1 || !(cap & (1ull << 37)) || (cap >> 48 & 15))
         return fail("kernel: NVMe controller lacks 4 KiB NVM queue support\n");
     stride = (usize)4 << (cap >> 32 & 15);
     timeout_ns = max_size(1, cap >> 24 & 255) * 500000000ull;
@@ -232,18 +258,22 @@ i64 block_size(void) {
     u32 want = (u32)min_size(max_size(2, irq_cpu_count()), msix.count - 1u);
     want = (u32)min_size(want, MAX_IO_QUEUES);
     doorbells = pci_map_bar(&bars[0], DB, (2 * want + 1) * stride + sizeof(u32));
-    if (!doorbells || !init_queue(&admin, 0, PAGE))
+    if (!doorbells || !init_queue(&admin, 0, ADMIN_DEPTH) ||
+        !alloc(&admin.req[0].payload, PAGE, DMA_FROM_DEVICE))
         return fail("kernel: NVMe admin DMA unavailable\n");
-    *(volatile u32 *)(mmio + AQA) = (QUEUE_DEPTH - 1u) * 0x10001u;
+    *(volatile u32 *)(mmio + AQA) = (ADMIN_DEPTH - 1u) * 0x10001u;
     *(volatile u64 *)(mmio + ASQ) = dma_address(&admin.sq, 0, admin.sq.size);
     *(volatile u64 *)(mmio + ACQ) = dma_address(&admin.cq, 0, admin.cq.size);
     pci_write16(&device, 4, flags | 4u);
     if (!(pci_read32(&device, 4) & 4)) return fail("kernel: NVMe bus master enable failed\n");
     *(volatile u32 *)(mmio + CC) = ENABLE | (6u << 16) | (4u << 20);
-    if (!wait_ready(true) || !identify() || !create_queues(want))
+    u16 depth = (u16)min_size(IO_DEPTH, (cap & 65535u) + 1);
+    if (!wait_ready(true) || !identify() || !create_queues(want, depth))
         return fail("kernel: NVMe initialization or namespace format unsupported\n");
     serial_text("kernel: NVMe PCIe MSI-X I/O queues=0x");
     console_hex(queue_count, 2);
+    serial_text(" depth=0x");
+    console_hex(depth, 2);
     console_byte('\n');
     return (i64)capacity;
 }
@@ -253,32 +283,34 @@ u8 block_pci_driver(u8 bus, u8 slot, u8 function) {
         BOOT_PCI_NVME : BOOT_PCI_UNCLAIMED;
 }
 
-static void retire(Queue *q) {
-    q->deadline = q->token = 0;
-    q->owner = 0;
+static void retire(Request *r) {
+    r->token = 0;
+    r->owner = 0;
 }
 
-static Queue *available(u32 kind) {
+static Request *available(u32 kind, Queue **queue) {
+    bool barrier = false;
+    Request *slot = 0;
+    Queue *selected = 0;
     for (u32 i = 0; i < queue_count; i++) {
-        Queue *q = &io[i];
-        if (!q->deadline) continue;
-        if (!q->owner) {
-            i64 rc = receive(q, 0);
-            if (rc == BOOT_BLOCK_ERROR) { (void)fail("kernel: NVMe abandoned request did not complete\n"); return 0; }
-            if (rc >= 0) {
-                if (rc) serial_text("kernel: NVMe abandoned request returned an error\n");
-                retire(q);
-                continue;
-            }
+        Queue *q = &io[(next_queue + i) % queue_count];
+        if (!receive(q)) {
+            (void)fail("kernel: NVMe invalid or missing completion\n");
+            return 0;
         }
-        if (q->kind == BOOT_BLOCK_FLUSH || kind == BOOT_BLOCK_FLUSH) return 0;
+        for (u16 j = 0; j + 1 < q->depth; j++) {
+            Request *r = &q->req[j];
+            if (r->token && !r->owner && !r->deadline) {
+                if (r->status) serial_text("kernel: NVMe abandoned request returned an error\n");
+                retire(r);
+            }
+            if (r->token) barrier |= r->kind == BOOT_BLOCK_FLUSH || kind == BOOT_BLOCK_FLUSH;
+            else if (!slot) { slot = r; selected = q; }
+        }
     }
-    for (u32 i = 0; i < queue_count; i++) {
-        Queue *q = &io[next_queue];
-        next_queue = (next_queue + 1) % queue_count;
-        if (!q->deadline) return q;
-    }
-    return 0;
+    if (barrier || !slot) return 0;
+    *queue = selected;
+    return slot;
 }
 
 bool block_permitted(const VmSpace *vm) { return !lease || lease == vm; }
@@ -289,22 +321,23 @@ i64 block_claim(const VmSpace *vm) {
     i64 ready = block_size();
     if (ready < 0) return ready;
     if (readonly) return BOOT_UNSUPPORTED;
-    if (!available(BOOT_BLOCK_FLUSH)) return failed ? BOOT_BLOCK_ERROR : BOOT_BLOCK_BUSY;
+    Queue *q;
+    if (!available(BOOT_BLOCK_FLUSH, &q)) return failed ? BOOT_BLOCK_ERROR : BOOT_BLOCK_BUSY;
     lease = vm;
     return 0;
 }
 
-static void set_prps(Queue *q, Command *cmd, u32 bytes) {
-    cmd->prp1 = dma_address(&q->payload, 0, bytes);
+static void set_prps(Request *r, Command *cmd, u32 bytes) {
+    cmd->prp1 = dma_address(&r->payload, 0, bytes);
     if (bytes <= PAGE) return;
     if (bytes <= 2 * PAGE) {
-        cmd->prp2 = dma_address(&q->payload, PAGE, bytes - PAGE);
+        cmd->prp2 = dma_address(&r->payload, PAGE, bytes - PAGE);
         return;
     }
-    u64 *list = (u64 *)q->prps.cpu;
+    u64 *list = (u64 *)r->prps.cpu;
     for (u32 offset = PAGE; offset < bytes; offset += PAGE)
-        *list++ = dma_address(&q->payload, offset, min_size(PAGE, bytes - offset));
-    cmd->prp2 = dma_address(&q->prps, 0, PAGE);
+        *list++ = dma_address(&r->payload, offset, min_size(PAGE, bytes - offset));
+    cmd->prp2 = dma_address(&r->prps, 0, PAGE);
 }
 
 i64 block_submit(const VmSpace *vm, const BootBlockSubmit *req) {
@@ -318,27 +351,42 @@ i64 block_submit(const VmSpace *vm, const BootBlockSubmit *req) {
         return BOOT_INVALID;
     if (readonly && req->kind != BOOT_BLOCK_IN) return BOOT_UNSUPPORTED;
     if (next_token == ((1ull << 63) - 1)) return BOOT_NO_SPACE;
-    Queue *q = available(req->kind);
-    if (!q) return failed ? BOOT_BLOCK_ERROR : BOOT_BLOCK_BUSY;
-    if (req->kind == BOOT_BLOCK_OUT && !copy_from_user(vm, q->payload.cpu, (usize)req->buffer, req->size))
-        return BOOT_INVALID;
+    Queue *q;
+    Request *r = available(req->kind, &q);
+    if (!r) return failed ? BOOT_BLOCK_ERROR : BOOT_BLOCK_BUSY;
+    // At most depth - 1 CIDs are occupied, so SQ space is independent of CQ SQHD snapshots.
     Command cmd = {.op = CMD_FLUSH, .nsid = nsid};
     if (req->kind != BOOT_BLOCK_FLUSH) {
         u64 lba = req->offset / lba_size;
         u32 blocks = (skip + req->size + lba_size - 1) / lba_size;
+        u32 bytes = blocks * lba_size;
+        if (r->payload.size < bytes) {
+            dma_release(&r->payload, true);
+            if (!alloc(&r->payload, bytes, DMA_BIDIRECTIONAL)) {
+                dma_release(&r->payload, true);
+                return BOOT_NO_MEMORY;
+            }
+        }
+        if (bytes > 2 * PAGE && !r->prps.cpu && !alloc(&r->prps, PAGE, DMA_TO_DEVICE)) {
+            dma_release(&r->prps, true);
+            return BOOT_NO_MEMORY;
+        }
+        if (req->kind == BOOT_BLOCK_OUT && !copy_from_user(vm, r->payload.cpu, (usize)req->buffer, req->size))
+            return BOOT_INVALID;
         cmd.op = req->kind == BOOT_BLOCK_IN ? CMD_READ : CMD_WRITE;
         cmd.data[0] = (u32)lba;
         cmd.data[1] = (u32)(lba >> 32);
         cmd.data[2] = blocks - 1;
-        set_prps(q, &cmd, blocks * lba_size);
+        set_prps(r, &cmd, bytes);
     }
-    q->owner = vm;
-    q->token = ++next_token;
-    q->kind = req->kind;
-    q->len = req->size;
-    q->skip = skip;
-    send(q, &cmd);
-    return (i64)q->token;
+    r->owner = vm;
+    r->token = ++next_token;
+    r->kind = req->kind;
+    r->len = req->size;
+    r->skip = skip;
+    next_queue = q->id % queue_count;
+    send(q, r, &cmd);
+    return (i64)r->token;
 }
 
 i64 block_collect(const VmSpace *vm, const BootBlockCollect *req) {
@@ -346,29 +394,32 @@ i64 block_collect(const VmSpace *vm, const BootBlockCollect *req) {
     if (!req->token) return BOOT_INVALID;
     for (u32 i = 0; i < queue_count; i++) {
         Queue *q = &io[i];
-        if (q->owner != vm || q->token != req->token) continue;
-        if (req->buffer ? q->kind != BOOT_BLOCK_IN || req->size != q->len : req->size != 0)
-            return BOOT_INVALID;
-        i64 rc = receive(q, 0);
-        if (rc == BOOT_BLOCK_BUSY) return rc;
-        if (rc < 0) return fail("kernel: NVMe invalid or missing completion\n");
-        if (rc) {
-            serial_text("kernel: NVMe completed with status 0x");
-            console_hex((u64)rc, 4);
-            console_byte('\n');
-            retire(q);
-            return BOOT_BLOCK_ERROR;
+        for (u16 j = 0; j + 1 < q->depth; j++) {
+            Request *r = &q->req[j];
+            if (r->owner != vm || r->token != req->token) continue;
+            if (req->buffer ? r->kind != BOOT_BLOCK_IN || req->size != r->len : req->size != 0)
+                return BOOT_INVALID;
+            if (r->deadline && !receive(q)) return fail("kernel: NVMe invalid or missing completion\n");
+            if (r->deadline) return BOOT_BLOCK_BUSY;
+            if (r->status) {
+                serial_text("kernel: NVMe completed with status 0x");
+                console_hex(r->status, 4);
+                console_byte('\n');
+                retire(r);
+                return BOOT_BLOCK_ERROR;
+            }
+            bool copied = !req->buffer || copy_to_user(vm, (usize)req->buffer, r->payload.cpu + r->skip, req->size);
+            retire(r);
+            return copied ? (i64)r->len : BOOT_INVALID;
         }
-        bool copied = !req->buffer || copy_to_user(vm, (usize)req->buffer, q->payload.cpu + q->skip, req->size);
-        retire(q);
-        return copied ? (i64)q->len : BOOT_INVALID;
     }
     return BOOT_INVALID;
 }
 
 void block_detach(const VmSpace *vm) {
     for (u32 i = 0; i < queue_count; i++)
-        if (io[i].owner == vm) io[i].owner = 0;
+        for (u16 j = 0; j + 1 < io[i].depth; j++)
+            if (io[i].req[j].owner == vm) io[i].req[j].owner = 0;
     if (lease == vm) lease = 0;
 }
 
@@ -384,7 +435,7 @@ i64 block_read(const VmSpace *vm, usize offset, usize dst, usize len) {
         BootBlockCollect req = {.token = (u64)token, .buffer = (void *)(dst + done), .size = take};
         i64 rc;
         while ((rc = block_collect(vm, &req)) == BOOT_BLOCK_BUSY)
-            __asm__ volatile("sti; nop; cli" ::: "memory");
+            interrupt_poll_unlocked();
         if (rc < 0) return rc;
         done += take;
     }

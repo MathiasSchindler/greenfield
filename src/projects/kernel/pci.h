@@ -21,6 +21,13 @@ typedef struct PciBar { u64 base, size; } PciBar;
 
 typedef void PciVisit(const PciDevice *dev);
 enum { PCI_ECAM_SLOT = 3, PCI_MMIO_SLOT = 4 };
+
+#ifdef UEFI_AMDVI
+static inline u16 pci_requester(const PciDevice *dev) {
+    return (u16)((u16)dev->bus << 8 | (u16)dev->slot << 3 | dev->function);
+}
+bool uefi_claim_dma(const PciDevice *dev);
+#endif
 void pci_map_init(void);
 bool pci_ecam_init(const PciEcam *range);
 bool pci_q35_ecam_init(void);

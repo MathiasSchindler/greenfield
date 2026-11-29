@@ -17,6 +17,7 @@ const mac = Buffer.of(2, 0, 0, 0, 0, 1), empty = Buffer.alloc(0);
 const SYN = 2, ACK = 16, FIN = 1, RST = 4, PSH = 8;
 const fastStart = process.env.KERNEL_TCP_FAST_START === "1";
 const loadOnly = process.env.KERNEL_CHURN_LOAD === "1";
+const largePools = process.env.KERNEL_TCP_LARGE_POOLS === "1";
 assert(!loadOnly || !useEmu, "the 600 requests/s load gate requires QEMU");
 const now = () => performance.now(), round = ms => Math.round(ms * 100) / 100;
 const flows = new Map(), missing = "/network-churn-fixture-missing";
@@ -550,6 +551,37 @@ async function referenceAssets() {
     return expected;
 }
 
+async function checkLargePools() {
+    const probe = await open(), peers = [];
+    const first = (await readJson(probe)).metrics;
+    assert.equal(first.connection_capacity, 512);
+    assert.equal(first.buffer_capacity, 256);
+    for (let i = 0; i < 224; i += 4) {
+        await Promise.all(Array.from({ length: 4 }, async () => {
+            const f = await open();
+            f.holdAck = true;
+            empty404(await request(f, missing, true));
+            peers.push(f);
+        }));
+    }
+    const full = (await readJson(probe)).metrics;
+    assert.equal(full.buffers_used, peers.length + 1);
+    assert(peers.every(f => !f.reset));
+    for (let i = 0; i < peers.length; i += 4) {
+        for (const f of peers.slice(i, i + 4)) {
+            send(f, RST | ACK);
+            flows.delete(f.port);
+        }
+        await delay(1, undefined, { signal: deadline });
+    }
+    await waitGauges(probe, x => x.buffers_used === 1 && x.connection_slots <= 2, 5600);
+    await finish(probe);
+    const fresh = await open();
+    empty404(await request(fresh, missing, true));
+    await finish(fresh);
+    console.log("PASS: Docs served with 224 concurrent TCP payloads over direct Ethernet and reclaimed them");
+}
+
 async function checkChurn() {
     const teardownResults = [], rampResults = [];
     const probe = await open();
@@ -629,7 +661,8 @@ try {
         console.log(JSON.stringify({ experiment: "direct-ethernet-load", ...result }));
         assert.equal(result.served, result.offers, "new connections must complete without resets, timeouts or shedding");
         assert(result.probe.p99Ms <= 20, "healthy-client p99 exceeded 20 ms");
-    } else await checkChurn();
+    } else if (largePools) await checkLargePools();
+    else await checkChurn();
     guest.stdin.write(useEmu ? "exit\n" : "shutdown\n");
     const [exit, signal] = await exited;
     assert.equal(signal, null);

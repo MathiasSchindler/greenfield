@@ -6,12 +6,11 @@ const [seconds, qemu, ...original] = process.argv.slice(2);
 const duration = Number(seconds);
 assert(qemu && Number.isInteger(duration) && duration > 0 && duration <= 600);
 const prompt = "greenfield> ";
-const commands = [
-    "meminfo", "smpprobe fault", "smpprobe guard", "smpprobe", "bench_parallel --quick",
-    "bench_stream --quick", "meminfo", "shutdown",
-];
-
 for (const cpus of [1, 4]) {
+    const teardowns = cpus === 4 ? 16 : 0;
+    const commands = ["meminfo", "smpprobe fault", "smpprobe guard", "smpprobe",
+        ...Array(teardowns).fill("smpprobe teardown"), "bench_parallel --quick",
+        "bench_stream --quick", "meminfo", "shutdown"];
     const args = [...original];
     args[args.indexOf("-smp") + 1] = `${cpus},sockets=1,cores=${cpus},threads=1`;
     const child = spawn(qemu, args, { stdio: ["pipe", "pipe", "inherit"],
@@ -34,6 +33,7 @@ for (const cpus of [1, 4]) {
         assert.match(output, /smpprobe fault\nexit status 134/);
         assert.match(output, /smpprobe guard\nexit status 142/);
         assert.match(output, cpus === 1 ? /smpprobe: PASS single-CPU/ : /smpprobe: PASS pinned CPU/);
+        assert.equal((output.match(/^smpprobe: teardown workers running$/gm) ?? []).length, teardowns);
         assert.match(output, new RegExp(`# parallel .*requested_workers=${cpus}\\b`));
         assert.match(output, new RegExp(`# stream .*requested_workers=${cpus}\\b`));
         const workers = name => [...output.matchAll(new RegExp(`^${name},\\d+,${cpus},(\\d+),`, "gm"))]

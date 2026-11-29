@@ -359,6 +359,7 @@ static SysFrame *interrupt_locked(SysFrame *frame, Cpu *cpu, u32 vector) {
 #endif
     if (vector == QUANTUM_VECTOR || vector == THREAD_VECTOR) {
         lapic_eoi();
+        if (cpu->id) thread_network_poll(cpu);
         if (cpu->thread) return thread_preempt(cpu, frame);
         if (cpu->id) {
             if (vector == QUANTUM_VECTOR && cpu->current && cpu->current->query_worker)

@@ -81,7 +81,7 @@ static usize used_offset(usize size) {
 }
 
 static bool map_buffer(DmaBuffer *buffer, usize size, DmaDirection direction) {
-    return dma_alloc(buffer, size) && dma_map(buffer, direction);
+    return dma_alloc(buffer, size) && dma_map(buffer, &modern.dev, direction);
 }
 
 static bool map_queue(BlockQueue *q, u16 size) {
@@ -289,26 +289,17 @@ i64 block_read(const VmSpace *vm, usize offset, usize dst, usize size_bytes) {
     i64 ready = block_size();
     if (ready < 0) return ready;
     if (offset > capacity || size_bytes > capacity - offset) return BOOT_INVALID;
-    usize len = size_bytes;
-    while (len) {
-        usize skip = offset % SECTOR;
-        usize take = min_size(len, BOOT_BLOCK_MAX - skip);
-        usize physical = (skip + take + SECTOR - 1) & ~(usize)(SECTOR - 1);
-        BlockQueue *q = acquire_queue(BOOT_BLOCK_IN);
-        if (!q) return failed ? BOOT_BLOCK_ERROR : BOOT_BLOCK_BUSY;
-        issue(q, vm, 0, BOOT_BLOCK_IN, offset - skip, (u32)physical);
+    for (usize done = 0; done < size_bytes;) {
+        usize take = min_size(size_bytes - done, BOOT_BLOCK_MAX - (offset + done) % SECTOR);
+        BootBlockSubmit submit = {.offset = offset + done, .size = (u32)take, .kind = BOOT_BLOCK_IN};
+        i64 token = block_submit(vm, &submit);
+        if (token < 0) return token;
+        BootBlockCollect req = {.token = (u64)token, .buffer = (void *)(dst + done), .size = take};
         i64 rc;
-        while ((rc = completion(q)) == BOOT_BLOCK_BUSY) {
-            if (modern.common) __asm__ volatile("sti; nop; cli" ::: "memory");
-            else cpu_relax();
-        }
+        while ((rc = block_collect(vm, &req)) == BOOT_BLOCK_BUSY)
+            interrupt_poll_unlocked();
         if (rc < 0) return rc;
-        bool copied = copy_to_user(vm, dst, q->bounce.cpu + skip, take);
-        retire(q);
-        if (!copied) return BOOT_INVALID;
-        dst += take;
-        offset += take;
-        len -= take;
+        done += take;
     }
     return (i64)size_bytes;
 }

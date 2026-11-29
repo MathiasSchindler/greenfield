@@ -2,6 +2,10 @@
 #include "virtio_pci.h"
 #include "kernel.h"
 #include "port.h"
+#ifdef UEFI_AMDVI
+#include "amdvi.h"
+#include "vm.h"
+#endif
 
 enum {
     QUEUE = 256, MAX_PAIRS = 2, RX_BUFFERS = 16, TX_BUFFERS = 16,
@@ -40,10 +44,14 @@ typedef struct TxSlot {
     u64 deadline;
 } TxSlot;
 
-typedef struct Pair {
+typedef struct PairDma {
     Ring rx, tx;
-    VirtioQueue receive, transmit;
     u8 buffers[RX_BUFFERS][PACKET], send_buffers[TX_BUFFERS][PACKET];
+} PairDma;
+
+typedef struct Pair {
+    PairDma *dma;
+    VirtioQueue receive, transmit;
     TxSlot pending[TX_BUFFERS];
     const void *affinity_owner;
     u16 rx_seen, tx_seen, rx_added, tx_added;
@@ -52,16 +60,17 @@ typedef struct Pair {
 } Pair;
 
 static Pair pairs[MAX_PAIRS];
+static PairDma rings[MAX_PAIRS];
 static struct Control {
-    _Alignas(16) Desc desc[4];
+    _Alignas(4096) Desc desc[4];
     u16 avail[7];
     _Alignas(4) volatile u16 used_flags, used_index;
     volatile Used used[4];
     volatile u16 avail_event;
-    VirtioQueue queue;
     u8 request[4];
     volatile u8 response;
 } control;
+static VirtioQueue control_queue;
 
 static VirtioPci modern;
 static u64 config_interrupts, config_seen, retired_interrupts;
@@ -71,6 +80,10 @@ static u32 irq, generation;
 static int claimed_slot = -1;
 static bool active, blocked, link_status, link_up, event_idx;
 static bool completion_wait, completion_ready;
+#ifdef UEFI_AMDVI
+static bool mapped_rings, mapped_control;
+static u16 requester;
+#endif
 #ifdef NET_TX_FAULT_TEST
 static bool fault_seen, fault_stall;
 #endif
@@ -91,6 +104,13 @@ static void set_interrupt(Ring *r, u16 seen, bool armed) {
 
 bool virtio_net_msi(void) { return active && modern.common; }
 
+bool virtio_net_pinned(const void *owner, u32 cpu) {
+    if (!virtio_net_msi()) return false;
+    for (u16 i = 0; i < pair_count; i++)
+        if (pairs[i].affinity_owner == owner && pairs[i].affinity_cpu == cpu) return true;
+    return false;
+}
+
 i64 virtio_net_pin(const void *owner, u32 cpu, usize pair) {
     if (!virtio_net_msi()) return BOOT_UNSUPPORTED;
     if (pair >= pair_count) return BOOT_INVALID;
@@ -109,8 +129,8 @@ void virtio_net_arm(void) {
     if ((!irq && !virtio_net_msi()) || blocked) return;
     for (u16 i = 0; i < pair_count; i++) {
         Pair *p = &pairs[i];
-        set_interrupt(&p->rx, p->rx_seen, true);
-        set_interrupt(&p->tx, p->tx_seen, p->tx_wait || completion_wait);
+        set_interrupt(&p->dma->rx, p->rx_seen, true);
+        set_interrupt(&p->dma->tx, p->tx_seen, p->tx_wait || completion_wait);
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
@@ -120,8 +140,9 @@ void virtio_net_disarm(void) {
     if ((!irq && !virtio_net_msi()) || blocked) return;
     for (u16 i = 0; i < pair_count; i++) {
         Pair *p = &pairs[i];
-        set_interrupt(&p->rx, p->rx_seen, false);
-        set_interrupt(&p->tx, p->tx_seen, false);
+        if (p->affinity_owner && p->affinity_cpu) continue;
+        set_interrupt(&p->dma->rx, p->rx_seen, false);
+        set_interrupt(&p->dma->tx, p->tx_seen, false);
     }
 }
 
@@ -136,9 +157,9 @@ static bool modern_pair(Pair *p, u16 which) {
     u32 cpus = irq_cpu_count();
     u32 rx_cpu = (1u + 2u * which) % cpus, tx_cpu = (2u + 2u * which) % cpus;
     return virtio_queue_init(&modern, &p->receive, (u16)(2 * which), QUEUE, rx_cpu,
-                             (usize)p->rx.desc, (usize)&p->rx.avail_flags, (usize)&p->rx.used_flags) &&
+                             (usize)p->dma->rx.desc, (usize)&p->dma->rx.avail_flags, (usize)&p->dma->rx.used_flags) &&
            virtio_queue_init(&modern, &p->transmit, (u16)(2 * which + 1), QUEUE, tx_cpu,
-                             (usize)p->tx.desc, (usize)&p->tx.avail_flags, (usize)&p->tx.used_flags);
+                             (usize)p->dma->tx.desc, (usize)&p->dma->tx.avail_flags, (usize)&p->dma->tx.used_flags);
 }
 
 static bool enable_pairs(void) {
@@ -150,7 +171,7 @@ static bool enable_pairs(void) {
     control.desc[0] = (Desc){(u64)control.request, sizeof control.request, DESC_NEXT, 1};
     control.desc[1] = (Desc){(u64)&control.response, 1, DEVICE_WRITES, 0};
     __atomic_store_n(&control.avail[1], 1, __ATOMIC_RELEASE);
-    virtio_notify(&control.queue);
+    virtio_notify(&control_queue);
     u64 start = clock_ns();
     while (!__atomic_load_n(&control.used_index, __ATOMIC_ACQUIRE)) {
         if (clock_ns() - start >= TX_TIMEOUT_NS) return false;
@@ -181,12 +202,21 @@ static bool open_modern(void) {
     event_idx = (accepted & FEATURE_EVENT_IDX) != 0;
     link_status = (accepted & FEATURE_STATUS) != 0;
     header = MODERN_HEADER;
+#ifdef UEFI_AMDVI
+    _Static_assert(!(sizeof rings % PAGE) && !(sizeof control % PAGE), "VirtIO DMA uses dedicated pages");
+    mapped_rings = amdvi_map(requester, (u64)rings, sizeof rings / PAGE, DMA_BIDIRECTIONAL);
+    if (!mapped_rings) return false;
+    if (pair_count > 1) {
+        mapped_control = amdvi_map(requester, (u64)&control, sizeof control / PAGE, DMA_BIDIRECTIONAL);
+        if (!mapped_control) return false;
+    }
+#endif
     for (u16 i = 0; i < pair_count; i++) {
-        set_interrupt(&pairs[i].rx, 0, false);
-        set_interrupt(&pairs[i].tx, 0, false);
+        set_interrupt(&pairs[i].dma->rx, 0, false);
+        set_interrupt(&pairs[i].dma->tx, 0, false);
         if (!modern_pair(&pairs[i], i)) return false;
     }
-    if (pair_count > 1 && !virtio_queue_init(&modern, &control.queue, (u16)(2 * max_pairs), 4, 0,
+    if (pair_count > 1 && !virtio_queue_init(&modern, &control_queue, (u16)(2 * max_pairs), 4, 0,
                          (usize)control.desc, (usize)control.avail, (usize)&control.used_flags)) return false;
     if (!virtio_ready(&modern) || (pair_count > 1 && !enable_pairs())) return false;
     serial_text(pair_count > 1 ? "kernel: virtio-net modern PCI MMIO + MSI-X (2 queue pairs)\n" :
@@ -214,9 +244,9 @@ static bool open_legacy(void) {
     link_status = (features & FEATURE_STATUS) != 0;
     header = LEGACY_HEADER;
     out32(ports + DRIVER_FEATURES, features);
-    set_interrupt(&pairs[0].rx, 0, false);
-    set_interrupt(&pairs[0].tx, 0, false);
-    if (!(features & FEATURE_MAC) || !legacy_queue(&pairs[0].rx, 0) || !legacy_queue(&pairs[0].tx, 1))
+    set_interrupt(&pairs[0].dma->rx, 0, false);
+    set_interrupt(&pairs[0].dma->tx, 0, false);
+    if (!(features & FEATURE_MAC) || !legacy_queue(&pairs[0].dma->rx, 0) || !legacy_queue(&pairs[0].dma->tx, 1))
         return false;
     for (u16 i = 0; i < 6; i++) address[i] = in8((u16)(ports + CONFIG + i));
     out8(ports + STATUS, ACK | DRIVER | READY);
@@ -233,7 +263,13 @@ static u64 queue_interrupts(void) {
 static bool reset(void) {
     if (!modern.common && !ports) return true;
     if (modern.common) {
-        if (!virtio_reset(&modern)) return false;
+        bool stopped = virtio_reset(&modern);
+#ifdef UEFI_AMDVI
+        if (mapped_rings) amdvi_unmap(requester, (u64)rings, sizeof rings / PAGE);
+        if (mapped_control) amdvi_unmap(requester, (u64)&control, sizeof control / PAGE);
+        mapped_rings = mapped_control = false;
+#endif
+        if (!stopped) return false;
     } else {
         out8(ports + STATUS, 0);
         if (in8(ports + STATUS)) return false;
@@ -247,7 +283,9 @@ static bool reset(void) {
     event_idx = completion_wait = completion_ready = false;
     config_interrupts = config_seen = 0;
     zero(pairs, sizeof pairs);
+    zero(rings, sizeof rings);
     zero(&control, sizeof control);
+    zero(&control_queue, sizeof control_queue);
     return true;
 }
 
@@ -264,7 +302,12 @@ bool virtio_net_open(u8 *mac) {
         zero(&modern, sizeof modern);
         int mode = virtio_find(&modern, 1);
         if (mode == VIRTIO_ABSENT) return false;
+#ifdef UEFI_AMDVI
+        if (mode == VIRTIO_LEGACY) return false;
+        if (mode == VIRTIO_MODERN) requester = pci_requester(&modern.dev);
+#endif
         if (mode == VIRTIO_LEGACY && current_cpu()->id) return false;
+        for (u16 i = 0; i < MAX_PAIRS; i++) pairs[i].dma = &rings[i];
         if (mode == VIRTIO_INVALID || !(mode == VIRTIO_MODERN ? open_modern() : open_legacy())) {
             serial_text("kernel: virtio-net transport setup failed\n");
             blocked = !reset();
@@ -276,8 +319,8 @@ bool virtio_net_open(u8 *mac) {
         for (u16 i = 0; i < pair_count; i++) {
             Pair *p = &pairs[i];
             for (u16 j = 0; j < RX_BUFFERS; j++) {
-                p->rx.desc[j] = (Desc){(u64)p->buffers[j], (u32)(NET_FRAME_MAX + header), DEVICE_WRITES, 0};
-                p->rx.avail[j] = j;
+                p->dma->rx.desc[j] = (Desc){(u64)p->dma->buffers[j], (u32)(NET_FRAME_MAX + header), DEVICE_WRITES, 0};
+                p->dma->rx.avail[j] = j;
             }
             p->rx_added = RX_BUFFERS;
         }
@@ -288,7 +331,7 @@ bool virtio_net_open(u8 *mac) {
 }
 
 static void release_rx(Pair *p) {
-    p->rx.avail[p->rx_added++ % QUEUE] = (u16)p->rx.used[p->rx_seen++ % QUEUE].id;
+    p->dma->rx.avail[p->rx_added++ % QUEUE] = (u16)p->dma->rx.used[p->rx_seen++ % QUEUE].id;
 }
 
 i64 virtio_net_rx_peek(u8 **frame) {
@@ -297,14 +340,14 @@ i64 virtio_net_rx_peek(u8 **frame) {
         u16 which = (u16)((rx_selected + i) % pair_count);
         Pair *p = &pairs[which];
         for (usize n = 0; n < RX_BUFFERS; n++) {
-            u16 used = __atomic_load_n(&p->rx.used_index, __ATOMIC_ACQUIRE);
+            u16 used = __atomic_load_n(&p->dma->rx.used_index, __ATOMIC_ACQUIRE);
             if (p->rx_seen == used) break;
             if ((u16)(used - p->rx_seen) > RX_BUFFERS) return BOOT_INVALID;
-            Used item = p->rx.used[p->rx_seen % QUEUE];
+            Used item = p->dma->rx.used[p->rx_seen % QUEUE];
             if (item.id >= RX_BUFFERS) return BOOT_INVALID;
             usize len = item.len >= header && item.len <= (u32)(NET_FRAME_MAX + header) ? item.len - header : 0;
             if (len >= 14) {
-                *frame = p->buffers[item.id] + header;
+                *frame = p->dma->buffers[item.id] + header;
                 rx_selected = which;
                 return (i64)len;
             }
@@ -322,10 +365,10 @@ void virtio_net_rx_release(void) {
 static bool reap_tx(void) {
     for (u16 i = 0; i < pair_count; i++) {
         Pair *p = &pairs[i];
-        u16 used = __atomic_load_n(&p->tx.used_index, __ATOMIC_ACQUIRE);
+        u16 used = __atomic_load_n(&p->dma->tx.used_index, __ATOMIC_ACQUIRE);
         if ((u16)(used - p->tx_seen) > TX_BUFFERS) return false;
         while (p->tx_seen != used) {
-            u32 head = p->tx.used[p->tx_seen++ % QUEUE].id, id = head / TX_CHAIN;
+            u32 head = p->dma->tx.used[p->tx_seen++ % QUEUE].id, id = head / TX_CHAIN;
             if (id >= TX_BUFFERS || head % TX_CHAIN || !p->pending[id].busy) return false;
             if (p->pending[id].count) loans--;
             p->pending[id].busy = false;
@@ -359,12 +402,12 @@ i64 virtio_net_queue_loan(const u8 *frame, usize size, const NetDmaSpan *parts, 
     while (id < TX_BUFFERS && p->pending[id].busy) id++;
     p->tx_wait = id == TX_BUFFERS;
     if (p->tx_wait) { tx_full++; return BOOT_NO_SPACE; }
-    for (usize i = 0; i < size; i++) p->send_buffers[id][header + i] = frame[i];
+    for (usize i = 0; i < size; i++) p->dma->send_buffers[id][header + i] = frame[i];
     u32 head = id * TX_CHAIN;
-    p->tx.desc[head] = (Desc){(u64)p->send_buffers[id], (u32)(size + header),
+    p->dma->tx.desc[head] = (Desc){(u64)p->dma->send_buffers[id], (u32)(size + header),
                              count ? DESC_NEXT : 0, (u16)(head + 1)};
     for (u32 i = 0; i < count; i++) {
-        p->tx.desc[head + 1 + i] = (Desc){parts[i].addr, parts[i].len,
+        p->dma->tx.desc[head + 1 + i] = (Desc){parts[i].addr, parts[i].len,
                                           i + 1 < count ? DESC_NEXT : 0, (u16)(head + 2 + i)};
         p->pending[id].span[i] = parts[i];
         loan_bytes += parts[i].len;
@@ -379,7 +422,7 @@ i64 virtio_net_queue_loan(const u8 *frame, usize size, const NetDmaSpan *parts, 
     p->pending[id].busy = true;
     p->tx_depth++;
     tx_peak = max_size(tx_peak, ++tx_depth);
-    p->tx.avail[p->tx_added++ % QUEUE] = (u16)head;
+    p->dma->tx.avail[p->tx_added++ % QUEUE] = (u16)head;
     return (i64)size;
 }
 
@@ -418,8 +461,15 @@ bool virtio_net_service(u64 now) {
 
 void virtio_net_end(const void *owner) {
     if (!active || blocked) return;
-    for (u16 i = 0; i < pair_count; i++)
-        if (pairs[i].affinity_owner == owner) pairs[i].affinity_owner = 0;
+    for (u16 i = 0; i < pair_count; i++) {
+        Pair *p = &pairs[i];
+        if (p->affinity_owner != owner) continue;
+        if (p->affinity_cpu && !virtio_queue_affinity(&modern, &p->receive, &p->transmit, 0)) {
+            reset_tx();
+            return;
+        }
+        p->affinity_owner = 0;
+    }
     if (!reap_tx()) { reset_tx(); return; }
     if (loans) for (u16 p = 0; p < pair_count; p++) {
         for (usize i = 0; i < TX_BUFFERS; i++)
@@ -472,7 +522,7 @@ static bool publish(Ring *r, u16 next) {
 void virtio_net_kick(void) {
     for (u16 i = 0; i < pair_count; i++) {
         Pair *p = &pairs[i];
-        if (publish(&p->rx, p->rx_added)) {
+        if (publish(&p->dma->rx, p->rx_added)) {
             if (modern.common) virtio_notify(&p->receive);
             else out16(ports + QUEUE_KICK, 0);
             rx_kicks++;
@@ -480,7 +530,7 @@ void virtio_net_kick(void) {
 #ifdef NET_TX_FAULT_TEST
         if (fault_stall) continue;
 #endif
-        if (publish(&p->tx, p->tx_added)) {
+        if (publish(&p->dma->tx, p->tx_added)) {
             if (modern.common) virtio_notify(&p->transmit);
             else out16(ports + QUEUE_KICK, 1);
             tx_kicks++;
@@ -529,7 +579,7 @@ bool virtio_net_ready(void) { return !active || blocked || virtio_net_rx_ready()
 bool virtio_net_rx_ready(void) {
     if (!active || blocked) return false;
     for (u16 i = 0; i < pair_count; i++)
-        if (pairs[i].rx_seen != load_acquire(&pairs[i].rx.used_index)) return true;
+        if (pairs[i].rx_seen != load_acquire(&pairs[i].dma->rx.used_index)) return true;
     return false;
 }
 
@@ -539,7 +589,7 @@ bool virtio_net_tx_ready(void) {
     for (u16 i = 0; i < pair_count; i++) {
         Pair *p = &pairs[i];
         if ((p->tx_wait && p->tx_depth < TX_BUFFERS) ||
-            ((p->tx_wait || completion_wait) && p->tx_seen != load_acquire(&p->tx.used_index))) return true;
+            ((p->tx_wait || completion_wait) && p->tx_seen != load_acquire(&p->dma->tx.used_index))) return true;
     }
     return false;
 }

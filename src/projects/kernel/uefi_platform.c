@@ -205,9 +205,7 @@ static u64 amd_dma_base(const AmdIommu *unit) {
 }
 
 #ifdef UEFI_AMDVI
-static u16 pci_requester(const PciDevice *dev) {
-    return (u16)((u16)dev->bus << 8 | (u16)dev->slot << 3 | dev->function);
-}
+static u8 amd_dma_policy;
 
 static bool quiesce_requester(const PciDevice *dev) {
     u64 caps;
@@ -235,6 +233,13 @@ static bool quiesce_requester(const PciDevice *dev) {
         cpu_relax();
     } while (clock_ns() - start < 100000000);
     return false;
+}
+
+bool uefi_claim_dma(const PciDevice *dev) {
+    u8 policy;
+    u16 requester = pci_requester(dev);
+    return acpi_dma_scope(uefi_devices, requester, &policy) && policy == amd_dma_policy &&
+           quiesce_requester(dev) && amdvi_claim_dynamic(requester);
 }
 
 static const char *check_amd_dma_units(void) {
@@ -283,6 +288,7 @@ static const char *check_amd_dma_units(void) {
         if (!quiesce_requester(pci[i])) return "could not quiesce AMD-Vi requester";
     failure = amdvi_start(mmio, flags, domain, count);
     if (failure) return failure;
+    amd_dma_policy = flags;
     serial_text(rtl8168_pci->config ? "kernel: AMD-Vi isolates RTL8168H and xHCI; unclaimed DMA denied\n" :
                                     "kernel: AMD-Vi isolates xHCI; unclaimed DMA denied\n");
     return 0;

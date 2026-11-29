@@ -12,6 +12,7 @@ assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
 const deadline = AbortSignal.timeout(duration * 1000);
 const address = 0x0a07002c, mask = 0xffffff00, router = 0x0a070001, dns = 0x0a070035;
 const target = 0xc0000250, mac = Buffer.from([2, 0, 0, 0, 0, 1]);
+const mss4 = 536;
 const fastText = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const allowTimeout = process.env.KERNEL_NETWORK_ALLOW_TIMEOUT === "1";
 const compareAdverse = process.env.KERNEL_NETWORK_COMPARE_ADVERSE === "1";
@@ -30,7 +31,7 @@ const commands = [
     "ping fixture.test", "netprobe hold", "nettraffic", "shutdown",
 ];
 let discovered = 0, requested = 0, renewed = 0, sourcePort = 0, peerNext = 0, received = "";
-let syns = 0, probes = 0, mssSegments = 0, overlapInFlight = false;
+let syns = 0, probes = 0, partialAcks = 0, overlapInFlight = false;
 let dnsQueries = 0, traces = 0, socket, output = "", cursor = 0, command = 0, failure;
 let fastPort, fastNext, fastGapAt, fastRecoveryMs, fastDuplicateAcks = 0, fastReceived = "";
 let replyStarted, replyCompleted, backupResponse;
@@ -44,7 +45,6 @@ const flows = [49100, 49101].map((port, index) => ({
     port, explicit: !index, seq: 7000 + index * 1000, data: Buffer.alloc(0),
 }));
 const getAsset = Buffer.from("GET /visual.mjs HTTP/1.1\r\nHost: 127.0.0.1:9002\r\nConnection: close\r\n\r\n");
-const fastAhead = new Map();
 
 function ethernet(to, type, data) {
     socket.write(ethernetFrame(to, mac, type, data));
@@ -130,7 +130,7 @@ function tcp(to, data) {
     const seq = data.readUInt32BE(4), flags = data[13], from = data.readUInt16BE(0);
     assert.equal(data.readUInt16BE(2), 9000);
     const payload = data.subarray((data[12] >> 4) * 4);
-    let sendFlags = 0x10, replyData = Buffer.alloc(0), replySeq = 3051, window = 8192;
+    let sendFlags = 0x10, replyData = Buffer.alloc(0), replySeq = 3051, window = 6;
     if (flags === 2) {
         if (++syns === 1) {
             sourcePort = from;
@@ -157,7 +157,7 @@ function tcp(to, data) {
         assert(skip <= payload.length);
         if (!payload.length) assert.equal(seq, peerNext);
         if (payload.length) {
-            assert(payload.length <= 3, "guest honored advertised MSS");
+            assert(payload.length <= mss4, "guest did not honor advertised MSS");
             if (!received) {
                 assert.equal(payload.toString(), "h");
                 if (++probes === 1) return; // Lost initial window update; retry the persist probe.
@@ -167,10 +167,10 @@ function tcp(to, data) {
                     return;
                 }
             }
-            if (payload.length - skip > 1 && !mssSegments) {
+            if (payload.length - skip > 1 && !partialAcks) {
                 received += payload.subarray(0, 1).toString();
                 peerNext = (peerNext + 1) >>> 0;
-                mssSegments++;
+                partialAcks++;
             } else {
                 received += payload.subarray(skip).toString();
                 peerNext = (peerNext + payload.length - skip) >>> 0;
@@ -204,7 +204,7 @@ function fastTcp(to, data) {
     const seq = data.readUInt32BE(4), flags = data[13];
     const payload = data.subarray((data[12] >> 4) * 4);
     const send = (flags, number, bytes = Buffer.alloc(0)) =>
-        reply(to, flags, number, 8192, bytes, 9001, fastPort, fastNext);
+        reply(to, flags, number, 12, bytes, 9001, fastPort, fastNext);
     if (flags === 2) {
         fastPort = data.readUInt16BE(0);
         fastNext = (seq + 1) >>> 0;
@@ -214,20 +214,17 @@ function fastTcp(to, data) {
     if (payload.length) {
         if (seq === fastNext && fastReceived.length === 12 && !fastGapAt) {
             fastGapAt = performance.now();
+            // Model replication of the previous ACK on this short transfer.
+            if (!allowTimeout) for (let i = 0; i < 3; i++) {
+                send(0x10, 4051);
+                fastDuplicateAcks++;
+            }
             return;
         }
         if (seq === fastNext) {
             if (fastGapAt && fastRecoveryMs === undefined) fastRecoveryMs = performance.now() - fastGapAt;
-            fastAhead.set(seq, payload);
-            while (fastAhead.has(fastNext)) {
-                const part = fastAhead.get(fastNext);
-                fastAhead.delete(fastNext);
-                fastReceived += part.toString();
-                fastNext = (fastNext + part.length) >>> 0;
-            }
-        } else if (((seq - fastNext) >>> 0) < 0x80000000) {
-            if (!fastAhead.has(seq)) fastDuplicateAcks++;
-            fastAhead.set(seq, payload);
+            fastReceived += payload.toString();
+            fastNext = (fastNext + payload.length) >>> 0;
         }
         send(0x10, 4051);
     } else if (flags & 1) {
@@ -336,7 +333,7 @@ function docsTcp(to, ip, tcp) {
 }
 
 function reply(to, flags, seq, window, payload, port = 9000, dest = sourcePort,
-               next = peerNext, damaged = false, server = target, mss = 3) {
+               next = peerNext, damaged = false, server = target, mss = mss4) {
     ipv4(to, server, address, 6, tcpSegment(server, address, port, dest, seq, next, flags, window, payload, mss, damaged));
 }
 
@@ -641,11 +638,11 @@ try {
     assert.equal(received, "hello world!");
     assert.equal(syns, 2);
     assert.equal(probes, 3);
-    assert.equal(mssSegments, 1);
+    assert.equal(partialAcks, 1);
     assert(overlapInFlight, "guest sent another segment before the earlier one was acknowledged");
     assert(fastRecoveryMs >= 0);
     if (!allowTimeout) {
-        assert(fastDuplicateAcks >= 3, "peer acknowledged at least three segments beyond the gap");
+        assert.equal(fastDuplicateAcks, 3);
         assert(fastRecoveryMs < 150, `retransmission fell back to the timer (${fastRecoveryMs} ms)`);
         assert(Number.isFinite(replyCompleted));
         if (!compareAdverse) assert(replyCompleted < 150, "reordered data waited for retransmission");

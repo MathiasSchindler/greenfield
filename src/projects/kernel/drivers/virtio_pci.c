@@ -15,15 +15,18 @@ static bool ensure_bar(VirtioPci *vp, u8 bir) {
 
 int virtio_find(VirtioPci *vp, u16 type) {
 #ifdef UEFI_AMDVI
-    // VirtIO does not have an AMD-Vi domain in this profile.
-    (void)vp;
-    (void)type;
-    return VIRTIO_ABSENT;
+    if (type != 1) return VIRTIO_ABSENT;
 #endif
     u16 legacy = (u16)(0x0fffu + type);
     u32 found = pci_find(0x1af4, legacy, (u16)(0x1040u + type), &vp->dev);
     if (!found) return VIRTIO_ABSENT;
     if (found != 1) return VIRTIO_INVALID;
+#ifdef UEFI_AMDVI
+    if (!uefi_claim_dma(&vp->dev)) {
+        serial_text("kernel: virtio-net has no verified AMD-Vi domain\n");
+        return VIRTIO_INVALID;
+    }
+#endif
     u64 caps;
     if (!pci_capabilities(&vp->dev, &caps)) return VIRTIO_INVALID;
     bool attempted = false;
@@ -111,8 +114,18 @@ u16 virtio_queue_max(const VirtioPci *vp, u16 index) {
     return read16(vp, QUEUE_SIZE);
 }
 
-static void complete(void *context) {
+static void complete_local(void *context) {
     __atomic_add_fetch((u64 *)context, 1, __ATOMIC_RELAXED);
+}
+
+static void complete_pinned(void *context) {
+    complete_local(context);
+    Cpu *cpu = current_cpu();
+    if (cpu->id && cpu->current) thread_kick(cpu->id);
+}
+
+static void complete(void *context) {
+    complete_local(context);
     irq_notify_boot_cpu();
 }
 
@@ -120,7 +133,8 @@ static bool vector(VirtioPci *vp, usize reg, u32 cpu, u64 *count) {
     u16 index = vp->allocated;
     if (index >= vp->msix.count || index == VIRTIO_MAX_ROUTES) return false;
     IrqRoute *route = &vp->route[index];
-    if (!irq_allocate(cpu, complete, count, route) && (!cpu || !irq_allocate(0, complete, count, route)))
+    if (!irq_allocate_msi(cpu, complete, count, route) &&
+        (!cpu || !irq_allocate_msi(0, complete, count, route)))
         return false;
     vp->allocated++;
     if (!pci_msix_route(&vp->msix, index, route)) return false;
@@ -151,8 +165,8 @@ bool virtio_config_irq(VirtioPci *vp, u64 *count) { return vector(vp, CONFIG_VEC
 bool virtio_queue_affinity(VirtioPci *vp, VirtioQueue *rx, VirtioQueue *tx, u32 cpu) {
     if (rx->vector_index >= vp->allocated || tx->vector_index >= vp->allocated) return false;
     IrqRoute new_rx = {0}, new_tx = {0};
-    if (!irq_allocate(cpu, complete, &rx->interrupts, &new_rx)) return false;
-    if (!irq_allocate(cpu, complete, &tx->interrupts, &new_tx)) {
+    if (!irq_allocate(cpu, complete_pinned, &rx->interrupts, &new_rx)) return false;
+    if (!irq_allocate(cpu, complete_pinned, &tx->interrupts, &new_tx)) {
         irq_release(&new_rx);
         return false;
     }

@@ -556,11 +556,17 @@ void vm_activate(const VmSpace *s) { switch_root(s->root); }
 void vm_switch_space(Cpu *cpu, VmSpace *space) {
     VmSpace *old = cpu->active_vm;
     if (old == space) return;
-    switch_root(space ? space->root : kernel_root);
     u32 bit = 1u << cpu->id;
-    if (old) old->active_cpus &= ~bit;
-    if (space) space->active_cpus |= bit;
+    if (space) __atomic_fetch_or(&space->active_cpus, bit, __ATOMIC_SEQ_CST);
+    switch_root(space ? space->root : kernel_root);
+    if (old) __atomic_fetch_and(&old->active_cpus, ~bit, __ATOMIC_SEQ_CST);
     cpu->active_vm = space;
+}
+
+static void shootdown_space(const VmSpace *space) {
+    /* Publish PTE changes before sampling CPUs that may have loaded this root. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    tlb_shootdown(__atomic_load_n(&space->active_cpus, __ATOMIC_ACQUIRE));
 }
 
 void *vm_alloc_args(VmSpace *s) {
@@ -626,11 +632,11 @@ exhausted:
     return BOOT_NO_MEMORY;
 }
 
-static void destroy_tables(VmSpace *s, usize first, usize end, bool owned) {
-    if (!s->pdpt) return;
+static void destroy_tables(u64 *pdpt, usize first, usize end, bool owned) {
+    if (!pdpt) return;
     for (usize i = first >> 30; i < end >> 30; i++) {
-        if (!(s->pdpt[i] & PTE_PRESENT)) continue;
-        u64 *pd = mapped_page(s->pdpt[i] & PTE_ADDR);
+        if (!(pdpt[i] & PTE_PRESENT)) continue;
+        u64 *pd = mapped_page(pdpt[i] & PTE_ADDR);
         for (usize j = 0; j < 512; j++) {
             if (!(pd[j] & PTE_PRESENT)) continue;
             if (pd[j] & PDE_LARGE) {
@@ -644,17 +650,24 @@ static void destroy_tables(VmSpace *s, usize first, usize end, bool owned) {
             page_free(pt);
         }
         page_free(pd);
-        s->pdpt[i] = 0;
+        pdpt[i] = 0;
     }
 }
 
 void vm_destroy(VmSpace *s) {
-    if (s->active_cpus) panic("destroyed active address space");
+    if (__atomic_load_n(&s->active_cpus, __ATOMIC_ACQUIRE)) panic("destroyed active address space");
     if (s->pt) for (usize i = 0; i < (USER_STACK_TOP - USER_IMAGE) / PAGE; i++)
         if (s->pt[i] & PTE_PRESENT) page_free(mapped_page(s->pt[i] & PTE_ADDR));
-    destroy_tables(s, BOOT_QUERY_SNAPSHOT, BOOT_QUERY_SNAPSHOT + USER_HEAP_LIMIT - USER_HEAP, false);
-    destroy_tables(s, USER_HEAP, USER_HEAP_LIMIT, true);
-    destroy_tables(s, USER_THREAD_BASE, USER_THREAD_BASE + (1ull << 30), true);
+    destroy_tables(s->pdpt, BOOT_QUERY_SNAPSHOT, BOOT_QUERY_SNAPSHOT + PHYS_LIMIT, false);
+    destroy_tables(s->pdpt, USER_THREAD_BASE, USER_THREAD_BASE + (1ull << 30), true);
+    if (s->root) for (usize i = USER_HEAP >> 39; i < USER_HEAP_LIMIT >> 39; i++) {
+        if (!s->root[i]) continue;
+        u64 *pdpt = mapped_page(s->root[i] & PTE_ADDR);
+        destroy_tables(pdpt, 0, 1ull << 39, true);
+        page_free(pdpt);
+    }
+    for (usize i = 0; i < sizeof s->regions / sizeof *s->regions; i++)
+        if (s->regions[i]) page_free((u64 *)s->regions[i]);
     if (s->args) page_free(s->args);
     if (s->pt) page_free(s->pt);
     if (s->pd) page_free(s->pd);
@@ -665,19 +678,32 @@ void vm_destroy(VmSpace *s) {
     __asm__ volatile("rep stosb" : "+D"(dst), "+c"(n) : "a"(0u) : "memory");
 }
 
+static u64 *walk_user(const VmSpace *s, usize addr, u32 *level) {
+    u64 *table = s->root;
+    for (*level = 39; ; *level -= 9) {
+        u64 *entry = &table[(addr >> *level) & 511];
+        u64 pte = *entry;
+        if (!(pte & PTE_PRESENT)) return 0;
+        if (*level == 12 || (*level == 21 && (pte & PDE_LARGE))) return entry;
+        table = mapped_page(pte & PTE_ADDR);
+    }
+}
+
 static u64 *user_pte(const VmSpace *s, usize addr) {
-    u64 pdpe = s->pdpt[addr >> 30];
-    if (!(pdpe & PTE_PRESENT)) return 0;
-    u64 *entry = &mapped_page(pdpe & PTE_ADDR)[addr / LARGE_PAGE % 512];
-    u64 pde = *entry;
-    if (!(pde & PTE_PRESENT)) return 0;
-    if (pde & PDE_LARGE) return entry;
-    return mapped_page(pde & PTE_ADDR) + (addr / PAGE % 512);
+    u32 level;
+    return walk_user(s, addr, &level);
 }
 
 static u64 *user_pde(VmSpace *s, usize addr, bool create) {
     u64 branch = PTE_PRESENT | PTE_USER | PTE_WRITE;
-    u64 *pdpe = &s->pdpt[addr >> 30];
+    u64 *pml4e = &s->root[addr >> 39];
+    if (!*pml4e) {
+        if (!create) return 0;
+        u64 *pdpt = page_try_alloc();
+        if (!pdpt) return 0;
+        *pml4e = physical(pdpt) | branch;
+    }
+    u64 *pdpe = &mapped_page(*pml4e & PTE_ADDR)[(addr >> 30) & 511];
     if (!*pdpe) {
         if (!create) return 0;
         u64 *pd = page_try_alloc();
@@ -727,11 +753,11 @@ static void protect_range(VmSpace *s, Region r, bool write) {
         else __atomic_fetch_and(pte, ~PTE_WRITE, __ATOMIC_RELAXED);
         addr += huge ? LARGE_PAGE : PAGE;
     }
-    tlb_shootdown(s->active_cpus);
+    shootdown_space(s);
 }
 
 bool vm_seal(VmSpace *s, usize start, usize size) {
-    if (s->sealed.size || !size || start % VM_GRANULE || size % VM_GRANULE ||
+    if (s->sealed.size || !size || size > PHYS_LIMIT || start % VM_GRANULE || size % VM_GRANULE ||
         start < USER_HEAP || start >= USER_HEAP_LIMIT || size > USER_HEAP_LIMIT - start ||
         !user_range(s, start, size, true) || !split_boundaries(s, start, start + size)) return false;
     s->sealed = (Region){start, size};
@@ -762,7 +788,8 @@ usize user_physical(const VmSpace *s, usize addr) {
 bool user_range(const VmSpace *s, usize start, usize len, bool write) {
     if (!len) return true;
     if (!((start >= USER_IMAGE && start < USER_ARGS + PAGE && len <= USER_ARGS + PAGE - start) ||
-          (start >= USER_HEAP && start < USER_THREAD_END && len <= USER_THREAD_END - start)))
+          (start >= USER_HEAP && start < USER_HEAP_LIMIT && len <= USER_HEAP_LIMIT - start) ||
+          (start >= USER_THREAD_BASE && start < USER_THREAD_END && len <= USER_THREAD_END - start)))
         return false;
     u64 expect = PTE_PRESENT | PTE_USER | (write ? PTE_WRITE : 0);
     for (usize addr = start & ~(usize)(PAGE - 1); addr < start + len;) {
@@ -821,99 +848,99 @@ void user_copy_check(void) {
     }
 }
 
+static Region *region_at(const VmSpace *s, usize index) {
+    return &s->regions[index / REGIONS_PER_PAGE][index % REGIONS_PER_PAGE];
+}
+
+/* Lock order: BKL (if held), reservation lock, allocator locks. The reservation
+   lock never spans a shootdown or a wait for a CPU to leave the address space. */
+static i64 reserve_locked(VmSpace *s, usize size) {
+    if (s->region_count == VM_REGIONS) return BOOT_NO_SPACE;
+    usize index = 0, addr = USER_HEAP;
+    for (; index < s->region_count; index++) {
+        const Region *r = region_at(s, index);
+        if (size <= r->start - addr) break;
+        addr = r->start + r->size;
+    }
+    if (size > USER_HEAP_LIMIT - addr) return BOOT_NO_SPACE;
+    Region **page = &s->regions[s->region_count / REGIONS_PER_PAGE];
+    if (!*page && !(*page = (Region *)page_try_alloc())) return BOOT_NO_MEMORY;
+    for (usize i = s->region_count; i > index; i--) *region_at(s, i) = *region_at(s, i - 1);
+    *region_at(s, index) = (Region){addr, size};
+    s->region_count++;
+    __atomic_fetch_add(&s->reserved_size, size, __ATOMIC_RELAXED);
+    return (i64)addr;
+}
+
 i64 vm_reserve_range(VmSpace *s, usize size) {
     if (!size || size % VM_GRANULE || size > USER_HEAP_LIMIT - USER_HEAP)
         return BOOT_INVALID;
-    Region *slot = 0;
-    for (usize i = 0; i < VM_REGIONS; i++)
-        if (!s->region[i].size) { slot = &s->region[i]; break; }
-    if (!slot) return BOOT_NO_SPACE;
-    for (usize addr = USER_HEAP; size <= USER_HEAP_LIMIT - addr;) {
-        bool clear = true;
-        for (usize i = 0; i < VM_REGIONS; i++) {
-            const Region *r = &s->region[i];
-            if (!r->size || addr >= r->start + r->size || r->start >= addr + size) continue;
-            addr = r->start + r->size;
-            clear = false;
-            break;
+    acquire(&s->reservation_lock);
+    i64 result = reserve_locked(s, size);
+    release(&s->reservation_lock);
+    return result;
+}
+
+static usize region_index(const VmSpace *s, usize start) {
+    usize lo = 0, hi = s->region_count;
+    while (lo < hi) {
+        usize mid = (lo + hi) / 2;
+        const Region *r = region_at(s, mid);
+        if (r->start + r->size <= start) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static bool clear_mappings(u64 *table, u32 level, usize start, usize end, bool *changed) {
+    usize span = (usize)1 << level;
+    for (usize addr = start; addr < end;) {
+        usize stop = min_size(end, (addr | (span - 1)) + 1);
+        u64 *entry = &table[(addr >> level) & 511];
+        u64 pte = *entry;
+        if ((pte & PTE_PRESENT) &&
+            (level == 12 || (level == 21 && (pte & PDE_LARGE)) ||
+             clear_mappings(mapped_page(pte & PTE_ADDR), level - 9, addr, stop, changed))) {
+            __atomic_fetch_and(entry, ~PTE_PRESENT, __ATOMIC_RELAXED);
+            *changed = true;
         }
-        if (clear) {
-            *slot = (Region){addr, size};
-            return (i64)addr;
+        addr = stop;
+    }
+    for (usize i = 0; i < 512; i++) if (table[i] & PTE_PRESENT) return false;
+    return true;
+}
+
+static void reclaim_mappings(VmSpace *s, u64 *table, u32 level, usize start, usize end) {
+    usize span = (usize)1 << level;
+    for (usize addr = start; addr < end;) {
+        usize stop = min_size(end, (addr | (span - 1)) + 1);
+        u64 *entry = &table[(addr >> level) & 511];
+        u64 pte = *entry;
+        addr = stop;
+        if (!pte) continue;
+        u64 *page = mapped_page(pte & PTE_ADDR);
+        bool huge = level == 21 && (pte & PDE_LARGE);
+        if (level != 12 && !huge) {
+            usize first = max_size(start, (stop - 1) & ~(span - 1));
+            reclaim_mappings(s, page, level - 9, first, stop);
+        }
+        if (pte & PTE_PRESENT) continue;
+        *entry = 0;
+        if (huge) { free_huge(page); s->user_pages -= HUGE_PAGES; }
+        else {
+            page_free(page);
+            if (level == 12) s->user_pages--;
         }
     }
-    return BOOT_NO_SPACE;
 }
 
 static void vm_unmap_range(VmSpace *s, usize start, usize end) {
     bool changed = false;
-    /* Keep detached physical addresses in non-present entries until the acknowledgement. */
-    for (usize addr = start & ~(usize)(LARGE_PAGE - 1); addr < end; addr += LARGE_PAGE) {
-        if (!(s->pdpt[addr >> 30] & PTE_PRESENT)) {
-            addr = (addr | ((1ull << 30) - 1)) + 1 - LARGE_PAGE;
-            continue;
-        }
-        u64 *pde = user_pde(s, addr, false);
-        if (!(*pde & PTE_PRESENT)) continue;
-        if (*pde & PDE_LARGE) {
-            __atomic_fetch_and(pde, ~PTE_PRESENT, __ATOMIC_RELAXED);
-            changed = true;
-            continue;
-        }
-        u64 *pt = mapped_page(*pde & PTE_ADDR);
-        for (usize p = max_size(addr, start); p < min_size(addr + LARGE_PAGE, end); p += PAGE) {
-            u64 *pte = &pt[(p - addr) / PAGE];
-            if (*pte & PTE_PRESENT) {
-                __atomic_fetch_and(pte, ~PTE_PRESENT, __ATOMIC_RELAXED);
-                changed = true;
-            }
-        }
-        usize i = 0;
-        while (i < 512 && !(pt[i] & PTE_PRESENT)) i++;
-        if (i == 512) { __atomic_fetch_and(pde, ~PTE_PRESENT, __ATOMIC_RELAXED); changed = true; }
-    }
-    for (usize p = start >> 30; p <= (end - 1) >> 30; p++) {
-        if (!s->pdpt[p]) continue;
-        u64 *pd = mapped_page(s->pdpt[p] & PTE_ADDR);
-        usize i = 0;
-        while (i < 512 && !(pd[i] & PTE_PRESENT)) i++;
-        if (i != 512) continue;
-        __atomic_fetch_and(&s->pdpt[p], ~PTE_PRESENT, __ATOMIC_RELAXED);
-        changed = true;
-    }
+    /* Keep the detached physical addresses until all affected CPUs acknowledge. */
+    clear_mappings(s->root, 39, start, end, &changed);
     if (!changed) return;
-    tlb_shootdown(s->active_cpus);
-    for (usize addr = start & ~(usize)(LARGE_PAGE - 1); addr < end; addr += LARGE_PAGE) {
-        u64 *pde = user_pde(s, addr, false);
-        if (!pde) {
-            addr = (addr | ((1ull << 30) - 1)) + 1 - LARGE_PAGE;
-            continue;
-        }
-        if (!*pde) continue;
-        u64 *page = mapped_page(*pde & PTE_ADDR);
-        if (*pde & PDE_LARGE) {
-            *pde = 0;
-            free_huge(page);
-            s->user_pages -= HUGE_PAGES;
-            continue;
-        }
-        for (usize p = max_size(addr, start); p < min_size(addr + LARGE_PAGE, end); p += PAGE) {
-            u64 *pte = &page[(p - addr) / PAGE];
-            if (!*pte) continue;
-            u64 phys = *pte & PTE_ADDR;
-            *pte = 0;
-            page_free(mapped_page(phys));
-            s->user_pages--;
-        }
-        if (!(*pde & PTE_PRESENT)) { *pde = 0; page_free(page); }
-    }
-    for (usize i = start >> 30; i <= (end - 1) >> 30; i++) {
-        u64 entry = s->pdpt[i];
-        if (entry && !(entry & PTE_PRESENT)) {
-            s->pdpt[i] = 0;
-            page_free(mapped_page(entry & PTE_ADDR));
-        }
-    }
+    shootdown_space(s);
+    reclaim_mappings(s, s->root, 39, start, end);
 }
 
 static bool commit_range(VmSpace *s, usize start, usize end, bool huge) {
@@ -948,7 +975,7 @@ fail:
 usize vm_thread_stack(VmSpace *s, u32 slot) {
     if (slot >= USER_THREAD_SLOTS) return 0;
     usize top = USER_THREAD_BASE + ((usize)slot + 1) * USER_THREAD_STRIDE;
-    return commit_range(s, top - USER_THREAD_STACK, top, false) ? top : 0;
+    return commit_range(s, top - USER_THREAD_STACK, top, true) ? top : 0;
 }
 
 i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
@@ -958,32 +985,39 @@ i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
     usize end = start + size;
     if (s->sealed.size && start < s->sealed.start + s->sealed.size && end > s->sealed.start)
         return BOOT_NO_SPACE;
-    Region *r = 0;
-    for (usize i = 0; i < VM_REGIONS; i++) {
-        Region *candidate = &s->region[i];
-        if (candidate->size && start >= candidate->start && end <= candidate->start + candidate->size) {
-            r = candidate;
-            break;
-        }
-    }
-    if (!r) return BOOT_INVALID;
+    acquire(&s->reservation_lock);
+    usize index = region_index(s, start);
+    Region r = index == s->region_count ? (Region){0} : *region_at(s, index);
+    release(&s->reservation_lock);
+    if (start < r.start || end > r.start + r.size) return BOOT_INVALID;
     if (op != BOOT_VM_COMMIT) {
-        if (op == BOOT_VM_RELEASE && (start != r->start || size != r->size)) return BOOT_INVALID;
-        if (may_net) for (usize addr = start; addr < end; addr += PAGE) {
-            const u64 *pte = user_pte(s, addr);
-            if (pte && (*pte & PTE_PRESENT) && net_page_busy(user_physical(s, addr)))
-                return BOOT_NO_SPACE;
+        if (op == BOOT_VM_RELEASE && (start != r.start || size != r.size)) return BOOT_INVALID;
+        if (may_net) for (usize addr = start; addr < end;) {
+            u32 level;
+            const u64 *pte = walk_user(s, addr, &level);
+            if (pte && net_page_busy(user_physical(s, addr))) return BOOT_NO_SPACE;
+            addr = pte ? addr + PAGE : (addr | (((usize)1 << level) - 1)) + 1;
         }
         if (!split_boundaries(s, start, end)) return BOOT_NO_SPACE;
-        if (op == BOOT_VM_RELEASE) r->size = 0;
         vm_unmap_range(s, start, end);
+        if (op == BOOT_VM_RELEASE) {
+            acquire(&s->reservation_lock);
+            index = region_index(s, start);
+            if (index == s->region_count || region_at(s, index)->start != start)
+                panic("VM reservation changed during unmap");
+            __atomic_fetch_sub(&s->reserved_size, size, __ATOMIC_RELAXED);
+            for (usize i = index + 1; i < s->region_count; i++) *region_at(s, i - 1) = *region_at(s, i);
+            s->region_count--;
+            release(&s->reservation_lock);
+        }
         return 0;
     }
 
     // Commit fresh pages only; validate the full input before installing any mappings.
-    for (usize addr = start; addr < end; addr += PAGE) {
-        const u64 *pte = user_pte(s, addr);
-        if (pte && (*pte & PTE_PRESENT)) return BOOT_INVALID;
+    for (usize addr = start; addr < end;) {
+        u32 level;
+        if (walk_user(s, addr, &level)) return BOOT_INVALID;
+        addr = (addr | (((usize)1 << level) - 1)) + 1;
     }
     return commit_range(s, start, end, true) ? 0 : BOOT_NO_SPACE;
 }

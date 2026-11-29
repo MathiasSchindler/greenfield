@@ -9,7 +9,8 @@ enum {
     STATUS = 0x2020, EVENT_OVERFLOW = 1, EVENT_PENDING = 2,
     EVENT_RUNNING = 8, COMMAND_RUNNING = 16,
     ENABLE = 1, EVENT_ENABLE = 4, COHERENT = 1 << 10, COMMAND_ENABLE = 1 << 12,
-    INVALIDATE_ALL = 8, INVALIDATE_DTE = 2, COMPLETION_WAIT = 1, IA_SUPPORT = 1 << 6, ADDRESS_MODE = 2,
+    INVALIDATE_ALL = 8, INVALIDATE_DTE = 2, INVALIDATE_PAGES = 3, COMPLETION_WAIT = 1,
+    IA_SUPPORT = 1 << 6, ADDRESS_MODE = 2, COMMAND_BYTES = PAGE, DYNAMIC_DOMAIN = AMDVI_MAX_DOMAINS + 1,
     DEVICE_PAGES = 512, EVENT_PAGES = 2, LOG_BYTES = EVENT_PAGES * PAGE
 };
 #define DMA_READ (1ull << 61)
@@ -23,18 +24,25 @@ _Static_assert(sizeof(Dte) * 65536 == DEVICE_PAGES * PAGE, "AMD-Vi requester tab
 _Static_assert(sizeof(AmdRecord) == 16, "AMD-Vi command and event record size");
 
 static volatile u8 *base;
+static Dte *device_table;
+static AmdRecord *command_ring;
+static volatile u64 *command_done;
+static usize command_tail;
+static struct DynamicDomain { u64 *root; u16 requester; } dynamic_domains[2];
 static const volatile AmdRecord *events;
 static usize event_head;
 
 static u64 read_reg(volatile u8 *mmio, usize reg) { return *(volatile u64 *)(mmio + reg); }
 static void write_reg(volatile u8 *mmio, usize reg, u64 value) { *(volatile u64 *)(mmio + reg) = value; }
 
+static u64 permissions(DmaDirection direction) {
+    return (direction & DMA_TO_DEVICE ? DMA_READ : 0) | (direction & DMA_FROM_DEVICE ? DMA_WRITE : 0);
+}
+
 static bool map_region(u64 *root, const AmdDmaRegion *region, u64 **pool, const u64 *limit) {
     usize first = (usize)region->start, end = (usize)region->end;
     if (!first || first >= end || end > PHYS_LOW_LIMIT || (first | end) % PAGE ||
         region->direction < DMA_TO_DEVICE || region->direction > DMA_BIDIRECTIONAL) return false;
-    u64 permissions = (region->direction & DMA_TO_DEVICE ? DMA_READ : 0) |
-                      (region->direction & DMA_FROM_DEVICE ? DMA_WRITE : 0);
     for (usize p = first; p < end; p += PAGE) {
         u64 *entry = &root[p / LARGE_PAGE];
         if (!*entry) {
@@ -45,7 +53,7 @@ static bool map_region(u64 *root, const AmdDmaRegion *region, u64 **pool, const 
         u64 *leaf = (u64 *)(*entry & PTE_ADDR);
         usize index = p % LARGE_PAGE / PAGE;
         if (leaf[index]) return false;
-        leaf[index] = p | permissions | ENTRY_VALID;
+        leaf[index] = p | permissions(region->direction) | ENTRY_VALID;
     }
     return true;
 }
@@ -115,8 +123,106 @@ const char *amdvi_start(volatile u8 *mmio, u8 flags, const AmdDmaDevice *devices
         (read_reg(mmio, STATUS) & (EVENT_RUNNING | COMMAND_RUNNING)) != (EVENT_RUNNING | COMMAND_RUNNING))
         return "AMD-Vi enable or invalidation did not complete; devices remain disabled";
     base = mmio;
+    device_table = table;
+    command_ring = commands;
+    command_done = completion;
+    command_tail = (count + 2) * sizeof *commands;
     events = log;
     return 0;
+}
+
+static void append_command(AmdRecord command) {
+    command_ring[command_tail / sizeof command] = command;
+    command_tail = (command_tail + sizeof command) % COMMAND_BYTES;
+}
+
+/* All runtime domain operations are serialized by the BKL. */
+static void complete_commands(void) {
+    *command_done = 0;
+    append_command((AmdRecord){(u64)COMPLETION_WAIT << 60 | (usize)command_done | 1, 1});
+    __asm__ volatile("sfence" ::: "memory");
+    write_reg(base, COMMAND_TAIL, command_tail);
+    u64 start = clock_ns();
+    while (*command_done != 1) {
+        if (clock_ns() - start >= 100000000)
+            panic("AMD-Vi invalidation timed out; DMA memory cannot be reused");
+        cpu_relax();
+    }
+}
+
+bool amdvi_claim_dynamic(u16 requester) {
+    if (!base) return false;
+    const usize count = sizeof dynamic_domains / sizeof *dynamic_domains;
+    for (usize i = 0; i < count; i++)
+        if (dynamic_domains[i].root && dynamic_domains[i].requester == requester) return true;
+    if (device_table[requester].word[1]) return false;
+    usize index = 0;
+    while (index < count && dynamic_domains[index].root) index++;
+    if (index == count) return false;
+    u64 *root = vm_reserve_low_pages(1);
+    if (!root) return false;
+    dynamic_domains[index] = (struct DynamicDomain){root, requester};
+    device_table[requester].word[1] = DYNAMIC_DOMAIN + index;
+    device_table[requester].word[0] = (u64)root | (ADDRESS_MODE << 9) | DMA_READ | DMA_WRITE |
+        ENTRY_VALID | TRANSLATION_VALID;
+    append_command((AmdRecord){(u64)INVALIDATE_DTE << 60 | requester, 0});
+    complete_commands();
+    return true;
+}
+
+static u64 *dynamic_pte(u64 *root, u64 address, bool create) {
+    u64 *entry = &root[address / LARGE_PAGE];
+    if (!*entry) {
+        if (!create) return 0;
+        u64 *table = vm_reserve_low_pages(1);
+        if (!table) return 0;
+        *entry = (u64)table | (1u << 9) | DMA_READ | DMA_WRITE | ENTRY_VALID;
+    }
+    return (u64 *)(*entry & PTE_ADDR) + address % LARGE_PAGE / PAGE;
+}
+
+static struct DynamicDomain *dynamic_domain(u16 requester, u64 address, usize pages) {
+    if (!address || address % PAGE || address >= PHYS_LOW_LIMIT ||
+        !pages || pages > (PHYS_LOW_LIMIT - address) / PAGE) return 0;
+    for (usize i = 0; i < sizeof dynamic_domains / sizeof *dynamic_domains; i++)
+        if (dynamic_domains[i].root && dynamic_domains[i].requester == requester)
+            return &dynamic_domains[i];
+    return 0;
+}
+
+static void invalidate_domain(const struct DynamicDomain *domain) {
+    /* S and PDE set; the all-pages address invalidates leaf and directory caches. */
+    u64 id = DYNAMIC_DOMAIN + (u64)(domain - dynamic_domains);
+    append_command((AmdRecord){(u64)INVALIDATE_PAGES << 60 | id << 32,
+                              0x7ffffffffffff003ull});
+    complete_commands();
+}
+
+bool amdvi_map(u16 requester, u64 address, usize pages, DmaDirection direction) {
+    const struct DynamicDomain *domain = dynamic_domain(requester, address, pages);
+    if (!domain) return false;
+    for (usize i = 0; i < pages; i++) {
+        u64 *entry = dynamic_pte(domain->root, address + i * PAGE, true);
+        if (!entry || *entry) return false;
+    }
+    u64 flags = permissions(direction) | ENTRY_VALID;
+    for (usize i = 0; i < pages; i++) {
+        u64 page = address + i * PAGE;
+        *dynamic_pte(domain->root, page, false) = page | flags;
+    }
+    invalidate_domain(domain);
+    return true;
+}
+
+void amdvi_unmap(u16 requester, u64 address, usize pages) {
+    const struct DynamicDomain *domain = dynamic_domain(requester, address, pages);
+    if (!domain) panic("invalid AMD-Vi unmap");
+    for (usize i = 0; i < pages; i++) {
+        u64 *entry = dynamic_pte(domain->root, address + i * PAGE, false);
+        if (!entry || !(*entry & ENTRY_VALID)) panic("AMD-Vi unmap of unmapped page");
+        *entry = 0;
+    }
+    invalidate_domain(domain);
 }
 
 void amdvi_report_events(void) {

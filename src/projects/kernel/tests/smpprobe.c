@@ -1,4 +1,5 @@
 #include "kernel_boot.h"
+#include "elf.h"
 #include "memory.h"
 #include "platform.h"
 #include "threading.h"
@@ -57,12 +58,45 @@ static _Noreturn void fail_worker(void *arg) {
     __builtin_unreachable();
 }
 
+static _Noreturn void teardown_worker(void *arg) {
+    u32 cpu = (u32)(usize)arg;
+    check(boot_call(BOOT_CPU_ID, 0, 0) == cpu, "SMP: teardown worker not pinned");
+    fetch_add(&workers, 1);
+    for (;;) cpu_relax();
+}
+
 static _Noreturn void hit_guard(void *arg) {
     (void)arg;
     u8 local;
     usize page = (usize)&local & ~(usize)(VM_GRANULE - 1);
-    for (u32 i = 1; i <= 8; i++) (void)*(volatile u8 *)(page - (usize)i * VM_GRANULE);
+    for (u32 i = 1; i <= USER_THREAD_STACK / VM_GRANULE; i++)
+        (void)*(volatile u8 *)(page - (usize)i * VM_GRANULE);
     die("SMP: thread stack guard did not fault");
+}
+
+static void check_reservations(void) {
+    enum { RANGES = 1536 };
+    static i64 ranges[RANGES];
+    for (u32 i = 0; i < RANGES; i++) {
+        ranges[i] = boot_call(BOOT_VM_RESERVE, 0, VM_GRANULE);
+        check(ranges[i] > 0, "SMP: exhausted VM reservation table");
+    }
+    usize gap = (usize)ranges[RANGES / 2];
+    check(!boot_call(BOOT_VM_RELEASE, gap, VM_GRANULE) &&
+          boot_call(BOOT_VM_RESERVE, 0, VM_GRANULE) == (i64)gap, "SMP: reservation hole not reused");
+    for (u32 i = RANGES; i; i--)
+        check(!boot_call(BOOT_VM_RELEASE, (usize)ranges[i - 1], VM_GRANULE), "SMP: cannot release range");
+    usize size = (usize)1 << 40;
+    u8 *base = vm_reserve(size);
+    check(base && vm_commit(base, VM_GRANULE) &&
+          vm_commit(base + (size >> 1), VM_GRANULE) &&
+          vm_commit(base + size - VM_GRANULE, VM_GRANULE), "SMP: sparse cross-PML4 reservation");
+    base[0] = 37;
+    base[size >> 1] = 49;
+    base[size - 1] = 52;
+    check(base[0] == 37 && base[size >> 1] == 49 && base[size - 1] == 52,
+          "SMP: sparse cross-PML4 data mismatch");
+    vm_release(base, size);
 }
 
 int tool_main(Ctx *ctx, int argc, char **argv) {
@@ -74,7 +108,19 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         check(thread_start(hit_guard, 0), "SMP: cannot start guard worker");
         for (;;) wait32(&phase, 0);
     }
-    check(argc == 1, "usage: smpprobe [fault|guard]");
+    if (argc == 2 && text_equal(argv[1], "teardown")) {
+        u32 cpus = platform_width();
+        for (u32 cpu = 1; cpu < cpus; cpu++) {
+            BootThread request = {.entry = (usize)teardown_worker, .arg = cpu, .cpu = cpu};
+            check(!boot_call(BOOT_THREAD_START, (usize)&request, sizeof request),
+                  "SMP: cannot start teardown worker");
+        }
+        while (load(&workers) != cpus - 1) cpu_relax();
+        BOOT_PRINT("smpprobe: teardown workers running\n");
+        return 0;
+    }
+    check(argc == 1, "usage: smpprobe [fault|guard|teardown]");
+    check_reservations();
     check(par_for(ctx, 128, 1, churn, 0), "SMP: concurrent commit failed");
     check(workers == 128, "SMP: lost parallel work");
     usize sparse_size = 20ull << 30;
@@ -92,7 +138,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     u8 *base = vm_reserve(HUGE);
     check(base && (usize)base % HUGE == 0 && vm_commit(base, HUGE), "SMP: huge commit");
     check(!boot_call(BOOT_MEM_INFO, (usize)&after, sizeof after) &&
-          before.free_kib - after.free_kib == (HUGE + 4096u) / KiB,
+          before.free_kib - after.free_kib == (HUGE + 2 * PAGE) / KiB,
           "SMP: aligned commit did not use a huge mapping");
     shared = (volatile u64 *)(base + VM_GRANULE);
     u8 *spare = vm_reserve(VM_GRANULE);

@@ -123,6 +123,54 @@ static _Noreturn void hold_endpoint(void) {
 
 static u32 pinned_done;
 
+static u32 loan_phase;
+
+static _Noreturn void try_loan_unmap(void *arg) {
+    while (!load(&loan_phase)) (void)boot_call(BOOT_WAIT32, (usize)&loan_phase, 0);
+    if (boot_call(BOOT_CPU_ID, 0, 0) != 1 ||
+        boot_call(BOOT_VM_DECOMMIT, (usize)arg, VM_GRANULE) != BOOT_NO_SPACE ||
+        boot_call(BOOT_VM_RELEASE, (usize)arg, VM_GRANULE) != BOOT_NO_SPACE) {
+        BOOT_WARN("netprobe: remote unmap did not reject a busy TX loan\n");
+        boot_exit(1);
+    }
+    store(&loan_phase, 2);
+    (void)boot_call(BOOT_WAKE_ONE, (usize)&loan_phase, 0);
+    for (;;) (void)boot_call(BOOT_WAIT32, (usize)&loan_phase, 2);
+}
+
+static void check_tx_loan(void) {
+    u8 mac[6];
+    if (boot_call(BOOT_NET_OPEN, (usize)mac, sizeof mac)) boot_exit(1);
+    i64 reserved = boot_call(BOOT_VM_RESERVE, 0, VM_GRANULE);
+    if (reserved <= 0 || boot_call(BOOT_VM_COMMIT, (usize)reserved, VM_GRANULE)) boot_exit(1);
+    u8 *tail = (u8 *)(usize)reserved;
+    tail[0] = 42;
+    BootThread worker = {.entry = (usize)try_loan_unmap, .arg = (usize)tail, .cpu = 1};
+    if (boot_call(BOOT_THREAD_START, (usize)&worker, sizeof worker)) boot_exit(1);
+    static BootNetFrame frame = {.len = 60, .tail_len = 46,
+                                .bytes = {255, 255, 255, 255, 255, 255, [12] = 0x88, [13] = 0xb5}};
+    frame.tail = tail;
+    copy(frame.bytes + 6, mac, sizeof mac);
+    if (boot_call(BOOT_NET_BATCH, (usize)&frame, 1) != 1 ||
+        boot_call(BOOT_NET_TX_PENDING, (usize)tail, 46) != 1) boot_exit(1);
+    store(&loan_phase, 1);
+    (void)boot_call(BOOT_WAKE_ONE, (usize)&loan_phase, 0);
+    while (load(&loan_phase) == 1) (void)boot_call(BOOT_WAIT32, (usize)&loan_phase, 1);
+    i64 scale = boot_call(BOOT_CLOCK_SCALE, 0, 0);
+    if (scale <= 0) boot_exit(1);
+    u64 start = boot_clock_ns((u64)scale);
+    for (;;) {
+        i64 pending = boot_call(BOOT_NET_TX_PENDING, (usize)tail, 46);
+        if (!pending) break;
+        if (pending != 1 || boot_clock_ns((u64)scale) - start > 1000000000) boot_exit(1);
+        if (boot_call(BOOT_SLEEP, 1, 0)) boot_exit(1);
+    }
+    if (boot_call(BOOT_VM_DECOMMIT, (usize)tail, VM_GRANULE) ||
+        boot_call(BOOT_VM_COMMIT, (usize)tail, VM_GRANULE) || tail[0] ||
+        boot_call(BOOT_VM_RELEASE, (usize)tail, VM_GRANULE)) boot_exit(1);
+    BOOT_PRINT("netprobe: remote unmap rejected busy TX loan; pages reusable after reset\n");
+}
+
 static void serve(const BootArgs *args, bool pinned) {
     static const char response[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
                                    "Content-Length: 17\r\nConnection: close\r\n\r\n"
@@ -208,15 +256,22 @@ static void serve(const BootArgs *args, bool pinned) {
 
 static _Noreturn void serve_pinned(void *arg) {
     if (boot_call(BOOT_CPU_ID, 0, 0) != (i64)(usize)arg) boot_exit(1);
+    i64 before = boot_call(BOOT_NET_STATS, BOOT_NET_LOCAL_WAKES, 0);
     BOOT_PRINT("netprobe: running on pinned CPU\n");
     serve(0, true);
+    if (arg && (before < 0 || boot_call(BOOT_NET_STATS, BOOT_NET_LOCAL_WAKES, 0) <= before)) {
+        BOOT_WARN("netprobe: pinned receive did not wake on its own CPU\n");
+        boot_exit(1);
+    }
     store(&pinned_done, 1);
     (void)boot_call(BOOT_WAKE_ONE, (usize)&pinned_done, 0);
     for (;;) (void)boot_call(BOOT_WAIT32, (usize)&pinned_done, 1);
 }
 
 BOOT_MAIN void _start(const BootArgs *args) {
-    if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"pinned", 7)) {
+    if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"loan", 5))
+        check_tx_loan();
+    else if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"pinned", 7)) {
         BootCpuInfo info;
         if (boot_call(BOOT_CPU_INFO, (usize)&info, sizeof info)) boot_exit(1);
         u32 cpu = info.online > 1 ? 1 : 0;

@@ -20,6 +20,8 @@ void net_disarm(void);
 u32 net_irq(void);
 bool net_msi(void);
 bool net_thread_io(u64 op);
+bool net_local_wait(const struct Space *space, u32 cpu);
+void net_note_local_wake(void);
 #ifdef UEFI_RTL8168_MSI
 bool net_msi_pending(void);
 void net_msi_interrupt_ack(void);

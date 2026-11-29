@@ -4,7 +4,7 @@
 #include "elf.h"
 #include "kernel_boot.h"
 
-enum { PHYS_LOW_LIMIT = 64 * 1024 * 1024, VM_REGIONS = 96 };
+enum { PHYS_LOW_LIMIT = 64 * 1024 * 1024, VM_REGIONS = 4096 };
 enum { AP_STACK_SIZE = 16 * 1024 };
 #define PHYS_LIMIT (64ull << 30)
 #define PTE_PRESENT (1ull << 0)
@@ -17,13 +17,15 @@ enum { AP_STACK_SIZE = 16 * 1024 };
 typedef struct Region {
     usize start, size;
 } Region;
+enum { REGIONS_PER_PAGE = PAGE / sizeof(Region) };
 
 typedef struct VmSpace {
     u64 *root, *pdpt, *pd, *pt, *args;
-    usize user_pages, shared_size;
-    Region region[VM_REGIONS];
+    usize user_pages, shared_size, reserved_size, region_count;
+    Region *regions[VM_REGIONS / REGIONS_PER_PAGE];
     Region sealed;
     u32 active_cpus;
+    bool reservation_lock;
 } VmSpace;
 
 struct Cpu;

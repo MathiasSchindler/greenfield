@@ -39,6 +39,12 @@ KERNEL_AP_READY ?= 0
 KERNEL_FAST_BOOT ?= 0
 KERNEL_BOOT_TRACE ?= 0
 KERNEL_TCP_CLOSE_RESERVE ?= 0
+KERNEL_TCP_LARGE_POOLS ?= 0
+ifneq ($(KERNEL_TCP_LARGE_POOLS),0)
+ifneq ($(KERNEL_TCP_LARGE_POOLS),1)
+$(error KERNEL_TCP_LARGE_POOLS must be 0 or 1)
+endif
+endif
 KERNEL_TCP_FAST_START ?= 0
 KERNEL_TCP_FAIR_TX ?= 0
 KERNEL_TCP_DIRECT_RX ?= 0
@@ -84,8 +90,8 @@ endif
 endif
 endif
 ifneq ($(KERNEL_DOCS_NVME),0)
-ifneq ($(KERNEL_DOCS_NVME):$(KERNEL_GND):$(KERNEL_DOCS_TLS):$(KERNEL_UEFI_AMDVI),1:0:0:0)
-$(error Docs NVMe requires KERNEL_DOCS_NVME=1 without GND, Docs TLS or AMD-Vi)
+ifneq ($(KERNEL_DOCS_NVME):$(KERNEL_GND):$(KERNEL_DOCS_TLS),1:0:0)
+$(error Docs NVMe requires KERNEL_DOCS_NVME=1 without GND or Docs TLS)
 endif
 endif
 ifneq ($(KERNEL_RTL8168_TX_SG),0)
@@ -260,6 +266,7 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),/amdvi)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_FAST_BOOT)),/fast-boot)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BOOT_TRACE)),/boot-trace)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),/tcp-close-reserve)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_LARGE_POOLS)),/tcp-large-pools)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),/tcp-fast-start)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),/tcp-fair-tx)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),/tcp-direct-rx)
@@ -303,6 +310,10 @@ else
 QEMU_BOOT := "$(QEMU)"
 QEMU_BOOT_ARGS := -kernel $(IMAGE)
 QEMU_MEMORY := 64M
+endif
+ifeq ($(KERNEL_TCP_LARGE_POOLS),1)
+QEMU_MEMORY := 256M
+TCP_POOL_FLAGS := -DGREENFIELD_TCP_LARGE_POOLS
 endif
 ifneq ($(filter 1,$(KERNEL_GND) $(KERNEL_DOCS_TLS) $(KERNEL_BLOCK_TEST) $(KERNEL_DOCS_NVME)),)
 OBJECTS += $(BUILD)/dma.o $(BUILD)/$(if $(filter 1,$(KERNEL_DOCS_NVME)),nvme,virtio_blk).o
@@ -375,7 +386,6 @@ DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-th
 	-I$(GUEST) -ffunction-sections -fdata-sections -MMD -MP
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_NVME)),-DGREENFIELD_DOCS_NVME)
-$(BUILD)/guest/memory.o: DOCS_FLAGS += -DGREENFIELD_GUEST
 ifeq ($(KERNEL_DOCS_BENCH),1)
 DOCS_BENCH_PROFILE := $(if $(filter 1,$(KERNEL_RTL8168_MSI)),msi,polling)$(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),-rx-batch)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-amdvi)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),-fast-start)
 DOCS_BENCH_PROFILE := $(DOCS_BENCH_PROFILE)$(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),-fair-tx)$(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),-direct-rx)$(if $(filter 1,$(KERNEL_RTL8168_RX_LOAN)),-rx-loan)$(if $(filter 1,$(KERNEL_RTL8168_TX_SG)),-tx-sg)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),-trace)
@@ -387,6 +397,7 @@ $(BUILD)/guest/server.o $(addprefix $(BUILD)/guest/runtime/,io_greenfield.o tcp_
 endif
 $(BUILD)/guest/runtime/os_greenfield.o: DOCS_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_CLOSE_RESERVE)),-DGREENFIELD_TCP_CLOSE_RESERVE)
+$(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(TCP_POOL_FLAGS)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_FAST_START)),-DGREENFIELD_TCP_FAST_START)
 $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_FAIR_TX)),-DGREENFIELD_TCP_FAIR_TX)
 $(addprefix $(BUILD)/guest/runtime/,tcp_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),-DGREENFIELD_TCP_DIRECT_RX)
@@ -497,14 +508,15 @@ kernel-memory-check: $(IMAGE)
 	node tests/memory-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
 kernel-net-check: $(IMAGE)
-	node tests/net-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/net-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
 kernel-network-check: $(IMAGE)
 	node tests/network-tools-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
 .PHONY: kernel-churn-check
 kernel-churn-check: $(IMAGE)
-	KERNEL_TCP_FAST_START=$(KERNEL_TCP_FAST_START) node tests/network-churn-check.mjs "$(KERNEL_TIMEOUT)" \
+	KERNEL_TCP_FAST_START=$(KERNEL_TCP_FAST_START) KERNEL_TCP_LARGE_POOLS=$(KERNEL_TCP_LARGE_POOLS) \
+		node tests/network-churn-check.mjs "$(KERNEL_TIMEOUT)" \
 		$(if $(KERNEL_CHURN_EMU),--emu "$(KERNEL_CHURN_EMU)" "$(IMAGE)","$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO))
 
 kernel-docs-check: $(IMAGE)
@@ -780,24 +792,27 @@ $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(SMP_PROGRAMS))): $(BUILD)/%.user.e
 TCP_HOST_SOURCES := tests/tcp-host-check.c $(GUEST)/tcp_key.c $(GUEST)/tcp_options.c $(GUEST)/net_ipv6.c
 TCP_HOST_HEADERS := $(wildcard $(GUEST)/tcp_*.h) $(GUEST)/net_ipv6.h $(GUEST)/tcp_greenfield.c $(BOOT_HEADER) $(SHARED)/base.h
 $(BUILD)/tcp-host-check: $(TCP_HOST_SOURCES) $(TCP_HOST_HEADERS) Makefile | $(BUILD)
-	$(CC) -std=c11 -O1 -g -fsanitize=address,undefined -I$(SHARED) -I$(GUEST) $(TCP_HOST_SOURCES) -o $@
+	$(CC) -std=c11 -O1 -g $(TCP_POOL_FLAGS) -fsanitize=address,undefined -I$(SHARED) -I$(GUEST) $(TCP_HOST_SOURCES) -o $@
 $(BUILD)/tcp-fuzz: $(TCP_HOST_SOURCES) $(TCP_HOST_HEADERS) Makefile | $(BUILD)
-	$(CC) -std=c11 -O1 -g -DGREENFIELD_TCP_FUZZ -fsanitize=fuzzer,address,undefined \
+	$(CC) -std=c11 -O1 -g $(TCP_POOL_FLAGS) -DGREENFIELD_TCP_FUZZ -fsanitize=fuzzer,address,undefined \
 		-I$(SHARED) -I$(GUEST) $(TCP_HOST_SOURCES) -o $@
 kernel-tcp-host-check: $(BUILD)/tcp-host-check
 	$(BUILD)/tcp-host-check
 kernel-tcp-ipv6-check: $(IMAGE)
 	node tests/tcp-ipv6-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 KERNEL_TCP_FUZZ_TIME ?= 15
+KERNEL_TCP_FUZZ_RUNS ?= 100000000
+KERNEL_TCP_FUZZ_SEED ?= 0
 kernel-tcp-fuzz: $(BUILD)/tcp-fuzz
-	$(BUILD)/tcp-fuzz -runs=100000000 -max_total_time=$(KERNEL_TCP_FUZZ_TIME) -max_len=1514
+	$(BUILD)/tcp-fuzz -runs=$(KERNEL_TCP_FUZZ_RUNS) -max_total_time=$(KERNEL_TCP_FUZZ_TIME) \
+		-seed=$(KERNEL_TCP_FUZZ_SEED) -max_len=1514
 
 .PHONY: kernel-smp-check
 .PHONY: kernel-block-check
 ifneq ($(KERNEL_BLOCK_TEST),0)
 kernel-block-check: $(IMAGE)
 	$(if $(filter uefi,$(KERNEL_BOOT)),KERNEL_BLOCK_EFI_DIR="$(EFI_DIR)" KERNEL_BLOCK_ESP="$(BUILD)/esp") \
-		node tests/block-check.mjs "$(KERNEL_TIMEOUT)" "$(KERNEL_BLOCK_TEST)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+		KERNEL_BLOCK_AMDVI=$(KERNEL_UEFI_AMDVI) node tests/block-check.mjs "$(KERNEL_TIMEOUT)" "$(KERNEL_BLOCK_TEST)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
 kernel-block-check:
 	$(MAKE) KERNEL_BLOCK_TEST=1 kernel-block-check

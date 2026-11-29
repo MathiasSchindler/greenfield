@@ -4,6 +4,7 @@ import { once } from "node:events";
 
 const [secondsArg, qemu, ...args] = process.argv.slice(2);
 const seconds = Number(secondsArg);
+const txFault = process.env.KERNEL_NET_TX_FAULT === "1";
 if (!Number.isInteger(seconds) || seconds < 1 || seconds > 600)
     throw new Error("expected KERNEL_TIMEOUT in 1..600 seconds");
 
@@ -29,7 +30,7 @@ function finish() {
     }
     const stats = /greenfield> netinfo\n[\s\S]*interrupts: (\d+)\n[\s\S]*greenfield> $/.exec(output);
     if (phase === 4 && stats) {
-        if (!Number(stats[1])) failure ??= new Error("virtio INTx did not reach the guest");
+        if (!Number(stats[1])) failure ??= new Error("virtio MSI-X did not reach the guest");
         phase = 5;
         child.stdin.end("shutdown\n");
     }
@@ -45,6 +46,10 @@ child.stdout.setEncoding("utf8");
 child.stdout.on("data", chunk => {
     output += chunk.replaceAll("\r", "");
     if (phase === 0 && output.includes("greenfield> ")) {
+        phase = txFault ? -1 : 1;
+        child.stdin.write(txFault ? "netprobe loan\n" : "netprobe fault\n");
+    }
+    if (phase === -1 && output.includes("netprobe: remote unmap rejected busy TX loan; pages reusable after reset\ngreenfield> ")) {
         phase = 1;
         child.stdin.write("netprobe fault\n");
     }

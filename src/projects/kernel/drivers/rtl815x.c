@@ -1,3 +1,5 @@
+/* RTL8152/RTL8153 are the browser-Wasm WebUSB development transport, not the
+   multi-queue PCIe server NIC. */
 #include "rtl815x.h"
 #include "xhci.h"
 #include "kernel.h"

@@ -58,7 +58,7 @@ void process_report(BootProcess *row, const Space *space, u64 now, u32 cpu, u32 
             row->max_ready_ns = max_size(row->max_ready_ns, waiting);
         } else if (state != BOOT_PROC_RUNNING && state != BOOT_PROC_DONE) row->blocked_ns += waiting;
     }
-    for (usize i = 0; i < VM_REGIONS; i++) row->reserved_kib += space->vm.region[i].size / KiB;
+    row->reserved_kib = __atomic_load_n(&space->vm.reserved_size, __ATOMIC_RELAXED) / KiB;
     for (usize i = 0; i + 1 < sizeof row->name && space->name[i]; i++) row->name[i] = space->name[i];
 }
 

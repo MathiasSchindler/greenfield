@@ -14,6 +14,8 @@ const [seconds, backend, qemu, ...boot] = process.argv.slice(2);
 const duration = Number(seconds);
 assert(qemu && ["1", "nvme"].includes(backend) && Number.isInteger(duration) && duration > 0 && duration <= 600);
 const nvme = backend === "nvme";
+const amdvi = process.env.KERNEL_BLOCK_AMDVI === "1";
+const cpus = Number(boot[boot.indexOf("-smp") + 1].split(",")[0]);
 const dir = await mkdtemp(join(tmpdir(), "greenfield-block-"));
 const disk = join(dir, "test.raw");
 const monitor = join(dir, "qmp");
@@ -64,9 +66,12 @@ async function flushes(signal) {
 
 async function trial(readonly, stopAfterFlush, lba, ...modes) {
     const signal = AbortSignal.timeout(duration * 1000);
+    const expectedFlushes = modes.some(mode => ["write", "write-nvme", "detach-flush"].includes(mode)) ? 1 : 0;
+    const throttle = modes.includes("progress") ? ",bps_rd=524288" : "";
     const diagnostics = nvme ? ["-trace", "enable=pci_nvme_flush_ns"] : ["-qmp", `unix:${monitor},server=on,wait=off`];
-    const child = spawn(qemu, [...boot, ...(await firmware()), ...diagnostics, "-drive",
-        `if=none,id=block,file=${disk},format=raw,readonly=${readonly ? "on" : "off"},cache=writeback`,
+    const child = spawn(qemu, [...boot, ...(await firmware()), ...diagnostics,
+        ...(amdvi ? ["-device", "amd-iommu,dma-remap=on,intremap=off"] : []), "-drive",
+        `if=none,id=block,file=${disk},format=raw,readonly=${readonly ? "on" : "off"},cache=writeback${throttle}`,
         "-device", nvme ? `nvme,drive=block,serial=greenfield-test,logical_block_size=${lba},physical_block_size=${lba}` :
             "virtio-blk-pci,drive=block,disable-legacy=on,num-queues=2"],
     { signal, stdio: ["pipe", "pipe", nvme ? "pipe" : "inherit"] });
@@ -85,6 +90,7 @@ async function trial(readonly, stopAfterFlush, lba, ...modes) {
     }
     try {
         await until(0, "greenfield> ");
+        if (amdvi) assert.match(output, /AMD-Vi isolates xHCI; unclaimed DMA denied/);
         const before = nvme ? 0 : await flushes(signal);
         for (const mode of modes) {
             const start = output.length;
@@ -92,9 +98,9 @@ async function trial(readonly, stopAfterFlush, lba, ...modes) {
             await until(start, "\ngreenfield> ");
             assert.match(output.slice(start), /blockprobe: passed\n/);
         }
-        assert.match(output, nvme ? /NVMe PCIe MSI-X I\/O queues=0x(?:0[2-9a-f]|10)/ :
+        assert.match(output, nvme ? /NVMe PCIe MSI-X I\/O queues=0x(?:0[2-9a-f]|10) depth=0x20/ :
             /virtio-blk modern PCI MMIO \+ MSI-X \(2 queues\)/);
-        if (!nvme) assert.equal(await flushes(signal) - before, stopAfterFlush ? 1 : 0,
+        if (!nvme) assert.equal(await flushes(signal) - before, expectedFlushes,
             "unexpected number of flushes completed by VirtIO");
         if (stopAfterFlush) {
             child.kill("SIGKILL");
@@ -105,7 +111,8 @@ async function trial(readonly, stopAfterFlush, lba, ...modes) {
             assert.match(output, /shutdown complete; all allocated pages reclaimed/);
         }
         if (nvme) assert.equal([...trace.matchAll(/pci_nvme_flush_ns:?.*nsid 0x1\b/g)].length,
-            stopAfterFlush ? 1 : 0, "unexpected number of NVMe namespace flushes");
+            expectedFlushes, "unexpected number of NVMe namespace flushes");
+        if (amdvi) assert.doesNotMatch(output, /AMD-Vi event type=/);
     } catch (cause) {
         throw new Error(output + trace, { cause });
     } finally {
@@ -124,7 +131,8 @@ async function docsTrial(work, { recovery, expectFailure, iommu } = {}) {
     const origin = `http://127.0.0.1:${port}`;
     const child = spawn(qemu, [...boot, ...(await firmware()), "-drive", `if=none,id=block,file=${disk},format=raw,cache=writeback`,
         "-device", `nvme,drive=block,serial=docs-test,logical_block_size=${page},physical_block_size=${page}`,
-        ...(iommu ? ["-device", "intel-iommu,intremap=off"] : []),
+        ...(iommu ? ["-device", "intel-iommu,intremap=off"] :
+            amdvi ? ["-device", "amd-iommu,dma-remap=on,intremap=off"] : []),
         "-netdev", `user,id=gf,restrict=on,hostfwd=tcp:127.0.0.1:${port}-10.0.2.15:${port}`,
         "-device", "virtio-net-pci,netdev=gf,disable-legacy=on"],
     { signal, stdio: ["pipe", "pipe", "inherit"] });
@@ -156,6 +164,12 @@ async function docsTrial(work, { recovery, expectFailure, iommu } = {}) {
         await until("blockprobe: passed\n", start);
         if (recovery) assert.match(output, /newer NVMe journal bank invalid; recovered previous commit/);
         await work(await connect(origin, 0, peers));
+        if (amdvi) {
+            const log = output.length;
+            child.stdin.write("dmesg\n");
+            await until("\ngreenfield> ", log);
+            assert.doesNotMatch(output.slice(log), /AMD-Vi event type=/);
+        }
         child.kill("SIGKILL");
         assert.equal((await closed)[1], "SIGKILL");
     } catch (cause) {
@@ -175,7 +189,7 @@ async function checkDocs() {
     await docsTrial(null, { expectFailure: true });
     assert.deepEqual(await readFile(disk), unformatted, "unformatted disk was modified");
     await writeFile(disk, image);
-    if (process.env.KERNEL_BLOCK_EFI_DIR) {
+    if (process.env.KERNEL_BLOCK_EFI_DIR && !amdvi) {
         await docsTrial(null, { expectFailure: true, iommu: true });
         assert.deepEqual(await readFile(disk), image, "unmapped NVMe namespace was modified");
         console.log("PASS: UEFI NVMe refuses identity DMA under an unconfigured IOMMU");
@@ -208,7 +222,8 @@ async function checkDocs() {
         assert.deepEqual(await peer.next(), records[1]);
         assert.deepEqual(await peer.next(), Buffer.of(4));
     }, { recovery: true });
-    console.log("PASS: Docs rejects unformatted media, replays flushed edits, and recovers the previous journal bank");
+    console.log(`PASS: Docs rejects unformatted media, replays flushed edits, and recovers the previous journal bank${amdvi ?
+        " with NVMe and VirtIO-net under AMD-Vi" : ""}`);
 }
 
 try {
@@ -221,10 +236,14 @@ try {
             await trial(true, false, lba, "readonly");
             assert.deepEqual(await readFile(disk), blank);
         }
-        await trial(false, true, lba, "write");
-        await trial(false, false, lba, "detach", "verify");
+        await trial(false, true, lba, nvme ? "write-nvme" : "write");
+        await trial(false, false, lba, "detach", "detach-flush", "verify");
         assert.deepEqual(await readFile(disk), expected);
         console.log(`PASS: ${nvme ? "NVMe" : "VirtIO"} ${lba}-byte blocks, async I/O, flush, restart and DMA cleanup`);
+    }
+    if (cpus > 1) {
+        await trial(false, false, 512, "progress");
+        console.log("PASS: synchronous reads on a throttled block device did not stall other CPUs' syscalls");
     }
     if (nvme) await checkDocs();
 } finally {

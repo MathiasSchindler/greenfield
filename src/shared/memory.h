@@ -18,11 +18,7 @@ struct Arena {
     usize _pad;
 };
 #define ARENA_HEADER ((usize)64)
-#ifdef GREENFIELD_GUEST
-#define SCRATCH_RESERVE (64 * MiB)
-#else
 #define SCRATCH_RESERVE (16 * GiB)
-#endif
 _Static_assert(sizeof(Arena) == ARENA_HEADER, "arena header");
 
 Arena *arena_create(usize reserve, usize limit);

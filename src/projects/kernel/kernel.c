@@ -580,13 +580,15 @@ void lapic_eoi(void) { lapic_write(LAPIC_EOI, 0); }
 
 u32 irq_cpu_count(void) { return secondary_count + 1; }
 
+static Cpu *cpu_at(u32 id) { return id ? &ap_cpus[id - 1] : &boot_cpu; }
+
 static void irq_lock(Cpu *cpu) {
     while (__atomic_test_and_set(&cpu->irq_lock, __ATOMIC_ACQUIRE)) cpu_relax();
 }
 
 bool irq_allocate(u32 cpu_index, IrqHandler *handler, void *context, IrqRoute *route) {
     if (cpu_index >= irq_cpu_count() || !handler || route->cpu) return false;
-    Cpu *cpu = cpu_index ? &ap_cpus[cpu_index - 1] : &boot_cpu;
+    Cpu *cpu = cpu_at(cpu_index);
     if (cpu->apic_id >= XAPIC_BROADCAST) return false;
     enum { VECTORS = DEVICE_VECTOR_END - DEVICE_VECTOR_FIRST };
     _Static_assert(VECTORS * sizeof(IrqEntry) <= PAGE, "IRQ table size");
@@ -603,6 +605,15 @@ bool irq_allocate(u32 cpu_index, IrqHandler *handler, void *context, IrqRoute *r
     }
     __atomic_clear(&cpu->irq_lock, __ATOMIC_RELEASE);
     return route->cpu != 0;
+}
+
+bool irq_allocate_msi(u32 preferred_cpu, IrqHandler *handler, void *context, IrqRoute *route) {
+    if (preferred_cpu >= irq_cpu_count() || !handler || route->cpu) return false;
+    if (cpu_at(preferred_cpu)->apic_id < XAPIC_BROADCAST)
+        return irq_allocate(preferred_cpu, handler, context, route);
+    for (u32 cpu = 0; cpu < irq_cpu_count(); cpu++)
+        if (irq_allocate(cpu, handler, context, route)) return true;
+    return false;
 }
 
 void irq_release(IrqRoute *route) {
@@ -890,7 +901,14 @@ void interrupt_wait(void) {
     if (locked) kernel_lock(cpu);
 }
 
-static Cpu *cpu_at(u32 id) { return id ? &ap_cpus[id - 1] : &boot_cpu; }
+void interrupt_poll_unlocked(void) {
+    Cpu *cpu = current_cpu();
+    kernel_unlock(cpu);
+    __asm__ volatile("sti" ::: "memory");
+    for (u32 i = 0; i < 32; i++) cpu_relax();
+    __asm__ volatile("cli" ::: "memory");
+    kernel_lock(cpu);
+}
 
 void thread_kick(u32 cpu_index) {
     lapic_send(cpu_at(cpu_index)->apic_id, THREAD_VECTOR);
@@ -950,6 +968,7 @@ _Noreturn void ap_idle(Cpu *cpu) {
             done = request;
             store_release(&cpu->completed, done);
         }
+        thread_network_poll(cpu);
         SysFrame *next = thread_pick(cpu);
         if (next) {
             kernel_unlock(cpu);
@@ -1215,7 +1234,7 @@ SysFrame *kernel_user_fault(const TrapFrame *frame, Cpu *cpu) {
 
 static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     Space *current = cpu->current;
-    if (cpu->thread && current->thread_stopping) return thread_exit(cpu, 0);
+    if (cpu->thread && load(&current->thread_stopping)) return thread_exit(cpu, 0);
     if (!cpu->thread && current->thread_error) return process_exit_status(cpu, current->thread_error);
     if (cpu->thread && !thread_allows_call(cpu, frame->rax)) {
         frame->rax = (u64)BOOT_INVALID;
@@ -1293,6 +1312,7 @@ static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         if (!block_permitted(&current->vm)) { frame->rax = (u64)BOOT_BLOCK_BUSY; return frame; }
 #endif
         frame->rax = (u64)block_read(&current->vm, req.offset, (usize)req.buffer, req.size);
+        if (cpu->thread && load(&current->thread_stopping)) return thread_exit(cpu, 0);
         return frame;
     }
     case BOOT_BLOCK_SUBMIT: {
@@ -1548,6 +1568,11 @@ static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
 }
 
 SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
+    if (cpu->thread && frame->rax == BOOT_VM_RESERVE && !arg && !load(&cpu->current->thread_stopping)) {
+        /* Teardown waits for this running thread before destroying its VM. */
+        frame->rax = (u64)vm_reserve_range(&cpu->current->vm, len);
+        return frame;
+    }
     kernel_lock(cpu);
     SysFrame *next = call_locked(arg, len, frame, cpu);
     kernel_unlock(cpu);

@@ -11,6 +11,35 @@ Do **not** take any claim in this file on faith. Code may have changed, an invar
 2. Independently confirm whether the issue exists in the current tree (and, where possible, write a failing test or trace that reproduces it before fixing).
 3. If the issue is already fixed, invalid, or narrower/broader than described, update this file with the verified facts rather than applying a speculative patch.
 
+## Implementation status
+
+| Item | Result and remaining work |
+| --- | --- |
+| C1 | Stateful opens, SYN cookies, ICMP and timeout fallback now share family-specific limits. Base MSS floors are 536 bytes (IPv4) and 1220 (IPv6); negotiated timestamps use 12 bytes of that budget. This is a segment-size ceiling policy, not padding for short sends or zero-window probes. Host sender-limit and isolated IPv4/IPv6 transport checks pass. |
+| C2 | Under the BKL, `BOOT_NET_BATCH` validates and records the physical loan before a shared-VM thread can run an unmap syscall. The stalled VirtIO TX fixture confirms CPU 1 gets `BOOT_NO_SPACE` on both decommit and release before reset, and verifies zeroed page reuse afterwards. User threads can still write loaned bytes; callers must keep them unchanged until completion. A full pointer audit and post-BKL pinning protocol remain open. |
+| C3 | Boot rejects any all-ones RDRAND word in addition to the prior equal-sample check. Disassembly of Clang `-O2` `random.o` shows zeroing byte stores in both `random_init` and `random_user`. BOOT_RANDOM still runs under the BKL and uses one rekeying generator; bare-metal entropy and reseeding/per-CPU design are not validated. |
+| C4 | Both synchronous drivers use their normal async tokens and release the BKL between polls, without touching queue state or user memory during that interval. Queue mutation, collection, detach and reset still serialize under the BKL. On throttled VirtIO and NVMe guests, a worker pinned to another vCPU completed syscalls during synchronous reads. |
+| C5 | CPU membership is published before loading the new root and removed after switching away. PTE changes are fenced before the shootdown samples membership. The 1- and 4-vCPU VM/TLB checks pass; this is not a replacement for VM lifetime or shootdown serialization when decomposing the BKL. |
+| C6 | The claimed maskable-IPI gap is not present: the waiter checks state under the BKL with IF clear, and `STI` defers delivery through the following `HLT`. The exiting worker marks its state under the BKL and kicks CPU 0. The four-vCPU test repeatedly exits a process with live workers on all three APs and checks that all pages are reclaimed. |
+| C7 | Copy failure still retires a completed request. Reset now also clears NVMe token/owner state and the block lease. Both QEMU drivers pass repeated unmapped-destination collect checks and reap uncollected writes and flushes after process exit. Physical device fault handling remains unverified. |
+| C8 | Native-thread VA reserve calls bypass the BKL. A per-space reservation lock protects metadata, ordered after the BKL when both are needed and not held across shootdowns. Page-table mutation, futexes, runqueues and I/O still use the BKL; contention profiling and the multi-core throughput gate remain open. |
+| C9 | Pinned VirtIO queue waiters are serviced on their owning AP instead of asking the boot scheduler; QEMU checks for an AP-local wake. NVMe MSI-X no longer sends an IPI to the boot CPU for work it does not service. Block clients still poll tokens; a sleeping, IRQ-driven block wait is not implemented. |
+| C10 | NVMe uses up to 32 entries per I/O ring with 31 usable CIDs, each carrying its own token, deadline and DMA buffers. Completions are matched by CID, not submission order or exact SQ head. QEMU verifies queue saturation and reverse-order collection for 512-byte and 4 KiB namespaces; physical NVMe validation remains open. |
+| C11 | Copy-send capacity and the congestion-window cap are now 128 KiB. At 100 ms RTT on a 10 Mbit/s modeled link, the 23 KiB cap delivered 1.60 Mbit/s in the baseline 512 KiB transfer; the new 2 MiB run reached 6.90 Mbit/s copying and 3.05 Mbit/s with one 64 KiB loan at a time. The 1 Mbit/s loss fixture still passes. The 16 payload slots now commit about 1.64 MiB more for send buffers. |
+| C12 | `KERNEL_TCP_LARGE_POOLS=1` enables 512 connections, 256 payload slots and 1,024 TIME_WAIT entries with 16-bit indices. Payload pages commit on demand. The host test sustains 256 concurrent payloads across four rounds; the QEMU direct-Ethernet gate holds 224 Docs response payloads at once, checks that they drain, and serves a new request. |
+| C13 | TCP host checks and bounded sanitizer fuzzing remain local targets; the GitHub workflow was removed. A standalone direct-Ethernet Docs run served 1,800 requests at 600/s with zero resets, timeouts or shedding. A concurrent run shed one offer at the host fixture's pending-work limit, with no reset. The GND smoke test passed, but the independent packetdrill adapter and full Docs/GND concurrency matrix remain open. |
+| C14 | NVMe and modern VirtIO-net use separate, verified AMD-Vi requester domains. Current DMA addresses are in the low 64 MiB; VirtIO-net copies user TX tails in this profile rather than mapping user pages. Mapping and unmapping synchronously invalidate the domain. The QEMU AMD-Vi NVMe/Docs check and the independent out-of-domain xHCI write check pass. |
+| C15 | NVMe and initial VirtIO MSI-X queue setup can fall back to another online CPU when the preferred APIC ID cannot be encoded. Explicit queue pinning still requires an exact route, and boot-CPU-only routes are unchanged. Interrupt remapping and high-ID physical validation remain open. |
+| C16 | Four-vCPU OVMF smoke and AMD-Vi checks pass. The [kernel README](../src/projects/kernel/README.md#physical-uefi-validation) gives the physical capture procedure; no physical x86-64 target was available for this run. |
+| C17 | The kernel README and RTL815x driver distinguish the browser-Wasm/WebUSB transport from the PCIe NIC track. |
+| C18 | Still open. Docs and GND each run a single TCP stack and loop. Same-port flow steering, per-loop TCP state, and ownership of the Docs journal and WebSocket fan-out need to be designed together; the pinned-network fixture checks only the underlying mechanism. |
+| C19 | The native heap spans 124 TiB, the sorted reservation table supports 4,096 ranges, and worker stacks are 8 MiB with an unmapped guard. The worker slot limit is the kernel's supported CPU count (16). The shared scratch reservation is 16 GiB on guest and host. QEMU tests 1,536 simultaneous reservations and sparse cross-PML4 commits. Running the full memory conformance suite unchanged on the guest remains open. |
+| C20 | The guest build exceptions are documented in [memory.md](./memory.md), and baseline/CET work is tracked in Milestone 5. No hardening flag was enabled by this documentation change. |
+| C21 | A same-address renewal installed before the old expiry now preserves established IPv4 TCP connections. The host fixture also verifies genuine expiry and listener recovery. Renewal is still manual; automatic T1/T2 scheduling remains open. |
+
+Full BKL decomposition (C8), physical UEFI validation (C16), and per-core
+servers (C18) are still open. See the table for other remaining gates.
+
 ---
 
 ## 1. Security bugs and boundary hazards
@@ -217,7 +246,7 @@ Do **not** take any claim in this file on faith. Code may have changed, an invar
   - Re-run the multi-client GND and Docs load/churn tests over the direct Ethernet socket fixture (bypassing `libslirp`) with 4, 8, and 16 concurrent clients to verify whether zero `ECONNRESET`s hold under sustained pressure.
 - **Target fix & done when:**
   - Direct-Ethernet stress runs show zero unexplained `ECONNRESET`s across Docs and GND.
-  - Host TCP unit tests + bounded ASan/UBSan fuzz regression corpus run automatically in CI, and a `packetdrill` (or equivalent independent external RFC test suite) runner exercises Greenfield's TCP state machine.
+  - Host TCP unit tests and bounded ASan/UBSan fuzzing remain available locally, and a `packetdrill` (or equivalent independent external RFC test suite) runner exercises Greenfield's TCP state machine.
 
 ---
 

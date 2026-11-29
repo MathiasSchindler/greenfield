@@ -48,6 +48,7 @@ static inline void boot_uefi_add(BootUefiPhase phase, u64 started) { (void)phase
 #endif
 
 void interrupt_wait(void);
+void interrupt_poll_unlocked(void);
 
 extern u64 clock_scale;
 #ifdef __x86_64__

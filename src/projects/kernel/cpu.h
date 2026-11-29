@@ -95,6 +95,7 @@ typedef struct IrqRoute {
     u8 vector;
 } IrqRoute;
 bool irq_allocate(u32 cpu_index, IrqHandler *handler, void *context, IrqRoute *route);
+bool irq_allocate_msi(u32 preferred_cpu, IrqHandler *handler, void *context, IrqRoute *route);
 void irq_release(IrqRoute *route);
 u32 irq_cpu_count(void);
 void irq_notify_boot_cpu(void);

@@ -59,7 +59,7 @@ static bool cpu_entropy(u64 words[4], bool seed) {
             else __asm__ volatile("rdrand %0; setc %1" : "=r"(words[i]), "=qm"(ok) :: "cc");
             if (!ok) cpu_relax();
         }
-        if (!ok) return false;
+        if (!ok || (!seed && words[i] == ~(u64)0)) return false;
     }
     return words[0] != words[1] || words[0] != words[2] || words[0] != words[3];
 }
