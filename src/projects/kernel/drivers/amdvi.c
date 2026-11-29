@@ -31,7 +31,10 @@ static void write_reg(volatile u8 *mmio, usize reg, u64 value) { *(volatile u64 
 
 static bool map_region(u64 *root, const AmdDmaRegion *region, u64 **pool, const u64 *limit) {
     usize first = (usize)region->start, end = (usize)region->end;
-    if (!first || first >= end || end > PHYS_LOW_LIMIT || (first | end) % PAGE) return false;
+    if (!first || first >= end || end > PHYS_LOW_LIMIT || (first | end) % PAGE ||
+        region->direction < DMA_TO_DEVICE || region->direction > DMA_BIDIRECTIONAL) return false;
+    u64 permissions = (region->direction & DMA_TO_DEVICE ? DMA_READ : 0) |
+                      (region->direction & DMA_FROM_DEVICE ? DMA_WRITE : 0);
     for (usize p = first; p < end; p += PAGE) {
         u64 *entry = &root[p / LARGE_PAGE];
         if (!*entry) {
@@ -42,7 +45,7 @@ static bool map_region(u64 *root, const AmdDmaRegion *region, u64 **pool, const 
         u64 *leaf = (u64 *)(*entry & PTE_ADDR);
         usize index = p % LARGE_PAGE / PAGE;
         if (leaf[index]) return false;
-        leaf[index] = p | DMA_READ | (region->write ? DMA_WRITE : 0) | ENTRY_VALID;
+        leaf[index] = p | permissions | ENTRY_VALID;
     }
     return true;
 }
@@ -61,7 +64,7 @@ const char *amdvi_start(volatile u8 *mmio, u8 flags, const AmdDmaDevice *devices
     if (!count || count > AMDVI_MAX_DOMAINS) return "invalid AMD-Vi domain count";
 
     /* Each driver's image is at most 2 MiB and can span two 2 MiB page-table windows. */
-    const usize pages = DEVICE_PAGES + 2 + EVENT_PAGES + 3 * count;
+    const usize pages = DEVICE_PAGES + 2 + EVENT_PAGES + 1 + 3 * count;
     u8 *memory = vm_reserve_low_pages(pages);
     if (!memory) return "no contiguous low memory for AMD-Vi tables";
     Dte *table = (Dte *)memory;
@@ -70,9 +73,14 @@ const char *amdvi_start(volatile u8 *mmio, u8 flags, const AmdDmaDevice *devices
     const volatile AmdRecord *log = (const volatile AmdRecord *)(memory + (DEVICE_PAGES + 2) * PAGE);
     u64 *pool = (u64 *)(memory + (DEVICE_PAGES + 2 + EVENT_PAGES) * PAGE);
     const u64 *limit = (const u64 *)(memory + pages * PAGE);
+    // A valid translation through an empty root denies DMA; a zero DTE passes it through.
+    u64 blocked = (usize)pool | (ADDRESS_MODE << 9) | DMA_READ | DMA_WRITE |
+        ENTRY_VALID | TRANSLATION_VALID;
+    pool += PAGE / sizeof *pool;
+    for (usize i = 0; i < 65536; i++) table[i].word[0] = blocked;
     for (usize i = 0; i < count; i++) {
         const AmdDmaDevice *dev = &devices[i];
-        if (table[dev->requester].word[0] || !dev->regions || dev->regions > 2 || pool == limit)
+        if (table[dev->requester].word[1] || !dev->regions || dev->regions > 2 || pool == limit)
             return "invalid AMD-Vi DMA domain layout";
         u64 *root = pool;
         pool += PAGE / sizeof *pool;
@@ -83,7 +91,6 @@ const char *amdvi_start(volatile u8 *mmio, u8 flags, const AmdDmaDevice *devices
             ENTRY_VALID | TRANSLATION_VALID;
         dte->word[1] = i + 1;
     }
-    /* Unowned requesters retain their firmware passthrough behavior (DTE.V = 0). */
     commands[0] = (AmdRecord){(u64)INVALIDATE_ALL << 60, 0};
     for (usize i = 0; i < count; i++)
         commands[i + 1] = (AmdRecord){(u64)INVALIDATE_DTE << 60 | devices[i].requester, 0};

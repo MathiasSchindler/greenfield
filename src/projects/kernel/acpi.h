@@ -10,6 +10,12 @@ typedef struct AmdIommu {
     u16 requester, capability;
 } AmdIommu;
 
+typedef struct DmarUnit {
+    u64 base;
+    u16 segment;
+    bool include_all;
+} DmarUnit;
+
 typedef struct AcpiIoApic {
     u32 base, gsi;
 } AcpiIoApic;
@@ -29,6 +35,10 @@ typedef struct AcpiInfo {
     bool ivrs_present, ivrs_valid, ivrs_units_valid, other_iommu_present;
     u32 iommu_count;
     AmdIommu iommu[4];
+    bool dmar_present, dmar_valid, dmar_interrupt_remapping;
+    u8 dmar_address_bits;
+    u32 dmar_count;
+    DmarUnit dmar[8];
 #ifdef UEFI_AMDVI
     usize ivrs_size;
     u8 ivrs[4096];

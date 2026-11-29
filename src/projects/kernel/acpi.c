@@ -20,6 +20,8 @@ static u32 le32(const u8 *p) {
     return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
 }
 
+static u16 le16(const u8 *p) { return (u16)(p[0] | (u16)p[1] << 8); }
+
 static u64 le64(const u8 *p) { return le32(p) | (u64)le32(p + 4) << 32; }
 
 static bool sig(const u8 *p, const char *name, usize n) {
@@ -139,9 +141,42 @@ static bool ivrs_units(const u8 *p, usize len, AcpiInfo *info) {
     return info->iommu_count != 0;
 }
 
-#ifdef UEFI_AMDVI
-static u16 le16(const u8 *p) { return (u16)(p[0] | (u16)p[1] << 8); }
+static bool dmar_units(const u8 *p, usize len, AcpiInfo *info) {
+    if (len < 48 || p[36] < 31 || p[36] >= 64) return false;
+    u32 count = 0;
+    for (usize at = 48; at < len;) {
+        if (len - at < 4) return false;
+        const u8 *block = p + at;
+        usize length = le16(block + 2);
+        if (length < 4 || length > len - at) return false;
+        at += length;
+        if (le16(block) != 0) continue;
+        if (length < 16 || count == sizeof info->dmar / sizeof *info->dmar) return false;
+        DmarUnit unit = {.base = le64(block + 8), .segment = le16(block + 6), .include_all = (block[4] & 1) != 0};
+        if (!unit.base || unit.base % 4096 || unit.base >= (1ull << 52)) return false;
+        for (u32 i = 0; i < count; i++) {
+            const DmarUnit *other = &info->dmar[i];
+            if (other->base == unit.base || (other->segment == unit.segment && other->include_all && unit.include_all))
+                return false;
+        }
+        for (usize scope = 16; scope < length;) {
+            if (length - scope < 2) return false;
+            usize size = block[scope + 1];
+            if (size < 8 || size % 2 || size > length - scope) return false;
+            for (usize path = scope + 6; path < scope + size; path += 2)
+                if (block[path] >= 32 || block[path + 1] >= 8) return false;
+            scope += size;
+        }
+        info->dmar[count++] = unit;
+    }
+    if (!count) return false;
+    info->dmar_count = count;
+    info->dmar_address_bits = (u8)(p[36] + 1);
+    info->dmar_interrupt_remapping = (p[37] & 1) != 0;
+    return true;
+}
 
+#ifdef UEFI_AMDVI
 bool acpi_dma_scope(const AcpiInfo *info, u16 requester, u8 *flags) {
     bool found = false;
     for (usize at = 48; at < info->ivrs_size;) {
@@ -205,10 +240,11 @@ bool acpi_discover(const UefiBoot *boot, AcpiInfo *info) {
         u64 addr = le64(p + i);
         const u8 *head = acpi_range(boot, addr, 36);
         if (!head) continue;
-        if (sig(head, "DMAR", 4) || sig(head, "VIOT", 4)) info->other_iommu_present = true;
+        bool is_dmar = sig(head, "DMAR", 4);
+        if (is_dmar || sig(head, "VIOT", 4)) info->other_iommu_present = true;
         bool is_madt = sig(head, "APIC", 4), is_mcfg = sig(head, "MCFG", 4);
         bool is_ivrs = sig(head, "IVRS", 4), is_fadt = sig(head, "FACP", 4);
-        if (!is_madt && !is_mcfg && !is_ivrs && !is_fadt) continue;
+        if (!is_madt && !is_mcfg && !is_ivrs && !is_dmar && !is_fadt) continue;
         usize size;
         const u8 *table = sdt(boot, addr, &size);
         if (is_fadt) {
@@ -232,6 +268,12 @@ bool acpi_discover(const UefiBoot *boot, AcpiInfo *info) {
             }
 #endif
             info->ivrs_present = true;
+            continue;
+        }
+        if (is_dmar) {
+            info->dmar_valid = !info->dmar_present && table && dmar_units(table, size, info);
+            if (!info->dmar_valid) info->dmar_count = 0;
+            info->dmar_present = true;
             continue;
         }
         if (!table || !(is_madt ? madt(table, size, info) : mcfg(table, size, info))) return false;

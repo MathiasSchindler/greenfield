@@ -61,6 +61,9 @@
 #define BOOT_WAKE_ONE 56
 #define BOOT_WAKE_ALL 57
 #define BOOT_NET_QUEUE 58
+#define BOOT_BLOCK_SUBMIT 59
+#define BOOT_BLOCK_COLLECT 60
+#define BOOT_BLOCK_CLAIM 61
 
 #ifndef __ASSEMBLER__
 #include "base.h"
@@ -83,16 +86,29 @@ enum {
     BOOT_ARG_MAX = 8, BOOT_WORD = 65, BOOT_FILE_MAX = 1024, BOOT_FILE_SLOTS = 16,
     BOOT_INVALID = -1, BOOT_NOT_FOUND = -2, BOOT_NO_SPACE = -3, BOOT_NO_MEMORY = -4,
     BOOT_NET_LINK_CHANGED = -5,
-    BOOT_BLOCK_ERROR = -6, BOOT_UNSUPPORTED = -7,
+    BOOT_BLOCK_ERROR = -6, BOOT_UNSUPPORTED = -7, BOOT_BLOCK_BUSY = -8,
     BOOT_JOB_RUNNING = 256, BOOT_MAX_CPUS = 16, BOOT_BACKGROUND_MAX = 8,
     BOOT_FAULT_BASE = 128, BOOT_INTERRUPTED = 130, BOOT_QUERY_TIMEOUT = 160
 };
 enum { BOOT_BLOCK_MAX = 64 * 1024, BOOT_RANDOM_MAX = VM_GRANULE };
+enum { BOOT_BLOCK_IN, BOOT_BLOCK_OUT, BOOT_BLOCK_FLUSH };
 typedef struct BootBlockRead {
     u64 offset;
     void *buffer;
     usize size;
 } BootBlockRead;
+/* SUBMIT returns a process-owned token, or BUSY if a queue is unavailable. */
+typedef struct BootBlockSubmit {
+    u64 offset;
+    const void *buffer;
+    u32 size, kind;
+} BootBlockSubmit;
+/* COLLECT returns BUSY until done, then the transferred byte count. A null buffer skips read copy-out. */
+typedef struct BootBlockCollect {
+    u64 token;
+    void *buffer;
+    usize size;
+} BootBlockCollect;
 
 typedef struct BootPciInfo {
     u32 class_code;
@@ -100,7 +116,8 @@ typedef struct BootPciInfo {
     u8 bus, slot, function, revision;
     u8 driver;
 } BootPciInfo;
-enum { BOOT_PCI_UNCLAIMED, BOOT_PCI_XHCI, BOOT_PCI_VIRTIO_NET, BOOT_PCI_VIRTIO_BLOCK, BOOT_PCI_RTL8168, BOOT_PCI_RTL8153 };
+enum { BOOT_PCI_UNCLAIMED, BOOT_PCI_XHCI, BOOT_PCI_VIRTIO_NET, BOOT_PCI_VIRTIO_BLOCK,
+       BOOT_PCI_RTL8168, BOOT_PCI_RTL8153, BOOT_PCI_NVME };
 
 typedef struct BootUsbInfo {
     u32 route;

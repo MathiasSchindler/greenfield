@@ -30,6 +30,8 @@ KERNEL_FAST_BOOT ?= $(KERNEL_UEFI_AMDVI)
 endif
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
+KERNEL_BLOCK_TEST ?= 0
+KERNEL_DOCS_NVME ?= $(if $(filter nvme,$(KERNEL_BLOCK_TEST)),1,0)
 KERNEL_SMP_TEST ?= 0
 KERNEL_DOCS_TLS ?= 0
 KERNEL_DOCS_AES ?= 0
@@ -64,6 +66,28 @@ KERNEL_RTL8168_RX_BATCH ?= 0
 KERNEL_RTL8168_RX_LOAN ?= 0
 KERNEL_RTL8168_TX_SG ?= 0
 KERNEL_UEFI_AMDVI ?= 0
+ifneq ($(KERNEL_BLOCK_TEST),0)
+ifeq ($(filter $(KERNEL_BLOCK_TEST),1 nvme),)
+$(error KERNEL_BLOCK_TEST must be 0, 1, or nvme)
+endif
+ifneq ($(KERNEL_GND):$(KERNEL_DOCS_TLS),0:0)
+$(error block tests cannot use GND or Docs TLS)
+endif
+ifeq ($(KERNEL_BLOCK_TEST),1)
+ifneq ($(KERNEL_BOOT):$(KERNEL_DOCS_NVME),multiboot:0)
+$(error the VirtIO block test requires Multiboot without Docs NVMe)
+endif
+else
+ifneq ($(KERNEL_DOCS_NVME),1)
+$(error the NVMe block test requires KERNEL_DOCS_NVME=1)
+endif
+endif
+endif
+ifneq ($(KERNEL_DOCS_NVME),0)
+ifneq ($(KERNEL_DOCS_NVME):$(KERNEL_GND):$(KERNEL_DOCS_TLS):$(KERNEL_UEFI_AMDVI),1:0:0:0)
+$(error Docs NVMe requires KERNEL_DOCS_NVME=1 without GND, Docs TLS or AMD-Vi)
+endif
+endif
 ifneq ($(KERNEL_RTL8168_TX_SG),0)
 ifneq ($(KERNEL_DOCS_BENCH_TRACE):$(KERNEL_UEFI_AMDVI):$(KERNEL_RTL8168_TX_SG),1:0:1)
 $(error KERNEL_RTL8168_TX_SG=1 requires the traced Docs benchmark without guest AMD-Vi)
@@ -220,6 +244,9 @@ ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_SMP_TEST)),/smp-test)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BLOCK_TEST)),/block-test)
+BUILD := $(BUILD)$(if $(filter nvme,$(KERNEL_BLOCK_TEST)),/nvme-test)
+BUILD := $(BUILD)$(if $(filter nvme,$(KERNEL_BLOCK_TEST)),,$(if $(filter 1,$(KERNEL_DOCS_NVME)),/docs-nvme))
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL8168_TEST)),/rtl8168-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_UEFI_RTL815X_TEST)),/rtl815x-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_EMU_RTL8152)),/emu-rtl8152)
@@ -277,13 +304,17 @@ QEMU_BOOT := "$(QEMU)"
 QEMU_BOOT_ARGS := -kernel $(IMAGE)
 QEMU_MEMORY := 64M
 endif
+ifneq ($(filter 1,$(KERNEL_GND) $(KERNEL_DOCS_TLS) $(KERNEL_BLOCK_TEST) $(KERNEL_DOCS_NVME)),)
+OBJECTS += $(BUILD)/dma.o $(BUILD)/$(if $(filter 1,$(KERNEL_DOCS_NVME)),nvme,virtio_blk).o
+KERNEL_FLAGS += -DGREENFIELD_BLOCK
+endif
+KERNEL_FLAGS += $(if $(filter 1 nvme,$(KERNEL_BLOCK_TEST)),-DGREENFIELD_BLOCK_TEST)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_NVME)),-DGREENFIELD_DOCS_NVME)
 ifeq ($(KERNEL_GND),1)
-OBJECTS += $(BUILD)/virtio_blk.o
 KERNEL_FLAGS += -DGREENFIELD_GND
 QEMU_MEMORY := $(KERNEL_GND_RAM)
 endif
 ifeq ($(KERNEL_DOCS_TLS),1)
-OBJECTS += $(BUILD)/virtio_blk.o
 KERNEL_FLAGS += -DGREENFIELD_DOCS_TLS
 endif
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_AP_READY)),-DGREENFIELD_AP_READY)
@@ -305,7 +336,7 @@ USER_COMMANDS := $(call programs,$$3 == "tool")
 NET_COMMANDS := $(call programs,$$3 == "net")
 SMP_PROGRAMS := bench_parallel bench_stream smpprobe
 SKIP_PROGRAMS := $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd) $(if $(KERNEL_SSH_DIR),,sshd) \
-	$(if $(filter 1,$(KERNEL_SMP_TEST)),,$(SMP_PROGRAMS))
+	$(if $(filter 1,$(KERNEL_SMP_TEST)),,$(SMP_PROGRAMS)) $(if $(filter 1 nvme,$(KERNEL_BLOCK_TEST)),,blockprobe)
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(filter-out $(SKIP_PROGRAMS),$(call programs,1))))
 vpath %.c $(addprefix $(ROOT)/src/userland/,$(USER_COMMANDS) $(NET_COMMANDS))
 TARGET := --target=x86_64-unknown-none-elf -march=x86-64
@@ -343,6 +374,7 @@ NET_COMMON := $(addprefix $(BUILD)/guest/,base.o arch.o runtime/dns_greenfield.o
 DOCS_FLAGS := $(filter-out -Wframe-larger-than=4096,$(CFLAGS)) -Wframe-larger-than=32768 \
 	-I$(GUEST) -ffunction-sections -fdata-sections -MMD -MP
 $(addprefix $(BUILD)/guest/runtime/,docs_start.o os_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS)),-DGREENFIELD_DOCS_TLS)
+$(addprefix $(BUILD)/guest/runtime/,docs_start.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_NVME)),-DGREENFIELD_DOCS_NVME)
 $(BUILD)/guest/memory.o: DOCS_FLAGS += -DGREENFIELD_GUEST
 ifeq ($(KERNEL_DOCS_BENCH),1)
 DOCS_BENCH_PROFILE := $(if $(filter 1,$(KERNEL_RTL8168_MSI)),msi,polling)$(if $(filter 1,$(KERNEL_RTL8168_RX_BATCH)),-rx-batch)$(if $(filter 1,$(KERNEL_UEFI_AMDVI)),-amdvi)$(if $(filter 1,$(KERNEL_TCP_FAST_START)),-fast-start)
@@ -502,10 +534,16 @@ KERNEL_PRIVATE_HEADERS := kernel.h net.h vm.h process.h scheduler.h thread.h que
 $(BUILD)/kernel.o: kernel.c $(KERNEL_PRIVATE_HEADERS) ramfs.h port.h pci.h drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/rtl8168_info.h $(SHARED)/emu_xhci.h Makefile $(if $(KERNEL_FLAGS),acpi.h framebuffer.h drivers/xhci.h uefi_platform.h $(SHARED)/uefi_boot.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/kernel.o: drivers/virtio_blk.h
+$(BUILD)/kernel.o: drivers/block.h
 $(BUILD)/kernel.o: drivers/amdvi.h
 
-$(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/virtio_blk.h drivers/virtio_pci.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) port.h Makefile | $(BUILD)
+$(BUILD)/dma.o: dma.c dma.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/block.h drivers/virtio_pci.h dma.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) port.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/nvme.o: drivers/nvme.c drivers/block.h dma.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl8168.h port.h Makefile | $(BUILD)
@@ -518,7 +556,7 @@ $(BUILD)/vm.o: vm.c pci.h $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h)
 $(BUILD)/random.o: random.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/process.o: process.c $(KERNEL_PRIVATE_HEADERS) boot_image.h ramfs.h Makefile | $(BUILD)
+$(BUILD)/process.o: process.c $(KERNEL_PRIVATE_HEADERS) drivers/block.h boot_image.h ramfs.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/scheduler.o: scheduler.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h port.h Makefile | $(BUILD)
@@ -533,7 +571,7 @@ $(BUILD)/query.o: query.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 $(BUILD)/acpi.o: acpi.c acpi.h pci.h $(BOOT_HEADER) $(SHARED)/uefi_boot.h $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/amdvi.o: drivers/amdvi.c drivers/amdvi.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
+$(BUILD)/amdvi.o: drivers/amdvi.c drivers/amdvi.h dma.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/framebuffer.o: framebuffer.c framebuffer.h $(SHARED)/base.h Makefile | $(BUILD)
@@ -571,7 +609,7 @@ $(BUILD)/rtl815x-check: tests/rtl815x-check.c $(RTL815X_SOURCES) drivers/rtl815x
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wconversion -Wshadow -DUEFI_RTL815X_TEST -I. -I$(SHARED) \
 		tests/rtl815x-check.c $(RTL815X_SOURCES) -o $@
 
-$(BUILD)/uefi_platform.o: uefi_platform.c uefi_platform.h $(KERNEL_PRIVATE_HEADERS) pci.h acpi.h drivers/amdvi.h drivers/rtl8168.h drivers/xhci.h $(SHARED)/rtl8168_info.h Makefile | $(BUILD)
+$(BUILD)/uefi_platform.o: uefi_platform.c uefi_platform.h $(KERNEL_PRIVATE_HEADERS) pci.h acpi.h drivers/amdvi.h dma.h drivers/rtl8168.h drivers/xhci.h $(SHARED)/rtl8168_info.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h drivers/virtio_pci.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) port.h Makefile | $(BUILD)
@@ -618,7 +656,7 @@ $(BUILD)/probe_start.user.o: tests/probe.S Makefile | $(BUILD)
 $(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+$(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/blockprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/probe.user.o: $(ROOT)/src/userland/commands.h
@@ -755,6 +793,16 @@ kernel-tcp-fuzz: $(BUILD)/tcp-fuzz
 	$(BUILD)/tcp-fuzz -runs=100000000 -max_total_time=$(KERNEL_TCP_FUZZ_TIME) -max_len=1514
 
 .PHONY: kernel-smp-check
+.PHONY: kernel-block-check
+ifneq ($(KERNEL_BLOCK_TEST),0)
+kernel-block-check: $(IMAGE)
+	$(if $(filter uefi,$(KERNEL_BOOT)),KERNEL_BLOCK_EFI_DIR="$(EFI_DIR)" KERNEL_BLOCK_ESP="$(BUILD)/esp") \
+		node tests/block-check.mjs "$(KERNEL_TIMEOUT)" "$(KERNEL_BLOCK_TEST)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+else
+kernel-block-check:
+	$(MAKE) KERNEL_BLOCK_TEST=1 kernel-block-check
+endif
+
 ifeq ($(KERNEL_SMP_TEST),1)
 kernel-smp-check: $(IMAGE)
 	node tests/smp-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)

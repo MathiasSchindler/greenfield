@@ -222,7 +222,7 @@ bool thread_allows_call(const Cpu *cpu, u64 op) {
     case BOOT_VM_RESERVE: case BOOT_VM_COMMIT: case BOOT_VM_DECOMMIT: case BOOT_VM_RELEASE:
     case BOOT_THREAD_START: case BOOT_WAIT32: case BOOT_WAKE_ONE: case BOOT_WAKE_ALL:
         return true;
-    case BOOT_BLOCK_SIZE: case BOOT_BLOCK_READ:
+    case BOOT_BLOCK_SIZE: case BOOT_BLOCK_READ: case BOOT_BLOCK_SUBMIT: case BOOT_BLOCK_COLLECT:
         return cpu->current->may_block;
     case BOOT_NET_OPEN: case BOOT_NET_CONFIG: case BOOT_NET_BIND: case BOOT_NET_READ:
     case BOOT_NET_WRITE: case BOOT_NET_BATCH: case BOOT_NET_TX_PENDING: case BOOT_NET_STATS:

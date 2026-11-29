@@ -136,9 +136,9 @@ static bool modern_pair(Pair *p, u16 which) {
     u32 cpus = irq_cpu_count();
     u32 rx_cpu = (1u + 2u * which) % cpus, tx_cpu = (2u + 2u * which) % cpus;
     return virtio_queue_init(&modern, &p->receive, (u16)(2 * which), QUEUE, rx_cpu,
-                             p->rx.desc, &p->rx.avail_flags, (const void *)&p->rx.used_flags) &&
+                             (usize)p->rx.desc, (usize)&p->rx.avail_flags, (usize)&p->rx.used_flags) &&
            virtio_queue_init(&modern, &p->transmit, (u16)(2 * which + 1), QUEUE, tx_cpu,
-                             p->tx.desc, &p->tx.avail_flags, (const void *)&p->tx.used_flags);
+                             (usize)p->tx.desc, (usize)&p->tx.avail_flags, (usize)&p->tx.used_flags);
 }
 
 static bool enable_pairs(void) {
@@ -187,7 +187,7 @@ static bool open_modern(void) {
         if (!modern_pair(&pairs[i], i)) return false;
     }
     if (pair_count > 1 && !virtio_queue_init(&modern, &control.queue, (u16)(2 * max_pairs), 4, 0,
-                         control.desc, control.avail, (const void *)&control.used_flags)) return false;
+                         (usize)control.desc, (usize)control.avail, (usize)&control.used_flags)) return false;
     if (!virtio_ready(&modern) || (pair_count > 1 && !enable_pairs())) return false;
     serial_text(pair_count > 1 ? "kernel: virtio-net modern PCI MMIO + MSI-X (2 queue pairs)\n" :
                                  "kernel: virtio-net modern PCI MMIO + MSI-X (1 queue pair)\n");

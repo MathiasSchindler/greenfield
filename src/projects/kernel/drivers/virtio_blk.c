@@ -1,5 +1,6 @@
-#include "virtio_blk.h"
+#include "block.h"
 #include "virtio_pci.h"
+#include "dma.h"
 #include "kernel.h"
 #include "kernel_boot.h"
 #include "port.h"
@@ -9,47 +10,87 @@ enum {
     FEATURES = 0, DRIVER_FEATURES = 4,
     QUEUE_PFN = 8, QUEUE_SIZE = 12, QUEUE_SELECT = 14, QUEUE_KICK = 16,
     STATUS = 18, CONFIG = 20, ACK = 1, DRIVER = 2, READY = 4,
-    READ_ONLY = 1u << 5, MULTIQUEUE = 1u << 12, NEXT = 1, DEVICE_WRITES = 2,
+    READ_ONLY = 1u << 5, FLUSH = 1u << 9, MULTIQUEUE = 1u << 12, NEXT = 1, DEVICE_WRITES = 2,
     SECTOR = 512, QUEUE_MAX = 256, MAX_BLOCK_QUEUES = 2, CONFIG_NUM_QUEUES = 34,
+    REQUEST_TIMEOUT_NS = 250000000,
 };
 typedef struct Desc { u64 addr; u32 len; u16 flags, next; } Desc;
 typedef struct Used { u32 head, len; } Used;
 typedef struct Header { u32 type, reserved; u64 sector; } Header;
+typedef struct BlockRequest { Header header; volatile u8 status; } BlockRequest;
 _Static_assert(sizeof(Desc) == 16 && sizeof(Header) == 16, "virtio block layout");
 
 typedef struct BlockQueue {
-    _Alignas(4096) u8 ring[3 * 4096];
+    DmaBuffer ring, bounce, command;
     VirtioQueue completion;
     u16 seen, size;
+    const VmSpace *owner;
+    u64 token, deadline;
+    u32 kind, count, skip, requested;
 } BlockQueue;
 static BlockQueue queues[MAX_BLOCK_QUEUES];
-static _Alignas(4096) u8 buffer[BOOT_BLOCK_MAX];
-static Header request;
-static volatile u8 result;
 static u16 ports, queue_count = 1, next_queue;
 static usize capacity;
-static bool failed;
+static u64 next_token;
+static bool failed, writable;
 static int claimed_slot = -1;
 static VirtioPci modern;
 
-bool virtio_blk_claims(u8 bus, u8 slot, u8 function) {
-    return !failed && claimed_slot == slot && modern.dev.bus == bus && modern.dev.function == function;
+u8 block_pci_driver(u8 bus, u8 slot, u8 function) {
+    return !failed && claimed_slot == slot && modern.dev.bus == bus && modern.dev.function == function ?
+        BOOT_PCI_VIRTIO_BLOCK : BOOT_PCI_UNCLAIMED;
+}
+
+void block_shutdown(void) {
+    bool stopped = true;
+    if (modern.common) stopped = virtio_reset(&modern);
+    else if (ports) {
+        out8(ports + STATUS, 0);
+        u64 start = clock_ns();
+        while (in8(ports + STATUS) && clock_ns() - start < 100000000) cpu_relax();
+        stopped = !in8(ports + STATUS);
+        pci_write16(&modern.dev, 4, (u16)(pci_read32(&modern.dev, 4) & ~4u));
+        ports = 0;
+    }
+    if (!stopped) serial_text("kernel: virtio-blk reset unconfirmed; DMA pages quarantined\n");
+    for (u16 i = 0; i < MAX_BLOCK_QUEUES; i++) {
+        BlockQueue *q = &queues[i];
+        dma_release(&q->ring, stopped);
+        dma_release(&q->bounce, stopped);
+        dma_release(&q->command, stopped);
+        u8 *bytes = (u8 *)q;
+        usize len = sizeof *q;
+        __asm__ volatile("rep stosb" : "+D"(bytes), "+c"(len) : "a"(0u) : "memory");
+    }
+    capacity = 0;
+    queue_count = 1;
+    next_queue = 0;
+    writable = false;
+    claimed_slot = -1;
 }
 
 static i64 fail(const char *message) {
-    // All DMA targets are kernel-owned and remain reserved after a device fault.
-    if (modern.common) (void)virtio_reset(&modern);
-    else if (ports) out8(ports + STATUS, 0);
+    block_shutdown();
     failed = true;
     serial_text(message);
     return BOOT_BLOCK_ERROR;
 }
 
 static usize used_offset(usize size) {
-    return (size * (sizeof(Desc) + sizeof(u16)) + 6u + 4095u) & ~(usize)4095;
+    return (size * (sizeof(Desc) + sizeof(u16)) + 6u + PAGE - 1) & ~(usize)(PAGE - 1);
 }
 
-i64 virtio_blk_size(void) {
+static bool map_buffer(DmaBuffer *buffer, usize size, DmaDirection direction) {
+    return dma_alloc(buffer, size) && dma_map(buffer, direction);
+}
+
+static bool map_queue(BlockQueue *q, u16 size) {
+    return map_buffer(&q->ring, used_offset(size) + 6 + size * sizeof(Used), DMA_BIDIRECTIONAL) &&
+           map_buffer(&q->bounce, BOOT_BLOCK_MAX, writable ? DMA_BIDIRECTIONAL : DMA_FROM_DEVICE) &&
+           map_buffer(&q->command, sizeof(BlockRequest), DMA_BIDIRECTIONAL);
+}
+
+i64 block_size(void) {
     if (failed) return BOOT_BLOCK_ERROR;
     if (capacity) return (i64)capacity;
     int mode = virtio_find(&modern, 2);
@@ -66,8 +107,15 @@ i64 virtio_blk_size(void) {
         out8(ports + STATUS, ACK | DRIVER);
     }
     u64 features = mode == VIRTIO_MODERN ? virtio_features(&modern) : in32(ports + FEATURES);
-    if (!(features & READ_ONLY))
+    if (!(features & READ_ONLY)) {
+#ifdef GREENFIELD_BLOCK_TEST
+        if (mode != VIRTIO_MODERN || !(features & FLUSH))
+            return fail("kernel: writable virtio-blk requires modern PCI and flush support\n");
+        writable = true;
+#else
         return fail("kernel: virtio-blk refuses writable media\n");
+#endif
+    }
     u64 sectors = 0;
     if (mode == VIRTIO_MODERN) {
         u8 capacity_bytes[8];
@@ -77,7 +125,7 @@ i64 virtio_blk_size(void) {
                 return fail("kernel: invalid virtio-blk queue count\n");
             if ((count[0] | (u16)count[1] << 8) >= MAX_BLOCK_QUEUES) queue_count = MAX_BLOCK_QUEUES;
         }
-        if (!virtio_negotiate(&modern, READ_ONLY | (queue_count > 1 ? MULTIQUEUE : 0u)) ||
+        if (!virtio_negotiate(&modern, (writable ? FLUSH : READ_ONLY) | (queue_count > 1 ? MULTIQUEUE : 0u)) ||
             !virtio_config_read(&modern, 0, capacity_bytes, sizeof capacity_bytes))
             return fail("kernel: virtio-blk feature or capacity negotiation failed\n");
         for (u32 i = 0; i < 8; i++) sectors |= (u64)capacity_bytes[i] << (8 * i);
@@ -94,8 +142,12 @@ i64 virtio_blk_size(void) {
             BlockQueue *q = &queues[i];
             u16 size = (u16)min_size(virtio_queue_max(&modern, i), QUEUE_MAX);
             u32 cpu = (cpus - 1 + (u32)i) % cpus;
-            if (size < 4 || !virtio_queue_init(&modern, &q->completion, i, size, cpu,
-                    q->ring, q->ring + size * sizeof(Desc), q->ring + used_offset(size)))
+            if (size < 4 || (size & (size - 1)) || !map_queue(q, size))
+                return fail("kernel: virtio-blk DMA queue unavailable\n");
+            usize avail = size * sizeof(Desc), used = used_offset(size);
+            if (!virtio_queue_init(&modern, &q->completion, i, size, cpu,
+                    dma_address(&q->ring, 0, avail), dma_address(&q->ring, avail, used - avail),
+                    dma_address(&q->ring, used, q->ring.size - used)))
                 return fail("kernel: virtio-blk queue MSI-X setup failed\n");
             q->size = size;
         }
@@ -103,12 +155,13 @@ i64 virtio_blk_size(void) {
         serial_text(queue_count > 1 ? "kernel: virtio-blk modern PCI MMIO + MSI-X (2 queues)\n" :
                                      "kernel: virtio-blk modern PCI MMIO + MSI-X (1 queue)\n");
     } else {
-        u8 *queue = queues[0].ring;
-        u16 size = queues[0].size;
+        BlockQueue *q = &queues[0];
+        u16 size = q->size;
         if (size < 4 || size > QUEUE_MAX || (size & (size - 1)) || in32(ports + QUEUE_PFN))
             return fail("kernel: unsupported virtio-blk queue\n");
-        *(u16 *)(queue + size * sizeof(Desc)) = 1;
-        out32(ports + QUEUE_PFN, (u32)((usize)queue >> 12));
+        if (!map_queue(q, size)) return fail("kernel: virtio-blk DMA queue unavailable\n");
+        *(u16 *)(q->ring.cpu + size * sizeof(Desc)) = 1;
+        out32(ports + QUEUE_PFN, (u32)(dma_address(&q->ring, 0, q->ring.size) / PAGE));
         out8(ports + STATUS, ACK | DRIVER | READY);
     }
     capacity = (usize)(sectors * SECTOR);
@@ -116,55 +169,142 @@ i64 virtio_blk_size(void) {
     return (i64)capacity;
 }
 
-static bool transfer(usize offset, usize count) {
-    BlockQueue *q = &queues[next_queue];
-    next_queue = (u16)((next_queue + 1) % queue_count);
-    u8 *queue = q->ring;
-    u16 size = q->size, seen = q->seen;
-    Desc *desc = (Desc *)queue;
-    u16 *avail = (u16 *)(queue + size * sizeof(Desc));
-    u16 *used = (u16 *)(queue + used_offset(size));
-    volatile Used *entries = (volatile Used *)(used + 2);
-    request = (Header){.sector = offset / SECTOR};
-    result = 0xff;
-    desc[0] = (Desc){(u64)&request, sizeof request, NEXT, 1};
-    desc[1] = (Desc){(u64)buffer, (u32)count, NEXT | DEVICE_WRITES, 2};
-    desc[2] = (Desc){(u64)&result, sizeof result, DEVICE_WRITES, 0};
-    avail[2 + seen % size] = 0;
-    u16 expected = (u16)(seen + 1);
-    u64 previous_irq = load_acquire(&q->completion.interrupts);
-    __atomic_store_n(&avail[1], expected, __ATOMIC_RELEASE);
+static void issue(BlockQueue *q, const VmSpace *owner, u64 token, u32 kind, u64 offset, u32 len) {
+    Desc *desc = (Desc *)q->ring.cpu;
+    u16 *avail = (u16 *)(q->ring.cpu + q->size * sizeof(Desc));
+    BlockRequest *request = (BlockRequest *)q->command.cpu;
+    u32 skip = (u32)(offset % SECTOR);
+    u32 count = (len + skip + SECTOR - 1) & ~(u32)(SECTOR - 1);
+    request->header = (Header){.type = kind == BOOT_BLOCK_FLUSH ? 4u : kind, .sector = offset / SECTOR};
+    request->status = 0xff;
+    desc[0] = (Desc){dma_address(&q->command, 0, sizeof(Header)), sizeof(Header), NEXT, 1};
+    if (kind != BOOT_BLOCK_FLUSH)
+        desc[1] = (Desc){dma_address(&q->bounce, 0, count), count,
+            NEXT | (kind == BOOT_BLOCK_IN ? DEVICE_WRITES : 0), 2};
+    desc[kind == BOOT_BLOCK_FLUSH ? 1 : 2] =
+        (Desc){dma_address(&q->command, __builtin_offsetof(BlockRequest, status), 1), 1, DEVICE_WRITES, 0};
+    q->owner = owner;
+    q->token = token;
+    q->kind = kind;
+    q->skip = skip;
+    q->requested = len;
+    q->count = count;
+    q->deadline = clock_ns() + REQUEST_TIMEOUT_NS;
+    avail[2 + q->seen % q->size] = 0;
+    __atomic_store_n(&avail[1], (u16)(q->seen + 1), __ATOMIC_RELEASE);
     if (modern.common) virtio_notify(&q->completion);
     else out16(ports + QUEUE_KICK, 0);
-    u64 start = clock_ns();
-    u16 completed;
-    while ((completed = __atomic_load_n(&used[1], __ATOMIC_ACQUIRE)) == seen ||
-           (modern.common && load_acquire(&q->completion.interrupts) == previous_irq)) {
-        if (clock_ns() - start >= 250000000) return false;
-        if (modern.common) __asm__ volatile("sti; nop; cli" ::: "memory");
-        else cpu_relax();
-    }
-    bool ok = completed == expected && entries[seen % size].head == 0 &&
-        entries[seen % size].len == count + sizeof result && result == 0;
-    q->seen = completed;
-    return ok;
 }
 
-i64 virtio_blk_read(const VmSpace *vm, usize offset, usize dst, usize size_bytes) {
-    i64 ready = virtio_blk_size();
+static i64 completion(BlockQueue *q) {
+    const u16 *used = (const u16 *)(q->ring.cpu + used_offset(q->size));
+    u16 completed = __atomic_load_n(&used[1], __ATOMIC_ACQUIRE);
+    if (completed == q->seen) {
+        if (clock_ns() >= q->deadline) return fail("kernel: virtio-blk request timed out\n");
+        return BOOT_BLOCK_BUSY;
+    }
+    const volatile Used *entries = (const volatile Used *)(used + 2);
+    const BlockRequest *request = (const BlockRequest *)q->command.cpu;
+    u32 len = q->kind == BOOT_BLOCK_IN ? q->count + 1 : 1;
+    if (completed != (u16)(q->seen + 1) || entries[q->seen % q->size].head ||
+        entries[q->seen % q->size].len != len || request->status != 0)
+        return fail("kernel: virtio-blk invalid or failed completion\n");
+    return q->count;
+}
+
+static void retire(BlockQueue *q) {
+#ifdef GREENFIELD_DOCS_TLS
+    u8 *wipe = q->bounce.cpu;
+    usize len = q->count;
+    __asm__ volatile("rep stosb" : "+D"(wipe), "+c"(len) : "a"(0u) : "memory");
+#endif
+    q->seen++;
+    q->deadline = q->token = 0;
+    q->owner = 0;
+}
+
+static BlockQueue *acquire_queue(u32 kind) {
+    for (u16 i = 0; i < queue_count; i++) {
+        BlockQueue *q = &queues[i];
+        if (!q->deadline) continue;
+        if (!q->owner) {
+            i64 rc = completion(q);
+            if (rc == BOOT_BLOCK_ERROR) return 0;
+            if (rc >= 0) { retire(q); continue; }
+        }
+        if (q->kind == BOOT_BLOCK_FLUSH || kind == BOOT_BLOCK_FLUSH) return 0;
+    }
+    for (u16 i = 0; i < queue_count; i++) {
+        BlockQueue *q = &queues[next_queue];
+        next_queue = (u16)((next_queue + 1) % queue_count);
+        if (!q->deadline) return q;
+    }
+    return 0;
+}
+
+i64 block_submit(const VmSpace *vm, const BootBlockSubmit *req) {
+    u32 skip = (u32)(req->offset % SECTOR);
+    if (req->kind > BOOT_BLOCK_FLUSH || (req->kind != BOOT_BLOCK_OUT && req->buffer) ||
+        (req->kind == BOOT_BLOCK_FLUSH ? req->offset || req->size :
+         !req->size || req->size > BOOT_BLOCK_MAX - skip ||
+         (req->kind == BOOT_BLOCK_OUT && (skip || req->size % SECTOR))))
+        return BOOT_INVALID;
+    i64 ready = block_size();
+    if (ready < 0) return ready;
+    if (req->kind != BOOT_BLOCK_IN && !writable) return BOOT_UNSUPPORTED;
+    if (req->offset > capacity || req->size > capacity - req->offset) return BOOT_INVALID;
+    if (next_token == ((1ull << 63) - 1)) return BOOT_NO_SPACE;
+    BlockQueue *q = acquire_queue(req->kind);
+    if (!q) return failed ? BOOT_BLOCK_ERROR : BOOT_BLOCK_BUSY;
+    if (req->kind == BOOT_BLOCK_OUT && !copy_from_user(vm, q->bounce.cpu, (usize)req->buffer, req->size))
+        return BOOT_INVALID;
+    issue(q, vm, ++next_token, req->kind, req->offset, req->size);
+    return (i64)q->token;
+}
+
+i64 block_collect(const VmSpace *vm, const BootBlockCollect *req) {
+    if (failed) return BOOT_BLOCK_ERROR;
+    if (!req->token) return BOOT_INVALID;
+    for (u16 i = 0; i < queue_count; i++) {
+        BlockQueue *q = &queues[i];
+        if (q->owner != vm || q->token != req->token) continue;
+        if (req->buffer ? q->kind != BOOT_BLOCK_IN || req->size != q->requested : req->size != 0)
+            return BOOT_INVALID;
+        i64 rc = completion(q);
+        if (rc < 0) return rc;
+        bool copied = !req->buffer || copy_to_user(vm, (usize)req->buffer, q->bounce.cpu + q->skip, req->size);
+        rc = copied ? (i64)q->requested : BOOT_INVALID;
+        retire(q);
+        return rc;
+    }
+    return BOOT_INVALID;
+}
+
+void block_detach(const VmSpace *vm) {
+    for (u16 i = 0; i < queue_count; i++)
+        if (queues[i].owner == vm) queues[i].owner = 0;
+}
+
+i64 block_read(const VmSpace *vm, usize offset, usize dst, usize size_bytes) {
+    i64 ready = block_size();
     if (ready < 0) return ready;
     if (offset > capacity || size_bytes > capacity - offset) return BOOT_INVALID;
     usize len = size_bytes;
     while (len) {
         usize skip = offset % SECTOR;
-        usize take = min_size(len, sizeof buffer - skip);
+        usize take = min_size(len, BOOT_BLOCK_MAX - skip);
         usize physical = (skip + take + SECTOR - 1) & ~(usize)(SECTOR - 1);
-        if (!transfer(offset - skip, physical)) return fail("kernel: virtio-blk request failed or timed out\n");
-        bool copied = copy_to_user(vm, dst, buffer + skip, take);
-#ifdef GREENFIELD_DOCS_TLS
-        u8 *wipe = buffer;
-        __asm__ volatile("rep stosb" : "+D"(wipe), "+c"(physical) : "a"(0u) : "memory");
-#endif
+        BlockQueue *q = acquire_queue(BOOT_BLOCK_IN);
+        if (!q) return failed ? BOOT_BLOCK_ERROR : BOOT_BLOCK_BUSY;
+        issue(q, vm, 0, BOOT_BLOCK_IN, offset - skip, (u32)physical);
+        i64 rc;
+        while ((rc = completion(q)) == BOOT_BLOCK_BUSY) {
+            if (modern.common) __asm__ volatile("sti; nop; cli" ::: "memory");
+            else cpu_relax();
+        }
+        if (rc < 0) return rc;
+        bool copied = copy_to_user(vm, dst, q->bounce.cpu + skip, take);
+        retire(q);
         if (!copied) return BOOT_INVALID;
         dst += take;
         offset += take;

@@ -1,13 +1,13 @@
 #ifndef GREENFIELD_AMDVI_H
 #define GREENFIELD_AMDVI_H
 
-#include "base.h"
+#include "dma.h"
 
 enum { AMDVI_MAX_DOMAINS = 4 };
 
 typedef struct AmdDmaRegion {
     const u8 *start, *end;
-    bool write;
+    DmaDirection direction;
 } AmdDmaRegion;
 
 typedef struct AmdDmaDevice {

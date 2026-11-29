@@ -13,6 +13,8 @@ PROGRAM(gnd,        special, IMAGE_NET | IMAGE_BLOCK | IMAGE_BACKGROUND, "gnd [P
 #else
 #ifdef GREENFIELD_DOCS_TLS
 PROGRAM(docs,       special, IMAGE_NET | IMAGE_BACKGROUND | IMAGE_BLOCK, "docs [PORT] [--tls] [&] (serve the built-in documentation)")
+#elif defined(GREENFIELD_DOCS_NVME)
+PROGRAM(docs,       special, IMAGE_NET | IMAGE_BACKGROUND | IMAGE_BLOCK, "docs [PORT] [&] (requires a formatted journal disk)")
 #else
 PROGRAM(docs,       special, IMAGE_NET | IMAGE_BACKGROUND, "docs [&] (serve the built-in documentation)")
 #endif
@@ -45,6 +47,9 @@ PROGRAM(netinfo,    tool,    IMAGE_NET | IMAGE_REMOTE, "netinfo (show network dr
 PROGRAM(nettraffic, net,     IMAGE_NET | IMAGE_BACKGROUND, "nettraffic [SECONDS (1..60)] [&] (count Ethernet traffic by direction and type)")
 PROGRAM(netbench,   net,     IMAGE_NET | IMAGE_BACKGROUND, "netbench HOST [COUNT [ICMP_BYTES]] [&] (measure ICMP round trips and loss)")
 PROGRAM(memprobe,   special, 0, "memprobe (check high-memory availability)")
+#ifdef GREENFIELD_BLOCK_TEST
+PROGRAM(blockprobe, special, IMAGE_BLOCK, "blockprobe write|verify|readonly|detach|leased (test disposable block media)")
+#endif
 #ifdef GREENFIELD_SMP_TEST
 PROGRAM(bench_parallel, special, 0, "bench_parallel [--quick]")
 PROGRAM(bench_stream, special, 0, "bench_stream [--quick]")

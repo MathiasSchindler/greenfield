@@ -12,10 +12,10 @@ const duration = Number(seconds);
 assert(Number.isInteger(duration) && duration > 0 && duration <= 600);
 const trace = process.env.KERNEL_BOOT_TRACE === "1";
 const overlap = process.env.KERNEL_FAST_BOOT === "1" && Number(cpus) > 1;
-const benchProfile = fault === "0" ? process.env.DOCS_BENCH_PROFILE : "";
-const bootDhcp = process.env.KERNEL_UEFI_RTL8168_NET === "1" && !benchProfile;
-const noDhcp = process.env.KERNEL_BOOT_DHCP_NO_SERVER === "1";
 const isolated = process.env.KERNEL_UEFI_AMDVI === "1";
+const benchProfile = fault === "0" && !isolated ? process.env.DOCS_BENCH_PROFILE : "";
+const bootDhcp = !isolated && process.env.KERNEL_UEFI_RTL8168_NET === "1" && !benchProfile;
+const noDhcp = process.env.KERNEL_BOOT_DHCP_NO_SERVER === "1";
 const smep = process.env.KERNEL_CHECK_SMEP === "1";
 if (smep) {
     const cpu = qemu.indexOf("-cpu");
@@ -24,6 +24,8 @@ if (smep) {
 }
 const hub = fault === "0" ? process.env.KERNEL_UEFI_USB_HUB ?? "" : "";
 const iommu = fault === "0" ? process.env.KERNEL_UEFI_XHCI_AMDVI ?? (isolated ? "isolated" : "") : "";
+const dmar = fault === "0" && process.env.KERNEL_UEFI_DMAR === "1";
+assert(!dmar || !iommu, "Intel DMAR and AMD-Vi fixtures are mutually exclusive");
 assert(["", "active", "inactive", "isolated"].includes(iommu));
 assert(["", "1", "empty", "split"].includes(hub), "expected KERNEL_UEFI_USB_HUB=1, empty or split");
 if (hub === "1" || hub === "split") {
@@ -57,6 +59,7 @@ const downstream = fault !== "0" ? [] : [
     "-device", "nvme,bus=inventory-disk,drive=inventory-media,serial=inventory",
 ];
 if (iommu) downstream.push("-device", iommu === "isolated" ? "amd-iommu,dma-remap=on,intremap=off" : "amd-iommu");
+if (dmar) downstream.push("-device", "intel-iommu,intremap=on");
 if (iommu === "isolated") downstream.push("-trace", "enable=amdvi_page_fault");
 if (bootDhcp) downstream.push("-netdev", `user,id=dhcp,restrict=on${noDhcp ? ",ipv4=off" : ""}`,
     "-device", "virtio-net-pci,netdev=dhcp,disable-legacy=on,mq=on,vectors=6");
@@ -111,7 +114,9 @@ async function qtestCall(socket, op, ...args) {
     return result[1] && BigInt(result[1]);
 }
 
-async function checkDeniedDma(command, controller, key, shell) {
+const requesterId = ([, bus, slot, fn]) => BigInt(`0x${bus}`) * 256n + BigInt(`0x${slot}`) * 8n + BigInt(fn);
+
+async function checkDeniedDma(command, controller, inventory, key, shell) {
     const symbols = execFileSync("llvm-nm", [process.env.KERNEL_TEST_ELF], { encoding: "utf8", timeout: 5000 });
     const symbol = name => {
         const address = new RegExp(`^([\\da-f]+) [bB] ${name}$`, "m").exec(symbols);
@@ -119,15 +124,40 @@ async function checkDeniedDma(command, controller, key, shell) {
         return BigInt(`0x${address[1]}`);
     };
     const target = symbol("__rtl_tx_start");
-    const [, bus, slot, fn] = controller;
-    const id = BigInt(`0x${bus}`) * 256n + BigInt(`0x${slot}`) * 8n + BigInt(fn);
+    const id = requesterId(controller);
     const ecam = /PCI ECAM base=(0x[\da-f]+)/.exec(output);
-    const cfg = BigInt(ecam[1]) + id * 4096n;
+    const pciConfig = device => BigInt(ecam[1]) + requesterId(device) * 4096n;
+    const cfg = pciConfig(controller);
     const socket = await connect(qtest);
     const read = (size, addr) => qtestCall(socket, `read${size}`, addr);
     const write = (size, addr, value) => qtestCall(socket, `write${size}`, addr, value);
     try {
         await command("stop");
+        const iommu = inventory.find(device => device[4] === "1022" && device[6].startsWith("0806"));
+        const unclaimed = inventory.find(device => device[6] === "010802" && device[8] === "unclaimed");
+        assert(iommu && unclaimed, "expected AMD-Vi and an unclaimed NVMe requester");
+        const iommuCfg = pciConfig(iommu);
+        let cap = await read("b", iommuCfg + 0x34n), iommuBar = 0n;
+        const caps = new Set();
+        while (cap >= 0x40n && cap <= 0xf4n && cap % 4n === 0n && !caps.has(cap)) {
+            caps.add(cap);
+            const header = await read("w", iommuCfg + cap);
+            if ((header & 255n) === 0x0fn) {
+                iommuBar = ((await read("l", iommuCfg + cap + 8n)) << 32n) |
+                    ((await read("l", iommuCfg + cap + 4n)) & ~0x3fffn);
+                break;
+            }
+            cap = header >> 8n;
+        }
+        assert(iommuBar, "missing AMD-Vi PCI capability");
+        const pageMask = 0x000ffffffffff000n;
+        const dte = (await read("q", iommuBar) & pageMask) + requesterId(unclaimed) * 32n;
+        const entry = await read("q", dte);
+        assert.equal(entry & 0x0e03n, 0x0403n, "unclaimed requester must use a valid translation");
+        const root = entry & pageMask;
+        assert(root, "unclaimed requester needs an empty page-table root");
+        assert.equal(await read("q", root + target / (2n * 1024n * 1024n) * 8n), 0n);
+        console.log("PASS: an unclaimed PCI requester has a blocking AMD-Vi page table");
         const barLo = await read("l", cfg + 0x10n);
         assert.equal(barLo & 7n, 4n);
         const bar = (await read("l", cfg + 0x14n)) << 32n | barLo & ~15n;
@@ -265,12 +295,13 @@ async function checkShell(command) {
     }
     assert.match(output, /kernel: UEFI RAM bounds \[0x[\da-f]{16},0x[\da-f]{16}\)\n/);
     assert.match(output, /kernel: ACPI IVRS (?:not found|checksum valid; DMA remapping not configured)\n/);
+    if (dmar) assert.match(output, /^kernel: ACPI DMAR remapping units=0x01; interrupt remapping advertised; VT-d not configured$/m);
     if (iommu === "inactive") {
         assert.match(output, /ACPI IVRS checksum valid/);
         assert.match(output, /experimental xHCI DMA preflight passed/);
     }
     if (iommu === "isolated")
-        assert.match(output, /^kernel: AMD-Vi isolates xHCI; other requesters passthrough$/m);
+        assert.match(output, /^kernel: AMD-Vi isolates xHCI; unclaimed DMA denied$/m);
     assert.match(output, /kernel: USB HID boot keyboard ready\n/);
     if (qemu.includes("qemu-xhci,id=xhci,msi=on,msix=on")) assert.match(output, /kernel: xHCI MSI-X enabled\n/);
     if (qemu.includes("qemu-xhci,id=xhci,msi=on,msix=off")) assert.match(output, /kernel: xHCI MSI enabled\n/);
@@ -511,7 +542,7 @@ async function checkShell(command) {
     for (const code of ["c", "l", "e", "a", "r", "ret"]) await key(code);
     await waitFor("greenfield> clear\n\x1b[2J\x1b[Hgreenfield> ");
     await checkConsoleLine(command, "greenfield> ", 10, true);
-    if (iommu === "isolated") await checkDeniedDma(command, controllers.at(-1), key, shell);
+    if (iommu === "isolated") await checkDeniedDma(command, controllers.at(-1), inventory, key, shell);
     guest.stdin.end("shutdown\n");
     const [exit] = await exited;
     assert.equal(exit, 33);

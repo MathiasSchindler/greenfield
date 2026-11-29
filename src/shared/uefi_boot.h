@@ -4,7 +4,7 @@
 #include "base.h"
 
 #define UEFI_KERNEL_BASE 0x2000000
-#define UEFI_KERNEL_MAX (2u * 1024u * 1024u)
+#define UEFI_KERNEL_MAX (3u * 1024u * 1024u)
 #define UEFI_MEMORY_MAP_CAPACITY (64u * 1024u)
 #define UEFI_GOP_APERTURE (64u * 1024u * 1024u)
 #define UEFI_AP_TRAMPOLINE_MAX 0x9ffffu

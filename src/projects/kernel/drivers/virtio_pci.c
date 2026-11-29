@@ -14,6 +14,12 @@ static bool ensure_bar(VirtioPci *vp, u8 bir) {
 }
 
 int virtio_find(VirtioPci *vp, u16 type) {
+#ifdef UEFI_AMDVI
+    // VirtIO does not have an AMD-Vi domain in this profile.
+    (void)vp;
+    (void)type;
+    return VIRTIO_ABSENT;
+#endif
     u16 legacy = (u16)(0x0fffu + type);
     u32 found = pci_find(0x1af4, legacy, (u16)(0x1040u + type), &vp->dev);
     if (!found) return VIRTIO_ABSENT;
@@ -123,7 +129,7 @@ static bool vector(VirtioPci *vp, usize reg, u32 cpu, u64 *count) {
 }
 
 bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u32 cpu,
-                       const void *desc, const void *avail, const void *used) {
+                       u64 desc, u64 avail, u64 used) {
     if (!size || (size & (size - 1)) || size > virtio_queue_max(vp, index) ||
         read16(vp, QUEUE_ENABLE)) return false;
     usize offset = (usize)read16(vp, QUEUE_NOTIFY) * vp->notify_multiplier;
@@ -133,9 +139,9 @@ bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u
     queue->notify = (volatile u16 *)(vp->notify + offset);
     queue->index = index;
     write16(vp, QUEUE_SIZE, size);
-    *(volatile u64 *)(vp->common + QUEUE_DESC) = (u64)desc;
-    *(volatile u64 *)(vp->common + QUEUE_AVAIL) = (u64)avail;
-    *(volatile u64 *)(vp->common + QUEUE_USED) = (u64)used;
+    *(volatile u64 *)(vp->common + QUEUE_DESC) = desc;
+    *(volatile u64 *)(vp->common + QUEUE_AVAIL) = avail;
+    *(volatile u64 *)(vp->common + QUEUE_USED) = used;
     write16(vp, QUEUE_ENABLE, 1);
     return read16(vp, QUEUE_ENABLE) == 1;
 }

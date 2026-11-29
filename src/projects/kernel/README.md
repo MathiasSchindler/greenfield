@@ -650,10 +650,11 @@ Keep the known-good GRUB image when trying this profile.
 The domains use 4 KiB identity-addressed mappings only for dedicated driver
 DMA pages. The NIC can read but not write its TX payload pages; its rings and
 RX buffers are read/write. Driver state, application memory, and IOMMU tables
-are not mapped into either domain. Other requesters remain in passthrough.
-This does not isolate the whole platform, configure interrupt remapping, or
-prevent peer-to-peer paths that bypass the IOMMU. It protects normal DMA
-requests reaching AMD-Vi with the verified requester ID.
+are not mapped into either domain. Unclaimed requester IDs reaching the unit
+use a blocking page table. VirtIO has no domain in this profile and is not
+started. This does not isolate peer-to-peer paths that bypass the IOMMU or
+configure interrupt remapping. Dynamic IOVA mapping and unmapping are not
+supported; the static domain pages remain reserved until platform reset.
 
 The profile requires one inactive AMD-Vi unit with a verified IVRS and PCI
 identity, supported requester scopes, and no IVMD reserved-memory rules.
@@ -664,10 +665,61 @@ keeps AMD-Vi and its reserved tables in place until platform reset. Boot prints
 the result; `dmesg` drains and reports pending IOMMU events.
 
 Run the same OVMF `kernel-check` with `KERNEL_UEFI_AMDVI=1` to test an emulated
-AMD-Vi unit. It verifies real xHCI keyboard transfers and that a deliberately
-redirected xHCI write faults without changing an unmapped guest page. QEMU
-does not emulate the Lenovo RTL8168H. Bare-metal firmware policy and NIC
-operation with this profile still need verification on the Lenovo.
+AMD-Vi unit. It verifies that an unclaimed PCI device receives a blocking
+translation, that xHCI keyboard transfers work, and that an xHCI write
+outside its domain faults without changing guest memory. Use the non-AMD-Vi
+profile for QEMU VirtIO DHCP and HTTP checks. QEMU does not emulate the
+Lenovo RTL8168H; bare-metal firmware policy and NIC operation still need
+verification on the Lenovo.
+
+UEFI also validates Intel DMAR remapping-unit descriptors and reports the
+firmware's interrupt-remapping flag, without configuring VT-d. Verify
+discovery in OVMF with `KERNEL_UEFI_DMAR=1 make kernel-check KERNEL_BOOT=uefi`.
+
+In identity-DMA profiles, VirtIO block allocates its queue rings, command
+metadata, and read buffers through the kernel DMA API. The kernel reclaims
+device-visible pages only after a confirmed reset; otherwise it quarantines
+them until platform reset. GND snapshots and Docs TLS credentials still
+require read-only media. GND uses the synchronous read interface; Docs TLS
+reads certificate and key data through async `Io` completion.
+
+`make kernel-block-check KERNEL_TIMEOUT=45` builds the separate
+`KERNEL_BLOCK_TEST=1` profile and uses a disposable raw disk. The test
+submits reads and writes to two queues, checks that flush waits for both
+queues and holds later requests, verifies a completed backend flush, and
+restarts QEMU to check data and neighboring sectors. Async writes must be
+sector-aligned; overlapping operations need caller ordering. The test does
+not exercise physical power loss or make the Docs journal durable.
+
+### Experimental NVMe and persistent Docs
+
+```sh
+make kernel-block-check KERNEL_BLOCK_TEST=nvme KERNEL_BOOT=uefi KERNEL_CPUS=4 KERNEL_TIMEOUT=60
+```
+
+The QEMU fixture checks one dedicated namespace with 512-byte and 4 KiB
+logical blocks, async submission and completion, MSI-X-routed queues,
+flush, and raw readback after restart. Docs additionally verifies WebSocket
+edit replay after QEMU is killed and recovery from a corrupted newer bank.
+This is not a physical power-loss test.
+
+`make kernel KERNEL_BOOT=uefi KERNEL_DOCS_NVME=1` enables the journal
+backend without including the raw block test program. This profile requires
+one NVMe controller and one namespace, with no IOMMU advertised to UEFI.
+It refuses to start the NVMe controller if it has no safe DMA domain. It
+does not add namespaces or change their format. Create a **new disposable
+image file** with:
+
+```sh
+node src/projects/kernel/tests/docs-nvme-image.mjs NEW_RAW_IMAGE
+```
+
+Expose that image as the dedicated NVMe namespace. Docs refuses an
+unformatted namespace or one of a different size and takes exclusive
+ownership of the block device while running. Each commit updates the
+inactive bank, flushes it, then writes and flushes its generation and hash.
+The previously committed bank is left intact. The default Docs profile
+still uses a RAM journal, and GND still uses synchronous reads.
 
 ## Boot and program loading
 

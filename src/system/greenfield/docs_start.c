@@ -11,7 +11,11 @@ const bool docs_tls_timing = true;
 const char docs_usage[] = "usage: docs [PORT] [--batch|--adaptive]";
 const bool docs_tls_timing = false;
 #endif
+#ifdef GREENFIELD_DOCS_NVME
+const char *const docs_journal_warning = 0;
+#else
 const char *const docs_journal_warning = "Docs RAM journal: edits are lost when this server exits";
+#endif
 
 void docs_tls_paths(int argc, char **argv, int *index, const char **chain, const char **key) {
     (void)argc; (void)argv; (void)index; (void)chain; (void)key;

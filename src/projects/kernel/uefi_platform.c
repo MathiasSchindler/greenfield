@@ -260,13 +260,13 @@ static const char *check_amd_dma_units(void) {
         domain[i] = (AmdDmaDevice){.requester = pci_requester(pci[i]), .regions = 1};
         AmdDmaRegion *region = &domain[i].region[0];
         xhci_dma_range(i, &region->start, &region->end);
-        region->write = true;
+        region->direction = DMA_BIDIRECTIONAL;
     }
     usize count = uefi_xhci_count;
     if (rtl8168_pci->config) {
         pci[count] = rtl8168_pci;
         domain[count++] = (AmdDmaDevice){pci_requester(rtl8168_pci), 2,
-            {{__rtl_dma_start, __rtl_dma_end, true}, {__rtl_tx_start, __rtl_tx_end, false}}};
+            {{__rtl_dma_start, __rtl_dma_end, DMA_BIDIRECTIONAL}, {__rtl_tx_start, __rtl_tx_end, DMA_TO_DEVICE}}};
     }
     u8 flags = 0;
     for (usize i = 0; i < count; i++) {
@@ -283,8 +283,8 @@ static const char *check_amd_dma_units(void) {
         if (!quiesce_requester(pci[i])) return "could not quiesce AMD-Vi requester";
     failure = amdvi_start(mmio, flags, domain, count);
     if (failure) return failure;
-    serial_text(rtl8168_pci->config ? "kernel: AMD-Vi isolates RTL8168H and xHCI; other requesters passthrough\n" :
-                                    "kernel: AMD-Vi isolates xHCI; other requesters passthrough\n");
+    serial_text(rtl8168_pci->config ? "kernel: AMD-Vi isolates RTL8168H and xHCI; unclaimed DMA denied\n" :
+                                    "kernel: AMD-Vi isolates xHCI; unclaimed DMA denied\n");
     return 0;
 }
 #else

@@ -18,6 +18,9 @@ typedef enum BootUefiPhase {
 
 _Noreturn void stop(u32 code);
 bool guest_poweroff_supported(void);
+#ifdef GREENFIELD_UEFI
+bool uefi_identity_dma_allowed(void);
+#endif
 i64 platform_reboot(void);
 _Noreturn void panic(const char *message);
 void console_byte(u8 byte);

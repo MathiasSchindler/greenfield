@@ -6,6 +6,9 @@
 #include "scheduler.h"
 #include "query.h"
 #include "thread.h"
+#ifdef GREENFIELD_BLOCK
+#include "drivers/block.h"
+#endif
 
 extern _Noreturn void enter_user(usize ip, usize sp, usize args);
 static u64 next_pid;
@@ -112,6 +115,9 @@ _Noreturn void start_program(Cpu *cpu, Space *s) {
 
 void space_destroy(Space *s) {
     thread_stop_space(s);
+#ifdef GREENFIELD_BLOCK
+    if (s->may_block) block_detach(&s->vm);
+#endif
     if (s->may_query) query_close(s);
     if (s->net_opened) net_space_destroy(s);
     vm_destroy(&s->vm);
@@ -312,6 +318,9 @@ SysFrame *process_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         scheduler_discard_job();
         while (depth) space_destroy(&chain->spaces[depth--]);
         space_destroy(&chain->spaces[0]);
+#ifdef GREENFIELD_BLOCK
+        block_shutdown();
+#endif
         if (!vm_all_pages_reclaimed()) panic("physical page leak at shutdown");
         serial_text("kernel: shutdown complete; all allocated pages reclaimed\n");
         stop(0x10);
@@ -360,6 +369,9 @@ SysFrame *process_exit_status(Cpu *cpu, u32 status) {
         return &chain->resume[depth];
     }
     scheduler_discard_job();
+#ifdef GREENFIELD_BLOCK
+    block_shutdown();
+#endif
     if (!vm_all_pages_reclaimed()) panic("physical page leak");
     if (status) panic("init exited with failure");
     serial_text("kernel: init exited 0; all allocated pages reclaimed\n");

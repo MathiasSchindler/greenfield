@@ -29,7 +29,7 @@ u64 virtio_features(const VirtioPci *vp);
 bool virtio_negotiate(const VirtioPci *vp, u64 features);
 u16 virtio_queue_max(const VirtioPci *vp, u16 index);
 bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u32 cpu,
-                       const void *desc, const void *avail, const void *used);
+                       u64 desc, u64 avail, u64 used);
 bool virtio_config_irq(VirtioPci *vp, u64 *count);
 bool virtio_queue_affinity(VirtioPci *vp, VirtioQueue *rx, VirtioQueue *tx, u32 cpu);
 bool virtio_ready(const VirtioPci *vp);

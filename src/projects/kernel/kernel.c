@@ -7,8 +7,8 @@
 #include "scheduler.h"
 #include "query.h"
 #include "thread.h"
-#if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
-#include "drivers/virtio_blk.h"
+#ifdef GREENFIELD_BLOCK
+#include "drivers/block.h"
 #endif
 #include "elf.h"
 #include "ramfs.h"
@@ -61,6 +61,9 @@ bool lapic_x2;
 #ifdef GREENFIELD_UEFI
 static AcpiInfo uefi_devices;
 static bool efi_booted, serial_present, efi_qemu;
+bool uefi_identity_dma_allowed(void) {
+    return !uefi_devices.ivrs_present && !uefi_devices.other_iommu_present;
+}
 #endif
 
 static BootChain boot_chain;
@@ -364,8 +367,9 @@ static u8 pci_driver(const BootPciInfo *dev) {
     if (xhci_claims(dev->bus, dev->slot, dev->function)) return BOOT_PCI_XHCI;
 #endif
     if (virtio_net_claims(dev->bus, dev->slot, dev->function)) return BOOT_PCI_VIRTIO_NET;
-#if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
-    if (virtio_blk_claims(dev->bus, dev->slot, dev->function)) return BOOT_PCI_VIRTIO_BLOCK;
+#ifdef GREENFIELD_BLOCK
+    u8 block_driver = block_pci_driver(dev->bus, dev->slot, dev->function);
+    if (block_driver) return block_driver;
 #endif
     return BOOT_PCI_UNCLAIMED;
 }
@@ -1271,10 +1275,13 @@ static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_QUERY_CLOSE:
         frame->rax = (u64)query_call(current, frame->rax, arg, len);
         return frame;
-#if defined(GREENFIELD_GND) || defined(GREENFIELD_DOCS_TLS)
+#ifdef GREENFIELD_BLOCK
     case BOOT_BLOCK_SIZE:
         if (!current->may_block || arg || len) break;
-        frame->rax = (u64)virtio_blk_size();
+#ifdef GREENFIELD_DOCS_NVME
+        if (!block_permitted(&current->vm)) { frame->rax = (u64)BOOT_BLOCK_BUSY; return frame; }
+#endif
+        frame->rax = (u64)block_size();
         return frame;
     case BOOT_BLOCK_READ: {
         BootBlockRead req;
@@ -1282,9 +1289,35 @@ static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
             !copy_from_user(&current->vm, &req, arg, len)) break;
         if (!req.size || req.size > BOOT_BLOCK_MAX ||
             !user_range(&current->vm, (usize)req.buffer, req.size, true)) break;
-        frame->rax = (u64)virtio_blk_read(&current->vm, req.offset, (usize)req.buffer, req.size);
+#ifdef GREENFIELD_DOCS_NVME
+        if (!block_permitted(&current->vm)) { frame->rax = (u64)BOOT_BLOCK_BUSY; return frame; }
+#endif
+        frame->rax = (u64)block_read(&current->vm, req.offset, (usize)req.buffer, req.size);
         return frame;
     }
+    case BOOT_BLOCK_SUBMIT: {
+        BootBlockSubmit req;
+        if (!current->may_block || len != sizeof req || arg % _Alignof(BootBlockSubmit) ||
+            !copy_from_user(&current->vm, &req, arg, len)) break;
+#ifdef GREENFIELD_DOCS_NVME
+        if (!block_permitted(&current->vm)) { frame->rax = (u64)BOOT_BLOCK_BUSY; return frame; }
+#endif
+        frame->rax = (u64)block_submit(&current->vm, &req);
+        return frame;
+    }
+    case BOOT_BLOCK_COLLECT: {
+        BootBlockCollect req;
+        if (!current->may_block || len != sizeof req || arg % _Alignof(BootBlockCollect) ||
+            !copy_from_user(&current->vm, &req, arg, len)) break;
+        frame->rax = (u64)block_collect(&current->vm, &req);
+        return frame;
+    }
+#ifdef GREENFIELD_DOCS_NVME
+    case BOOT_BLOCK_CLAIM:
+        if (!current->may_block || arg || len) break;
+        frame->rax = (u64)block_claim(&current->vm);
+        return frame;
+#endif
 #endif
     case BOOT_RUN:
 #ifdef GREENFIELD_SSH
@@ -1687,6 +1720,16 @@ _Noreturn void kernel_uefi_main(UefiBoot *boot) {
     serial_text(info->ivrs_valid ? "kernel: ACPI IVRS checksum valid; DMA remapping not configured\n" :
                 info->ivrs_present ? "kernel: ACPI IVRS invalid; DMA remapping not configured\n" :
                 "kernel: ACPI IVRS not found\n");
+    if (info->dmar_present) {
+        if (!info->dmar_valid) serial_text("kernel: ACPI DMAR invalid; VT-d not configured\n");
+        else {
+            serial_text("kernel: ACPI DMAR remapping units=0x");
+            console_hex(info->dmar_count, 2);
+            serial_text(info->dmar_interrupt_remapping ?
+                "; interrupt remapping advertised; VT-d not configured\n" :
+                "; interrupt remapping not advertised; VT-d not configured\n");
+        }
+    }
     boot_uefi_mark(BOOT_PCI_START);
     uefi_pci_init(info, efi_qemu, save_pci, &rtl8168_pci, &rtl8168_ambiguous);
     pci_scanned = true;

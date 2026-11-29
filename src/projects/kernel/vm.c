@@ -253,8 +253,8 @@ static u64 *page_alloc(void) {
     return page;
 }
 
-#ifdef GREENFIELD_UEFI
-void *vm_reserve_low_pages(usize pages) {
+u64 *vm_alloc_dma_pages(usize pages) {
+    if (!pages || pages > LOW_PAGES) panic("invalid low-page allocation");
     acquire(&pool_lock);
     u64 *page = take_run(pages, 1, LOW_PAGES);
     release(&pool_lock);
@@ -262,9 +262,17 @@ void *vm_reserve_low_pages(usize pages) {
     usize first = physical(page) / PAGE;
     for (usize j = 0; j < pages; j++) set_state(first + j, PAGE_USED);
     record_allocation(pages);
-    __atomic_add_fetch(&permanent_pages, pages, __ATOMIC_RELAXED);
-    __atomic_sub_fetch(&live_pages, pages, __ATOMIC_RELAXED);
     clear_pages(page, pages);
+    return page;
+}
+
+#ifdef GREENFIELD_UEFI
+void *vm_reserve_low_pages(usize pages) {
+    u64 *page = vm_alloc_dma_pages(pages);
+    if (page) {
+        __atomic_add_fetch(&permanent_pages, pages, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&live_pages, pages, __ATOMIC_RELAXED);
+    }
     return page;
 }
 #endif
@@ -296,16 +304,37 @@ static void free_huge(u64 *page) {
     release(&pool_lock);
 }
 
+static void quarantine_page(usize addr) {
+    set_state(addr / PAGE, PAGE_UNAVAILABLE);
+    __atomic_sub_fetch(&tracked_pages, 1, __ATOMIC_RELAXED);
+    if (addr >= 4 * GiB) __atomic_sub_fetch(&high_pages, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&quarantined_pages, 1, __ATOMIC_RELAXED);
+}
+
+void vm_release_dma_pages(u64 *page, usize pages, bool stopped) {
+    usize addr = (usize)page;
+    if (!addr || addr % PAGE || addr >= PHYS_LOW_LIMIT || !pages || pages > (PHYS_LOW_LIMIT - addr) / PAGE)
+        panic("invalid DMA page release");
+    for (usize i = 0; i < pages; i++)
+        if (state(addr / PAGE + i) != PAGE_USED) panic("DMA page is not allocated");
+    if (stopped) {
+        for (usize i = 0; i < pages; i++) set_state(addr / PAGE + i, PAGE_FREE);
+        acquire(&pool_lock);
+        runs = run_at(addr / PAGE, pages, runs);
+        release(&pool_lock);
+    } else {
+        for (usize i = 0; i < pages; i++) quarantine_page(addr + i * PAGE);
+    }
+    __atomic_sub_fetch(&live_pages, pages, __ATOMIC_RELAXED);
+}
+
 void page_free(u64 *page) {
     usize addr = physical(page);
     if ((addr % PAGE) || addr >= PHYS_LIMIT || state(addr / PAGE) != PAGE_USED)
         panic("invalid physical page release");
     if (net_page_busy(addr)) {
         /* An unconfirmed NIC reset must not put DMA-visible pages back in circulation. */
-        set_state(addr / PAGE, PAGE_UNAVAILABLE);
-        __atomic_sub_fetch(&tracked_pages, 1, __ATOMIC_RELAXED);
-        if (addr >= 4 * GiB) __atomic_sub_fetch(&high_pages, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&quarantined_pages, 1, __ATOMIC_RELAXED);
+        quarantine_page(addr);
     } else {
         set_state(addr / PAGE, PAGE_FREE);
         if (!pool_online) next_free = min_size(next_free, addr / PAGE);

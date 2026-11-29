@@ -115,9 +115,9 @@ hardware coalescing.
 **Invariants & pitfalls:**
 - **Image size & AMD-Vi window check:** Because `rx_buffers` and `tx_buffers`
   live in `.bss` (`.dma.rtl` and `.dma.rtl.tx`), check two linker/IOMMU limits:
-  1. [kernel.ld](../kernel.ld) asserts `__image_end - __image_start <= 2M` for
+  1. [kernel.ld](../kernel.ld) asserts `__image_end - __image_start <= 3M` for
      UEFI builds. `256 * 2048` bytes = 512 KiB per direction (1 MiB total),
-     which may push the UEFI image past 2 MiB unless buffers are moved to
+     which may push the UEFI image past 3 MiB unless buffers are moved to
      `vm_reserve_low_pages()` (like AMD-Vi tables) or the UEFI loader limit is
      revisited.
   2. [amdvi.c](../drivers/amdvi.c) assumes each driver's DMA image spans at most

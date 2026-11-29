@@ -490,7 +490,10 @@ kernel-rtl815x-check:
 kernel-tcp-host-check kernel-tcp-fuzz kernel-tcp-ipv6-check:
 	$(MAKE) -C src/projects/kernel $@
 
-.PHONY: kernel-gnd-check kernel-gnd-run
+.PHONY: kernel-gnd-check kernel-gnd-run kernel-block-check
+kernel-block-check:
+	$(MAKE) -C src/projects/kernel $@
+
 .PHONY: kernel-docs-tls-check kernel-docs-https-bench
 kernel-docs-tls-check kernel-docs-https-bench:
 	$(MAKE) -C src/projects/kernel $@ KERNEL_DOCS_TLS=1

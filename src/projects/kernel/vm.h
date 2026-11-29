@@ -54,6 +54,8 @@ UefiRam uefi_memory_init(const UefiBoot *boot);
 #endif
 
 u64 *page_try_alloc(void);
+u64 *vm_alloc_dma_pages(usize pages);
+void vm_release_dma_pages(u64 *page, usize pages, bool stopped);
 u64 *vm_permanent_page(void);
 void page_free(u64 *page);
 void vm_activate(const VmSpace *s);
