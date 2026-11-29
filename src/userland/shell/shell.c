@@ -482,6 +482,11 @@ BOOT_MAIN void _start(void) {
         BOOT_WARN("network: boot DHCP failed; run netinfo or retry dhcp\n");
     else BOOT_PRINT("network: boot DHCP configured IPv4\n");
 #endif
+#ifdef GREENFIELD_MINECRAFT
+    static const BootArgs minecraft = {.count = 2, .word = {"minecraft", "--offline-world"}};
+    if (boot_call(BOOT_START, (usize)&minecraft, sizeof minecraft) < 0)
+        BOOT_WARN("minecraft: could not start the boot job; try minecraft --offline-world &\n");
+#endif
     static History history;
     BootArgs args;
     for (;;) {

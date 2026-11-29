@@ -2,7 +2,7 @@
 
 Greenfield is a collection of freestanding C11 software and experiments.
 It includes a shared runtime, an x86-64 kernel and its userland, an x86-64
-emulator, and two applications. The design documents describe the principles
+emulator, and several applications. The design documents describe the principles
 behind the code; each project has its own build instructions and limitations.
 
 ## Design principles
@@ -31,5 +31,6 @@ results.
 | [Kernel](src/projects/kernel/README.md) | An experimental x86-64 kernel with Multiboot and UEFI boot paths, isolated user programs, multicore scheduling experiments, device drivers, and QEMU integration tests. |
 | [Docs](src/projects/docs/README.md) | A collaborative Markdown editor prototype with a browser client, a WebSocket server, and a document model shared between native code and WebAssembly. It can run as a native application or as a Greenfield guest. |
 | [GND](src/projects/gnd/README.md) | A read-only search service for local snapshots of the German National Library's Integrated Authority File (GND). It includes an RDF/XML importer, a compact index format, and native and Greenfield guest server builds. |
+| [Minecraft](src/projects/minecraft/README.md) | A freestanding Minecraft Java Edition 26.3 server that boots as a Greenfield user process and serves a small offline world over Ethernet. |
 | [Emulator](src/projects/emu/README.md) | A freestanding x86-64 interpreter that boots the Greenfield kernel directly. It also runs selected other guests, including Alpine Linux in tested configurations, and provides CPU, device, and boot tests. |
 | [Userland](src/userland/) | The Greenfield shell and separately built commands for file and text operations, networking, hardware diagnostics, and benchmarks. |

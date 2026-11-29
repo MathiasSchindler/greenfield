@@ -16,6 +16,7 @@ make kernel-check    # verify shell interaction, exit, and shutdown
 make kernel-net-check # fetch a test HTTP response through an emulated virtio NIC
 make kernel-network-check # verify the network tools against an isolated fixture
 make kernel-docs-check # check the real Docs server with two Chrome tabs
+make kernel-minecraft-check # boot MineC and exercise its Java protocol over the NIC
 make kernel-boot-bench # measure QEMU launch and guest boot phases
 ```
 
@@ -35,6 +36,7 @@ All interactive sessions use `make kernel-run`, with optional settings:
 | `KERNEL_NETWORK=off` (default) | No network device |
 | `KERNEL_NETWORK=outbound` | QEMU user networking, with no forwarded ports |
 | `KERNEL_NETWORK=docs` | Restricted networking; forward Docs on host loopback only |
+| `KERNEL_NETWORK=minecraft` | With `KERNEL_MINECRAFT=1`, forward TCP 25565 to the guest on host loopback only |
 | `KERNEL_BOOT=multiboot` (default) | QEMU direct boot with serial console and optional networking and SMP |
 | `KERNEL_BOOT=uefi` | Experimental offline OVMF boot with a framebuffer console |
 | `KERNEL_CPUS=1` (default) | QEMU logical CPU count (1 to 16), for either boot protocol |
@@ -841,13 +843,19 @@ window. It validates file and memory ranges and the executable entry point,
 zero-fills segment tails (including BSS), and rejects writable code pages
 in the user mapping. There is no executable loading from the RAM
 filesystem, dynamic linking, relocation, or thread-local storage. FP/SIMD is
-disabled by default and kernel stack canaries are not yet initialized; this is not
-intended for untrusted workloads.
+disabled by default; the Docs AES and Minecraft profiles save and restore
+user x87/XMM/MXCSR state. Kernel stack canaries are not yet initialized;
+this is not intended for untrusted workloads.
 
 ## Networking and Docs
 
 The QEMU network profiles and checks in this section require Multiboot.
 The client tools also work with the experimental Lenovo UEFI network profile.
+
+For the Minecraft server, run `make kernel-minecraft-run` or build a
+separate Ethernet-enabled image with `KERNEL_MINECRAFT=1`. See the
+[Minecraft project](../minecraft/README.md) for addresses and the Lenovo
+UEFI build.
 
 ### Network tools
 

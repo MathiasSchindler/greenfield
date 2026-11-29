@@ -63,7 +63,7 @@ typedef struct Cpu {
     struct Space *current;
     struct VmSpace *active_vm;
     struct KernelThread *thread;
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     struct FxState *fp;
 #endif
     bool kernel_locked;

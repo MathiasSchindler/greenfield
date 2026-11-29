@@ -63,7 +63,7 @@ void process_report(BootProcess *row, const Space *space, u64 now, u32 cpu, u32 
 }
 
 static void save_fp(Cpu *cpu) {
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     if (cpu->fp) {
         __asm__ volatile("fxsave64 %0" : "=m"(cpu->fp->bytes));
         cpu->fp->valid = true;
@@ -77,7 +77,7 @@ static void save_fp(Cpu *cpu) {
 void enter_thread_space(Cpu *cpu, Space *space, FxState *fp) {
     if (!cpu->id && !cpu->thread) process_pause(cpu->current);
     save_fp(cpu);
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     _Alignas(16) static const u8 initial_fp[512] = {0x7f, 3, [24] = 0x80, [25] = 0x1f};
     if (fp->valid) __asm__ volatile("fxrstor64 %0" :: "m"(fp->bytes));
     else __asm__ volatile("fxrstor64 %0" :: "m"(initial_fp));
@@ -90,7 +90,7 @@ void enter_thread_space(Cpu *cpu, Space *space, FxState *fp) {
 }
 
 void enter_space(Cpu *cpu, Space *space) {
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     enter_thread_space(cpu, space, &space->fp);
 #else
     enter_thread_space(cpu, space, 0);

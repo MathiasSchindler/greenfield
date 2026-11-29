@@ -30,6 +30,8 @@ KERNEL_FAST_BOOT ?= $(KERNEL_UEFI_AMDVI)
 endif
 KERNEL_BOOT ?= multiboot
 KERNEL_GND ?= 0
+KERNEL_MINECRAFT ?= 0
+KERNEL_MINECRAFT_PORT ?= 25565
 KERNEL_BLOCK_TEST ?= 0
 KERNEL_DOCS_NVME ?= $(if $(filter nvme,$(KERNEL_BLOCK_TEST)),1,0)
 KERNEL_SMP_TEST ?= 0
@@ -275,6 +277,7 @@ BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_AES)),/aes)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_TLS_TX_LOAN)),/tls-tx-loan)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_BENCH)),/docs-bench)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_DOCS_BENCH_TRACE)),/trace)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_MINECRAFT)),/minecraft)
 ifneq ($(KERNEL_SSH_DIR),)
 BUILD := $(abspath $(KERNEL_SSH_DIR))/$(patsubst $(ROOT)/build/kernel/%,%,$(BUILD))/ssh
 endif
@@ -333,6 +336,9 @@ KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_SMP_TEST)),-DGREENFIELD_SMP_TEST)
 KERNEL_FLAGS += $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_FAST_BOOT)),-DGREENFIELD_FAST_BOOT)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
+USER_SIMD := $(if $(filter 1,$(KERNEL_DOCS_AES) $(KERNEL_MINECRAFT)),-DGREENFIELD_USER_SIMD)
+MINECRAFT_DEFINE := $(if $(filter 1,$(KERNEL_MINECRAFT)),-DGREENFIELD_MINECRAFT)
+KERNEL_FLAGS += $(USER_SIMD) $(MINECRAFT_DEFINE)
 ifeq ($(KERNEL_EMU_RTL8152),1)
 OBJECTS += $(addprefix $(BUILD)/,xhci.o rtl8152.o rtl8153.o rtl815x.o)
 KERNEL_FLAGS += -DEMU_RTL8152 -DUEFI_RTL815X_TEST
@@ -347,7 +353,8 @@ USER_COMMANDS := $(call programs,$$3 == "tool")
 NET_COMMANDS := $(call programs,$$3 == "net")
 SMP_PROGRAMS := bench_parallel bench_stream smpprobe
 SKIP_PROGRAMS := $(if $(filter 1,$(KERNEL_GND)),docs queryprobe queryworker,gnd) $(if $(KERNEL_SSH_DIR),,sshd) \
-	$(if $(filter 1,$(KERNEL_SMP_TEST)),,$(SMP_PROGRAMS)) $(if $(filter 1 nvme,$(KERNEL_BLOCK_TEST)),,blockprobe)
+	$(if $(filter 1,$(KERNEL_SMP_TEST)),,$(SMP_PROGRAMS)) $(if $(filter 1 nvme,$(KERNEL_BLOCK_TEST)),,blockprobe) \
+	$(if $(MINECRAFT_DEFINE),,minecraft)
 USER_ELFS := $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(filter-out $(SKIP_PROGRAMS),$(call programs,1))))
 vpath %.c $(addprefix $(ROOT)/src/userland/,$(USER_COMMANDS) $(NET_COMMANDS))
 TARGET := --target=x86_64-unknown-none-elf -march=x86-64
@@ -403,6 +410,11 @@ $(BUILD)/guest/runtime/tcp_greenfield.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_
 $(addprefix $(BUILD)/guest/runtime/,tcp_greenfield.o io_greenfield.o): DOCS_FLAGS += $(if $(filter 1,$(KERNEL_TCP_DIRECT_RX)),-DGREENFIELD_TCP_DIRECT_RX)
 $(BUILD)/guest/server.o: DOCS_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_TLS_TX_LOAN)),-DGREENFIELD_DOCS_TLS_TX_LOAN)
 GND_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,base memory threading arch gnd_start gnd_server gnd_pages gnd_reader gnd_unicode)) $(GUEST_TRANSPORT) $(GUEST_IO)
+MINECRAFT := $(ROOT)/src/projects/minecraft
+MINECRAFT_OBJECTS := $(addprefix $(BUILD)/guest/minecraft/,$(addsuffix .o,main blocks chat deflate hotbar protocol sky world))
+MINECRAFT_RUNTIME := $(addprefix $(BUILD)/guest/,base.o memory.o arch.o) $(GUEST_TRANSPORT)
+# MineC uses scalar floating point and its original integer wire encodings.
+MINECRAFT_FLAGS := $(filter-out -mgeneral-regs-only -Wconversion,$(DOCS_FLAGS)) -msse2 -mno-avx
 
 include $(ROOT)/src/tools/conformance/scan.mk
 
@@ -456,6 +468,15 @@ kernel-gnd-run kernel-gnd-check:
 	@printf '%s\n' 'GND checks require KERNEL_GND=1.' >&2; exit 2
 endif
 
+.PHONY: kernel-minecraft-check
+ifeq ($(KERNEL_BOOT):$(KERNEL_MINECRAFT),multiboot:1)
+kernel-minecraft-check: $(IMAGE)
+	PYTHONDONTWRITEBYTECODE=1 python3 $(MINECRAFT)/tests/check.py "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+else
+kernel-minecraft-check:
+	@printf '%s\n' 'Minecraft checks require Multiboot and KERNEL_MINECRAFT=1.' >&2; exit 2
+endif
+
 kernel-run: $(IMAGE)
 ifeq ($(KERNEL_BOOT),uefi)
 	@test "$(KERNEL_NETWORK)" = off || { printf '%s\n' 'UEFI bring-up supports only offline boot.' >&2; exit 2; }
@@ -469,8 +490,11 @@ ifeq ($(KERNEL_DOCS_TLS),1)
 		-drive "if=none,id=docscreds,format=raw,readonly=on,file=$(KERNEL_DOCS_CREDENTIALS)" \
 		-device virtio-blk-pci,drive=docscreds,disable-legacy=on,num-queues=2
 else
+ifeq ($(KERNEL_NETWORK),minecraft)
+	@test "$(KERNEL_MINECRAFT)" = 1 || { printf '%s\n' 'Minecraft forwarding requires KERNEL_MINECRAFT=1.' >&2; exit 2; }
+endif
 	sh run.sh "$(TIMEOUT)" "$(KERNEL_RUN_TIMEOUT)" "$(QEMU_DISPLAY)" "$(KERNEL_NETWORK)" \
-		"$(KERNEL_DOCS_PORT)" $(QEMU_BOOT) $(QEMU_ARGS)
+		"$(if $(filter minecraft,$(KERNEL_NETWORK)),$(KERNEL_MINECRAFT_PORT),$(KERNEL_DOCS_PORT))" $(QEMU_BOOT) $(QEMU_ARGS)
 endif
 
 .PHONY: kernel-docs-tls-check kernel-docs-https-bench
@@ -657,13 +681,13 @@ $(BUILD)/init.user.o: $(ROOT)/src/system/init/init.c $(ROOT)/src/shared/base.h $
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/shell.user.o: $(ROOT)/src/userland/shell/shell.c $(ROOT)/src/userland/commands.h $(ROOT)/src/userland/shell_args.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) boot_image.h programs.inc Makefile | $(BUILD)
-	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_GND)),-Oz -DGREENFIELD_GND) $(if $(DOCS_BENCH_DEFINE),$(DOCS_BENCH_DEFINE),$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET)),-DBOOT_AUTO_DHCP)) $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH) -c $< -o $@
+	$(CC) $(CFLAGS) $(if $(filter 1,$(KERNEL_GND)),-Oz -DGREENFIELD_GND) $(if $(DOCS_BENCH_DEFINE),$(DOCS_BENCH_DEFINE),$(if $(filter 1,$(KERNEL_UEFI_RTL8168_NET) $(KERNEL_MINECRAFT)),-DBOOT_AUTO_DHCP)) $(if $(KERNEL_SSH_DIR),-DGREENFIELD_SSH) $(MINECRAFT_DEFINE) -c $< -o $@
 
 $(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/probe_start.user.o: tests/probe.S Makefile | $(BUILD)
-	$(CC) $(TARGET) $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES) -c $< -o $@
+	$(CC) $(TARGET) $(USER_SIMD) -c $< -o $@
 
 $(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -672,7 +696,7 @@ $(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/blockprobe.user.o $(BUIL
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/probe.user.o: $(ROOT)/src/userland/commands.h
-$(BUILD)/probe.user.o: CFLAGS += $(if $(filter 1,$(KERNEL_DOCS_AES)),-DGREENFIELD_DOCS_AES)
+$(BUILD)/probe.user.o: CFLAGS += $(USER_SIMD)
 
 $(BUILD)/%.user.o: %.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -773,6 +797,13 @@ $(BUILD)/guest/gnd_server.o: $(BUILD)/gnd_style.h
 $(BUILD)/gnd.user.elf: $(GND_OBJECTS) user.ld Makefile
 	$(LD) --fatal-warnings --no-undefined --gc-sections --strip-all -z max-page-size=4096 -T user.ld $(GND_OBJECTS) -o $@
 
+$(BUILD)/guest/minecraft/%.o: $(MINECRAFT)/%.c Makefile
+	mkdir -p $(@D)
+	$(CC) $(MINECRAFT_FLAGS) -c $< -o $@
+
+$(BUILD)/minecraft.user.elf: $(MINECRAFT_OBJECTS) $(MINECRAFT_RUNTIME) user.ld Makefile
+	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@
+
 $(addprefix $(BUILD)/guest/,$(addsuffix .o,bench_parallel bench_stream)): $(BUILD)/guest/%.o: $(ROOT)/src/tools/%.c $(ROOT)/src/tools/bench.h $(ROOT)/src/tools/bench_work.h Makefile
 	mkdir -p $(@D)
 	$(CC) $(DOCS_FLAGS) -DGREENFIELD_GUEST -DRT_PROFILE='"greenfield"' -c $< -o $@
@@ -827,6 +858,7 @@ kernel-smp-check:
 endif
 
 -include $(DOCS_OBJECTS:.o=.d) $(GND_OBJECTS:.o=.d) $(NET_COMMON:.o=.d) $(addprefix $(BUILD)/guest/,$(addsuffix .d,$(NET_COMMANDS)))
+-include $(MINECRAFT_OBJECTS:.o=.d)
 -include $(SMP_RUNTIME:.o=.d) $(addprefix $(BUILD)/guest/,$(addsuffix .d,$(SMP_PROGRAMS)))
 
 $(BUILD)/images.o: images.S boot_image.h programs.inc $(USER_ELFS) Makefile | $(BUILD)

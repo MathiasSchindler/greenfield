@@ -501,6 +501,13 @@ kernel-docs-tls-check kernel-docs-https-bench:
 kernel-gnd-check kernel-gnd-run:
 	$(MAKE) -C src/projects/kernel $@ KERNEL_GND=1 $(if $(GND_SNAPSHOT),GND_SNAPSHOT="$(abspath $(GND_SNAPSHOT))")
 
+.PHONY: kernel-minecraft-run kernel-minecraft-check
+kernel-minecraft-run:
+	$(MAKE) -C src/projects/kernel kernel-run KERNEL_MINECRAFT=1 KERNEL_NETWORK=minecraft
+
+kernel-minecraft-check:
+	$(MAKE) -C src/projects/kernel $@ KERNEL_MINECRAFT=1
+
 cross:
 	$(MAKE) OS=linux ARCH=x86_64 all audit
 	$(MAKE) OS=linux ARCH=aarch64 all audit

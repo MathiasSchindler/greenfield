@@ -3,6 +3,9 @@ PROGRAM(init,       special, IMAGE_INITIAL, "")
 PROGRAM(shell,      special, IMAGE_INIT_CHILD, "")
 PROGRAM(probe,      special, IMAGE_AP, "probe [-v] [--quick] | probe fault\nExample: probe --quick -v")
 PROGRAM(netprobe,   special, IMAGE_NET, "netprobe [hold|fault] (network test fixture)")
+#ifdef GREENFIELD_MINECRAFT
+PROGRAM(minecraft,  special, IMAGE_NET | IMAGE_BACKGROUND, "minecraft [--motd TEXT] [--offline-world [--players 1-4]] [&]")
+#endif
 PROGRAM(shutdown,   special, IMAGE_NO_ARGS | IMAGE_SHUTDOWN, "shutdown (power off a virtual guest)")
 PROGRAM(reboot,     tool,    IMAGE_NO_ARGS | IMAGE_SHUTDOWN, "reboot (request a platform reset)")
 #ifdef GREENFIELD_SSH

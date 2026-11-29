@@ -33,7 +33,7 @@ _start:
 .Lstack_name: .ascii "startup/stack-zero"
 .Lstack_end:
 
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
 .globl probe_xmm_set
 probe_xmm_set:
     movq %xmm15, %rax

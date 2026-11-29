@@ -101,7 +101,7 @@ static void report_cpu(u32 cpu) {
 }
 
 _Noreturn void probe_main(const BootArgs *args) {
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     if (args->count == 2 && command_is(args->word[1], "simd")) {
         extern u64 probe_xmm_set(u64 marker), probe_xmm_get(void);
         const u64 marker = 0x7842aa67cc137911ull;

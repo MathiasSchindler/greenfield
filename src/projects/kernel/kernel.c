@@ -530,13 +530,15 @@ static void cpu_init(Cpu *cpu) {
         if (extended & (1u << 2)) cr4 |= 1u << 11;
     }
     cpu->smap = (cr4 & (1u << 21)) != 0;
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     u32 a = 1, b, c = 0, d;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    const u32 simd = (1u << 24) | (1u << 26);
+    if ((d & simd) != simd) panic("user SIMD requires SSE2 and FXSAVE");
+#ifdef GREENFIELD_DOCS_AES
     const u32 crypto = (1u << 25) | (1u << 9) | (1u << 1);
-    if ((c & crypto) != crypto ||
-        (d & ((1u << 24) | (1u << 26))) != ((1u << 24) | (1u << 26)))
-        panic("Docs AES build requires AES-NI, PCLMULQDQ, SSSE3, SSE2 and FXSAVE");
+    if ((c & crypto) != crypto) panic("Docs AES build requires AES-NI, PCLMULQDQ and SSSE3");
+#endif
     u64 cr0;
     __asm__ volatile("mov %%cr0,%0" : "=r"(cr0));
     cr0 = (cr0 & ~12ull) | 2;

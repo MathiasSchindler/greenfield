@@ -6,7 +6,7 @@
 #include "vm.h"
 
 typedef struct FxState {
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     _Alignas(16) u8 bytes[512];
 #endif
     bool valid;
@@ -27,7 +27,7 @@ typedef struct Space {
     bool may_run_remote, capture_output;
 #endif
     BootSchedSample sched_sample;
-#ifdef GREENFIELD_DOCS_AES
+#ifdef GREENFIELD_USER_SIMD
     FxState fp;
 #endif
 } Space;
