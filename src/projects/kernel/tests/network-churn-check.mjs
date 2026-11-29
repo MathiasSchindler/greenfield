@@ -16,6 +16,8 @@ const loopback = "127.0.0.1", ip = 0x0a070001, guestIp = 0x0a07002c, serverPort 
 const mac = Buffer.of(2, 0, 0, 0, 0, 1), empty = Buffer.alloc(0);
 const SYN = 2, ACK = 16, FIN = 1, RST = 4, PSH = 8;
 const fastStart = process.env.KERNEL_TCP_FAST_START === "1";
+const loadOnly = process.env.KERNEL_CHURN_LOAD === "1";
+assert(!loadOnly || !useEmu, "the 600 requests/s load gate requires QEMU");
 const now = () => performance.now(), round = ms => Math.round(ms * 100) / 100;
 const flows = new Map(), missing = "/network-churn-fixture-missing";
 const assets = ["/", "/edit.wasm", "/visual.mjs"];
@@ -330,11 +332,11 @@ async function teardown(probe, kind) {
         slotObservedMs: round(now() - f.remoteFin), released: sample(last) };
 }
 
-async function ramp(rate, kind, expected) {
+async function ramp(rate, kind, expected, ms = 800) {
     const probe = await open();
     const baseline = await waitGauges(probe, atBaseline, 4000);
     const admissionBefore = (await readJson(probe, "/net-load")).metrics;
-    const offers = Math.floor(rate * 0.8), pending = new Set(), latencies = [];
+    const offers = Math.floor(rate * ms / 1000), pending = new Set(), latencies = [];
     const heldMs = kind === "delay-data-ack" ? 150 : 0;
     const stallFin = kind === "ack-fin-only";
     let guard;
@@ -385,10 +387,10 @@ async function ramp(rate, kind, expected) {
             await Promise.all(pending);
         })(),
         (async () => {
-            for (let i = 0; i < 16; i++) {
-                await delay(Math.max(0, start + i * 50 - now()), undefined, { signal: deadline });
+            for (let at = 0; at < ms; at += 50) {
+                await delay(Math.max(0, start + at - now()), undefined, { signal: deadline });
                 const { metrics, ms } = await readJson(probe);
-                assert(metrics.buffers_used >= 1 && metrics.buffers_used <= 8);
+                assert(metrics.buffers_used >= 1 && metrics.buffers_used <= metrics.buffer_capacity);
                 result.peakBuffers = Math.max(result.peakBuffers, metrics.buffers_used);
                 result.peakSlots = Math.max(result.peakSlots, metrics.connection_slots);
                 latencies.push(ms);
@@ -537,16 +539,18 @@ async function startGuest() {
 }
 
 let diagnostics = "";
-try {
-    await startGuest();
-    guest.stderr.setEncoding("utf8").on("data", chunk => { diagnostics += chunk; });
-    await until(() => output.includes("greenfield> "), "shell boot", 5000);
-    guest.stdin.write("dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.1\n");
-    await until(() => output.includes("address 10.7.0.44 mask 255.255.255.0 gateway 10.7.0.1 dns 10.7.0.1\ngreenfield> "),
-        "static IPv4 configuration", 5000);
-    assert(guestMac && (wire || udp), "no guest ARP on fixture");
-    guest.stdin.write(`docs ${serverPort} &\n`);
-    await until(() => output.includes(`http://${loopback}:${serverPort}\n`), "Docs listener", 5000);
+async function referenceAssets() {
+    const expected = new Map();
+    for (const path of assets) {
+        const flow = await open(), response = await request(flow, path, true);
+        assert(response?.status === 200 && response.body.length > 0, path);
+        expected.set(path, response.body);
+        await finish(flow);
+    }
+    return expected;
+}
+
+async function checkChurn() {
     const teardownResults = [], rampResults = [];
     const probe = await open();
     const first = (await readJson(probe)).metrics;
@@ -591,13 +595,7 @@ try {
         assert.equal(r.connectionRefusals, 0);
         assert(Number.isFinite(r.freshClientMs), "a new well-behaved client was not tested under record pressure");
     }
-    const expected = new Map();
-    for (const path of assets) {
-        const flow = await open(), response = await request(flow, path, true);
-        assert(response?.status === 200 && response.body.length > 0, path);
-        expected.set(path, response.body);
-        await finish(flow);
-    }
+    const expected = await referenceAssets();
     await loanAcrossCopyRing(expected.get("/visual.mjs"));
     const assetMix = await ramp(rates.at(-1), "asset-mix", expected);
     rampResults.push(assetMix);
@@ -609,17 +607,36 @@ try {
     assert.equal(recovered.connection_peak, recovered.connection_capacity);
     assert.equal(recovered.pool_peak, recovered.buffer_capacity);
     await finish(recoveryProbe);
-    guest.stdin.write(useEmu ? "exit\n" : "shutdown\n");
-    const [exit, signal] = await exited;
-    assert.equal(signal, null);
-    assert.equal(exit, useEmu ? 0 : 33);
-    assert.match(output, /all allocated pages reclaimed/);
     const resultsPath = process.env.KERNEL_CHURN_RESULTS;
     if (resultsPath) await writeFile(resultsPath, `${JSON.stringify({
         engine: useEmu ? "emu" : "qemu", teardownResults, rampResults, reserveBytes, mixed, idle, handshake,
     }, null, 2)}\n`,
         { flag: "wx" });
-    console.log("PASS: teardown, admission pressure, shared-address clients and recovery over isolated Ethernet");
+}
+
+try {
+    await startGuest();
+    guest.stderr.setEncoding("utf8").on("data", chunk => { diagnostics += chunk; });
+    await until(() => output.includes("greenfield> "), "shell boot", 5000);
+    guest.stdin.write("dhcp static 10.7.0.44 255.255.255.0 10.7.0.1 10.7.0.1\n");
+    await until(() => output.includes("address 10.7.0.44 mask 255.255.255.0 gateway 10.7.0.1 dns 10.7.0.1\ngreenfield> "),
+        "static IPv4 configuration", 5000);
+    assert(guestMac && (wire || udp), "no guest ARP on fixture");
+    guest.stdin.write(`docs ${serverPort} &\n`);
+    await until(() => output.includes(`http://${loopback}:${serverPort}\n`), "Docs listener", 5000);
+    if (loadOnly) {
+        const result = await ramp(600, "asset-mix", await referenceAssets(), 3000);
+        console.log(JSON.stringify({ experiment: "direct-ethernet-load", ...result }));
+        assert.equal(result.served, result.offers, "new connections must complete without resets, timeouts or shedding");
+        assert(result.probe.p99Ms <= 20, "healthy-client p99 exceeded 20 ms");
+    } else await checkChurn();
+    guest.stdin.write(useEmu ? "exit\n" : "shutdown\n");
+    const [exit, signal] = await exited;
+    assert.equal(signal, null);
+    assert.equal(exit, useEmu ? 0 : 33);
+    assert.match(output, /all allocated pages reclaimed/);
+    console.log(loadOnly ? "PASS: direct Ethernet load and healthy-client latency budget" :
+        "PASS: teardown, admission pressure, shared-address clients and recovery over isolated Ethernet");
 } catch (error) {
     throw new Error(`${error}\n${output}${diagnostics}`, { cause: error });
 } finally {

@@ -143,7 +143,13 @@ async function trial(image, label) {
             if (fault || guest.exitCode !== null) throw fault ?? new Error(output);
             await delay(20, undefined, { signal: deadline });
         }
-        if (turnover) return await checkTurnover(origin, deadline);
+        if (turnover) {
+            // Resolve the QEMU user network's ARP entry before timing concurrent connects.
+            const ready = await fetch(`${origin}/health`, { headers: { Connection: "close" }, signal: deadline });
+            assert.equal(ready.status, 200);
+            await ready.arrayBuffer();
+            return await checkTurnover(origin, deadline);
+        }
         const writer = await peer(), reader = await peer();
         assert.deepEqual(await writer.next(), Buffer.of(4));
         assert.deepEqual(await reader.next(), Buffer.of(4));

@@ -12,15 +12,20 @@ const deadline = AbortSignal.timeout(duration * 1000);
 const hex = text => Buffer.from(text, "hex");
 const routerMac = hex("020000000001"), guestMac = hex("525400123456");
 const link = hex("fe800000000000000000000000000001"), allNodes = hex("ff020000000000000000000000000001");
+const guestLink = hex("fe80000000000000505400fffe123456");
 const peerAddress = hex("20010db8000000010000000000000002");
 const guestAddress = hex("20010db800000001505400fffe123456");
+const remoteAddress = hex("20010db8000000020000000000000002");
 const solicited = hex("ff0200000000000000000001ff123456");
+const multicastMac = hex("3333ff123456");
 const guestPort = 18443, clientPort = 49152;
 const SYN = 2, ACK = 16, FIN = 1;
+const validSeconds = 6;
 const empty = Buffer.alloc(0);
 let peer, guest, failure, advertised = false, resolved = false, established = false, fin = false;
-let dadObserved = false;
-let outbound = false, clientSyn = false;
+let dadObserved = false, firstAdvert, renewedAt;
+let outbound, clientSyn = false, routerResolved = false;
+let renewedReply = false, expiredProbe = false, linkReply = false;
 let seq = 9000, ack = 0, response = "", transcript = "";
 
 function pseudo(source, dest, kind, len) {
@@ -50,6 +55,24 @@ function send(flags, data = empty) {
     seq += data.length + Number(!!(flags & (SYN | FIN)));
 }
 
+function advertise() {
+    const ra = Buffer.alloc(48);
+    ra[0] = 134; ra[4] = 64;
+    ra.writeUInt16BE(20, 6);
+    ra[16] = 3; ra[17] = 4; ra[18] = 64; ra[19] = 0xc0;
+    ra.writeUInt32BE(validSeconds, 20); ra.writeUInt32BE(2, 24);
+    guestAddress.copy(ra, 32, 0, 8);
+    ipv6(link, allNodes, hex("333300000001"), 58, ra);
+}
+
+function probe(target, source) {
+    const ns = Buffer.alloc(32);
+    ns[0] = 135; ns[24] = 1; ns[25] = 1;
+    target.copy(ns, 8);
+    routerMac.copy(ns, 26);
+    ipv6(source, solicited, multicastMac, 58, ns);
+}
+
 function receive(frame) {
     if (frame.length < 54 || frame.readUInt16BE(12) !== 0x86dd) return;
     const ip = frame.subarray(14, 54), packet = frame.subarray(54, 54 + ip.readUInt16BE(4));
@@ -61,40 +84,51 @@ function receive(frame) {
         link.copy(reply, 8);
         routerMac.copy(reply, 26);
         ipv6(link, src, guestMac, 58, reply);
+        routerResolved = true;
     } else if (outbound && ip[6] === 6 && packet[13] === SYN) {
-        assert.deepEqual(dst, link);
+        assert.deepEqual(dst, outbound);
+        assert.deepEqual(src, outbound === link ? guestLink : guestAddress);
+        assert.deepEqual(frame.subarray(0, 6), routerMac);
         const port = packet.readUInt16BE(0);
         assert.equal(packet.readUInt16BE(2), guestPort);
         clientSyn = true;
         const reply = tcpSegment(0, 0, guestPort, port, 5000,
             (packet.readUInt32BE(4) + 1) >>> 0, SYN | ACK, 8192, empty, 1440);
-        ipv6(link, src, guestMac, 6, reply);
-    } else if (ip[6] === 58 && packet[0] === 133 && !advertised) {
-        advertised = true;
-        const ra = Buffer.alloc(48);
-        ra[0] = 134; ra[4] = 64;
-        ra[16] = 3; ra[17] = 4; ra[18] = 64; ra[19] = 0xc0;
-        ra.writeUInt32BE(1200, 20); ra.writeUInt32BE(600, 24);
-        guestAddress.copy(ra, 32, 0, 8);
-        ipv6(link, allNodes, hex("333300000001"), 58, ra);
+        ipv6(outbound, src, guestMac, 6, reply);
+    } else if (ip[6] === 58 && packet[0] === 133) {
+        if (outbound) advertise();
+        else if (!advertised) {
+            advertised = true;
+            firstAdvert = performance.now();
+            advertise();
+        } else if (!renewedAt) {
+            assert(fin, "renewal started before the first HTTP transfer completed");
+            renewedAt = performance.now();
+            advertise();
+        }
     } else if (ip[6] === 58 && packet[0] === 135 && advertised && !dadObserved &&
                packet.subarray(8, 24).equals(guestAddress)) {
         assert.deepEqual(src, Buffer.alloc(16));
         dadObserved = true;
         delay(1100, undefined, { signal: deadline }).then(() => {
-            const ns = Buffer.alloc(32);
-            ns[0] = 135; ns[24] = 1; ns[25] = 1;
-            guestAddress.copy(ns, 8);
-            routerMac.copy(ns, 26);
-            ipv6(peerAddress, solicited, hex("3333ff123456"), 58, ns);
+            probe(guestAddress, peerAddress);
         }).catch(error => { failure ??= error; });
-    } else if (ip[6] === 58 && packet[0] === 136 && !resolved) {
-        assert.deepEqual(src, guestAddress);
-        assert.deepEqual(dst, peerAddress);
-        assert.deepEqual(packet.subarray(8, 24), guestAddress);
-        resolved = true;
-        send(SYN);
-    } else if (ip[6] === 6 && packet.readUInt16BE(2) === clientPort) {
+    } else if (!outbound && ip[6] === 58 && packet[0] === 136) {
+        if (src.equals(guestLink)) {
+            assert.deepEqual(dst, link);
+            linkReply = true;
+        } else {
+            assert.deepEqual(src, guestAddress);
+            assert.deepEqual(dst, peerAddress);
+            assert.deepEqual(packet.subarray(8, 24), guestAddress);
+            assert(!expiredProbe, "expired SLAAC address still answered neighbor discovery");
+            if (resolved) renewedReply = true;
+            else {
+                resolved = true;
+                send(SYN);
+            }
+        }
+    } else if (!outbound && ip[6] === 6 && packet.readUInt16BE(2) === clientPort) {
         assert.deepEqual(src, guestAddress);
         assert.deepEqual(dst, peerAddress);
         const flags = packet[13], data = packet.subarray((packet[12] >> 4) * 4);
@@ -152,16 +186,33 @@ try {
     assert(advertised && dadObserved && resolved && established);
     assert.match(response, /^HTTP\/1\.1 200 OK\r\n/);
     assert.equal(JSON.parse(response.split("\r\n\r\n")[1]).writable, true);
-    outbound = true;
+    await until(() => renewedAt);
+    await until(() => performance.now() > firstAdvert + validSeconds * 1000 + 300);
+    probe(guestAddress, peerAddress);
+    await until(() => renewedReply);
+    await until(() => performance.now() > renewedAt + validSeconds * 1000 + 500);
+    expiredProbe = true;
+    probe(guestAddress, peerAddress);
+    probe(guestLink, link);
+    await until(() => linkReply);
+    await delay(250, undefined, { signal: deadline });
+    assert.ifError(failure);
+
     guest.stdin.write("\x03");
     await until(() => transcript.includes("exit status 130\ngreenfield> "));
+    outbound = link;
     guest.stdin.write(`tcpcheck fe80::1 ${guestPort}\n`);
     await until(() => transcript.includes(`connected to [fe80::1]:${guestPort}`));
-    assert(clientSyn);
+    assert(clientSyn && routerResolved);
+    outbound = remoteAddress;
+    clientSyn = routerResolved = false;
+    guest.stdin.write(`tcpcheck 2001:db8:0:2::2 ${guestPort}\n`);
+    await until(() => transcript.includes(`connected to [2001:db8:0:2::2]:${guestPort}`));
+    assert(clientSyn && routerResolved);
     guest.stdin.end("shutdown\n");
     assert.equal((await closed)[0], 33);
     assert.match(transcript, /all allocated pages reclaimed/);
-    console.log("PASS: inbound QEMU IPv6 HTTP with SLAAC/DAD and outbound IPv6 TCP with NDP");
+    console.log("PASS: IPv6-only HTTP, SLAAC/DAD renewal and expiry, and link-local and routed TCP with NDP");
 } catch (error) {
     throw new Error(transcript, { cause: error });
 } finally {

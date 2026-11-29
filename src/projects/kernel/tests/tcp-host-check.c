@@ -17,14 +17,15 @@ static _Alignas(CACHE_LINE) u8 arena[(sizeof(TcpStorage) + VM_GRANULE - 1) & ~(u
 static bool fixture_v6;
 
 #ifndef GREENFIELD_TCP_FUZZ
-enum { WAN_BYTES = 512 * KiB, WAN_EVENTS = 256 };
-typedef struct WanEvent { u64 time; u32 left, right; bool ack; } WanEvent;
+enum { WAN_BYTES = 512 * KiB, WAN_EVENTS = 256, WAN_LINK_BPS = 1000000 };
+typedef struct WanEvent { u64 time; u32 left, right, cumulative; bool ack; } WanEvent;
 static WanEvent events[WAN_EVENTS];
 static u8 wan_received[WAN_BYTES];
 static u32 wan_isn, wan_next, wan_segments, wan_dropped;
-static bool wan;
+static u64 wan_link_at;
+static bool wan, wan_loss;
 
-static void wan_schedule(u32 left, u32 right, bool ack);
+static void wan_schedule(u64 at, u32 left, u32 right, bool ack);
 
 static void wan_batch(const BootNetFrame *frames, usize len) {
     for (usize i = 0; i < len; i++) {
@@ -35,8 +36,12 @@ static void wan_batch(const BootNetFrame *frames, usize len) {
         assert(frames[i].len > header && left + frames[i].len - header <= WAN_BYTES);
         for (u32 j = header; j < frames[i].len; j++)
             assert(frame[j] == (u8)((left + j - header) * 31));
-        if (++wan_segments % 100 == 91) { wan_dropped++; continue; }
-        wan_schedule(left, left + frames[i].len - header, false);
+        /* Lost frames still consume time on the data link. */
+        wan_link_at = max_size(ticks, wan_link_at) +
+                      (frames[i].len + 24) * 8 * NET_SECOND / WAN_LINK_BPS;
+        wan_segments++;
+        if (wan_loss && wan_segments % 100 == 91) { wan_dropped++; continue; }
+        wan_schedule(wan_link_at, left, left + frames[i].len - header, false);
     }
 }
 #endif
@@ -221,9 +226,9 @@ static void check_fin_reassembly(void) {
     tcp_close((u64)handle);
 }
 
-static void wan_schedule(u32 left, u32 right, bool ack) {
+static void wan_schedule(u64 at, u32 left, u32 right, bool ack) {
     for (usize slot = 0; slot < WAN_EVENTS; slot++) if (!events[slot].time) {
-        events[slot] = (WanEvent){ticks + NET_SECOND / 20, left, right, ack};
+        events[slot] = (WanEvent){at + NET_SECOND / 20, left, right, wan_next, ack};
         return;
     }
     abort();
@@ -233,23 +238,28 @@ static void wan_deliver(u16 port, WanEvent event) {
     if (!event.ack) {
         memset(wan_received + event.left, 1, event.right - event.left);
         while (wan_next < WAN_BYTES && wan_received[wan_next]) wan_next++;
-        wan_schedule(event.left, event.right, true);
+        wan_schedule(ticks, event.left, event.right, true);
         return;
     }
     u8 options[12] = {5, 10};
     usize size = 0;
-    if (event.left > wan_next) {
+    if (event.left > event.cumulative) {
         put32(options + 2, wan_isn + event.left);
         put32(options + 6, wan_isn + event.right);
         size = sizeof options;
     }
-    feed(port, 901, wan_isn + wan_next, ACK, options, size, 0, 0);
+    feed(port, 901, wan_isn + event.cumulative, ACK, options, size, 0, 0);
 }
 
-static void check_wan(void) {
+static u64 check_wan(bool loss) {
     reset_fixture();
+    memset(events, 0, sizeof events);
+    memset(wan_received, 0, sizeof wan_received);
+    wan_next = wan_segments = wan_dropped = 0;
+    wan_link_at = 0;
+    wan_loss = loss;
     const u16 port = 48102;
-    static const u8 opts[] = {4, 2, 3, 3, 4, 1, 0, 0};
+    static const u8 opts[] = {2, 4, MSS >> 8, MSS & 255, 4, 2, 3, 3, 4, 1, 0, 0};
     feed(port, 900, 0, SYN, opts, sizeof opts, 0, 0);
     Conn *c = flow(port);
     assert(c);
@@ -260,7 +270,7 @@ static void check_wan(void) {
     assert(handle > 0);
     wan_isn = c->snd;
     wan = true;
-    u64 start = ticks, retransmits = fast_retransmits + timeout_retransmits;
+    u64 start = ticks, fast_before = fast_retransmits, timeout_before = timeout_retransmits;
     u32 offered = 0;
     for (; ticks - start <= 12 * NET_SECOND && c->snd - wan_isn < WAN_BYTES; ticks += 1000000) {
         for (usize i = 0; i < WAN_EVENTS; i++) if (events[i].time && events[i].time <= ticks) {
@@ -279,13 +289,17 @@ static void check_wan(void) {
         tcp_pump();
     }
     wan = false;
+    if (wan_next != WAN_BYTES || c->snd - wan_isn != WAN_BYTES)
+        fprintf(stderr, "WAN deadline: %u/%u bytes received, %u bytes acknowledged, %u/%u segments lost\n",
+                wan_next, WAN_BYTES, c->snd - wan_isn, wan_dropped, wan_segments);
     assert(wan_next == WAN_BYTES && c->snd - wan_isn == WAN_BYTES);
-    assert(wan_dropped >= 3 && fast_retransmits + timeout_retransmits > retransmits);
+    if (loss) assert(wan_dropped >= 3 && fast_retransmits > fast_before);
+    else assert(!wan_dropped && fast_retransmits == fast_before && timeout_retransmits == timeout_before);
     u64 goodput = 8ull * WAN_BYTES * NET_SECOND / (ticks - start);
-    assert(goodput >= 500000);
-    printf("PASS: 100 ms RTT, 1%% deterministic data loss, %llu bit/s, %u dropped segments\n",
-           (unsigned long long)goodput, wan_dropped);
+    fprintf(stderr, "WAN: 100 ms path RTT, %llu/%u bit/s, %u/%u dropped segments\n",
+            (unsigned long long)goodput, WAN_LINK_BPS, wan_dropped, wan_segments);
     tcp_close((u64)handle);
+    return goodput;
 }
 
 int main(void) {
@@ -294,7 +308,10 @@ int main(void) {
     check_admission();
     check_options_and_reset();
     check_fin_reassembly();
-    check_wan();
+    u64 baseline = check_wan(false), lossy = check_wan(true);
+    assert(baseline >= 8 * WAN_LINK_BPS / 10 && baseline <= WAN_LINK_BPS);
+    assert(lossy >= 8 * baseline / 10 && lossy <= WAN_LINK_BPS);
+    puts("PASS: WAN transfer sustained at least 80% of lossless goodput under 1% deterministic data loss");
     reset_fixture();
     puts("PASS: SipHash vectors, stateless overflow, negotiated windows, PAWS, SACK, FIN and reset validation");
     return 0;

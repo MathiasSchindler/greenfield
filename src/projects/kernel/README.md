@@ -972,8 +972,9 @@ The receive path bounds out-of-order ranges and bytes. It negotiates
 window scaling, timestamps/PAWS and SACK, and uses NewReno-style
 recovery with RTT-based burst pacing. Link or NIC failure closes
 affected flows and retries the listener without restarting Docs.
-Inbound IPv6 TCP can use a SLAAC address; outbound routing and the
-network tools remain IPv4. TCP lowers its segment size on matching
+Inbound IPv6 TCP can use a SLAAC address; `tcpcheck` can open outbound
+TCP connections to numeric IPv6 addresses directly or through an advertised
+router. Other network tools still use IPv4. TCP lowers its segment size on matching
 ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big messages. It does
 not reassemble IP fragments, process IPv6 extension headers, or probe
 back up to a larger MTU. The active listener (or a
@@ -981,10 +982,13 @@ diagnostic if there is no listener) can answer unicast ICMP Echo Requests,
 rate-limited to one reply per 250 ms.
 
 Run `make kernel-tcp-host-check kernel-tcp-fuzz` for ASan/UBSan protocol
-checks and bounded in-process fuzzing. `KERNEL_TCP_FUZZ_TIME` sets the
-campaign duration in seconds. `make kernel-tcp-ipv6-check` verifies
-SLAAC, neighbor discovery and HTTP on isolated QEMU Ethernet. These
-are development checks, not a public-deployment certification.
+checks and bounded in-process fuzzing. The host check also requires fast
+retransmit and at least 80% of lossless goodput on a simulated 1 Mbit/s,
+100 ms RTT path with 1% deterministic data loss. `KERNEL_TCP_FUZZ_TIME`
+sets the fuzz campaign duration in seconds. `make kernel-tcp-ipv6-check`
+verifies IPv6-only HTTP, SLAAC renewal and expiry, and link-local and
+routed outbound TCP on isolated QEMU Ethernet. These are development
+checks, not a public-deployment certification.
 
 Docs sends static assets and committed journal records from their original
 buffers. The guest borrows large payloads for TCP retransmission until ACK
@@ -1062,8 +1066,9 @@ then verifies that the subscribers still exchange edits. Run with
 guest-appropriate timeouts on an otherwise quiet host.
 
 Set `KERNEL_NETWORK_TURNOVER=1` to exercise HTTP keep-alive turnover
-without editors. It reports graceful closes and the request stage of
-each connection reset. For one trial per image, `KERNEL_NETWORK_TRACE`
+without editors. It makes a single readiness request before timing and
+reports graceful closes and the request stage of each connection reset.
+For one trial per image, `KERNEL_NETWORK_TRACE`
 can name a file prefix for guest NIC packet captures. These captures
 cover the guest side of QEMU forwarding, not the host socket.
 
@@ -1107,6 +1112,9 @@ and recovery steps for that mode run without restarting it.
 These are short host/QEMU user-network runs, not TCP conformance or
 native NIC capacity tests. Use the isolated Ethernet fixture above to
 attribute failures to the guest TCP path rather than QEMU forwarding.
+In particular, libslirp 4.9.7's host-forward listener uses a backlog of
+one, so a client reset with no matching SYN in the guest capture is
+not evidence that the guest reset the connection.
 
 `make kernel-churn-check KERNEL_TIMEOUT=45` runs a smaller Docs experiment
 directly on the private Ethernet fixture, without QEMU's TCP proxy.
@@ -1127,6 +1135,10 @@ response, and that a connection whose local FIN is unacknowledged can
 still close normally.
 It also runs the forwarded Docs test's three-asset mix at 250 new
 connections/s for a comparison with larger responses.
+`KERNEL_CHURN_LOAD=1 make kernel-churn-check KERNEL_TIMEOUT=45` runs only
+the direct Ethernet load gate: it requires all 1,800 new connections
+offered at 600/s to complete with byte-matched responses and a healthy
+client p99 of at most 20 ms.
 `make emu-churn-check` runs the same correctness scenarios via the
 [emulator's UDP backend](../emu/README.md#loopback-pci-networking)
 at 25 and 100 connections/s, with the asset mix at 100. The emulator
