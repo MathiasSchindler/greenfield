@@ -390,6 +390,10 @@ static SysFrame *interrupt_locked(SysFrame *frame, Cpu *cpu, u32 vector) {
 }
 
 SysFrame *scheduler_interrupt(SysFrame *frame, Cpu *cpu, u32 vector) {
+    if (vector == QUANTUM_VECTOR || vector == THREAD_VECTOR) {
+        SysFrame *next = thread_preempt_ap(cpu, frame);
+        if (next) return next;
+    }
     kernel_lock(cpu);
     SysFrame *next = interrupt_locked(frame, cpu, vector);
     kernel_unlock(cpu);

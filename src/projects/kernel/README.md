@@ -1401,9 +1401,11 @@ halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
 per core when CPUID describes the topology, and online hardware APIC IDs.
 It also reports cumulative big kernel lock acquisitions and spins (failed
 acquisition attempts) per CPU, plus counts of mismatched futex waits,
-empty-bucket wakes, and wake calls that made a native worker runnable
-without the big kernel lock. Compare counter deltas around the workload;
-spins are not elapsed time and depend on scheduling.
+empty-bucket wakes, wake calls that made a native worker runnable, and AP
+parks without the big kernel lock. AP `renewals` count continued execution
+of the same worker; `switches` count local preemptions that selected a
+different worker. Compare counter deltas around the workload; spins are
+not elapsed time and depend on scheduling.
 The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
 
 Native workers share their process's page tables and have independent
@@ -1420,9 +1422,13 @@ without the big kernel lock. Valid native-worker CPU-ID and clock-scale
 queries also bypass it. On fixed ELF, initial-stack and argument mappings,
 `BOOT_WAIT32` with a mismatched word and `BOOT_WAKE_ONE`/`BOOT_WAKE_ALL`
 that don't need to wake legacy scheduler tasks can avoid the big kernel
-lock. A native wake uses per-bucket and per-CPU runqueue locks. Parking,
-runqueue dispatch, wakes involving a legacy scheduler task, and futexes on
-mutable mappings still use the coarse lock.
+lock. Native workers on APs can also park on fixed mappings and resume
+directly from their AP runqueue using the per-bucket and per-CPU locks.
+On an AP without pending legacy dispatch, local network service or process
+teardown, native preemption uses only that CPU's runqueue lock. With no
+other runnable worker it just renews the quantum; otherwise it switches
+workers in FIFO order. CPU 0 scheduling, those AP slow paths, legacy
+futex wakes, and futexes on mutable mappings still use the coarse lock.
 
 An application with network access can claim an available modern virtio
 RX/TX pair with `BOOT_NET_QUEUE` from a pinned thread. The queue's MSI-X
@@ -1436,8 +1442,11 @@ network handling remains on the boot CPU unless an application opts in.
 and `bench_stream` binaries, a faulting worker, and the shared VM/TLB stress
 probe on one and four vCPUs. It measures mismatched waits and empty wakes
 separately from futex round trips between pairs of secondary CPUs. These
-results are in guest TSC ticks, not application throughput. The four-vCPU run also repeatedly exits a
-process while workers are running on the other three CPUs. On a Linux host
+results are in guest TSC ticks, not application throughput. It also checks
+that lone AP workers renew their quanta and competing workers alternate
+on the same AP with no BKL acquisitions during the probe. The four-vCPU
+run repeatedly exits a process while workers are running on the other
+three CPUs. On a Linux host
 with KVM access, add `KERNEL_SMP_ACCEL=kvm KERNEL_CPUS=16 KERNEL_THREADS=2`
 to include eight single-threaded cores and eight cores with two threads each.
 `KERNEL_MEMORY_ABOVE_16G=1 make

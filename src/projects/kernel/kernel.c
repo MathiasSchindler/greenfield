@@ -775,6 +775,9 @@ static void cpu_info(BootCpuInfo *out) {
         info.futex_fast_waits[i] = load_relaxed(&cpu->futex_fast_waits);
         info.futex_fast_wakes[i] = load_relaxed(&cpu->futex_fast_wakes);
         info.futex_native_wakes[i] = load_relaxed(&cpu->futex_native_wakes);
+        info.futex_ap_parks[i] = load_relaxed(&cpu->futex_ap_parks);
+        info.ap_local_renewals[i] = load_relaxed(&cpu->ap_local_renewals);
+        info.ap_local_switches[i] = load_relaxed(&cpu->ap_local_switches);
     }
     u32 shift = 0;
     info.threads_per_core = smt_width(&shift);
@@ -962,19 +965,24 @@ static void ap_wait_since(u64 start, u64 delay) {
 static void ap_delay(u64 delay) { ap_wait_since(ap_clock_ns(), delay); }
 
 _Noreturn void ap_idle(Cpu *cpu) {
-    kernel_lock(cpu);
     Dispatch *work = &cpu->dispatch;
-    if (load_relaxed(&work->state) == DISPATCH_RUNNING) {
-        store_release(&work->state, DISPATCH_DONE);
-        lapic_send(boot_cpu.apic_id, DISPATCH_VECTOR);
-    }
-
     u32 done = load_relaxed(&cpu->completed);
     for (;;) {
-        if (load_acquire(&work->state) == DISPATCH_QUEUED) {
-            store_release(&work->state, DISPATCH_RUNNING);
-            if (work->space->query_worker) query_watchdog(true);
-            start_program(cpu, work->space);
+        u32 state = load_acquire(&work->state);
+        if (state == DISPATCH_RUNNING || state == DISPATCH_QUEUED ||
+            thread_has_local_net_waiters(cpu->id)) {
+            kernel_lock(cpu);
+            state = load_acquire(&work->state);
+            if (state == DISPATCH_RUNNING) {
+                store_release(&work->state, DISPATCH_DONE);
+                lapic_send(boot_cpu.apic_id, DISPATCH_VECTOR);
+            } else if (state == DISPATCH_QUEUED) {
+                store_release(&work->state, DISPATCH_RUNNING);
+                if (work->space->query_worker) query_watchdog(true);
+                start_program(cpu, work->space);
+            }
+            thread_network_poll(cpu);
+            kernel_unlock(cpu);
         }
         u32 received = load_acquire(&cpu->work_ipis);
         if (done != received) {
@@ -984,12 +992,9 @@ _Noreturn void ap_idle(Cpu *cpu) {
             done = request;
             store_release(&cpu->completed, done);
         }
-        thread_network_poll(cpu);
         SysFrame *next = thread_pick(cpu);
-        if (next) {
-            kernel_unlock(cpu);
-            resume_user(next);
-        }
+        if (next) resume_user(next);
+        /* Publishers send an IPI; IF stays clear from the checks through STI; HLT. */
         interrupt_wait();
     }
 }
@@ -1588,6 +1593,10 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     if (frame->rax >= BOOT_WAIT32 && frame->rax <= BOOT_WAKE_ALL && thread_futex_fast(cpu, frame->rax, arg, len)) {
         frame->rax = 0;
         return frame;
+    }
+    if (frame->rax == BOOT_WAIT32) {
+        SysFrame *next = thread_futex_park_ap(cpu, frame, arg, len);
+        if (next) return next;
     }
     if (cpu->thread && !arg && !load(&cpu->current->thread_stopping)) {
         /* Teardown waits for this running thread before destroying its VM. */

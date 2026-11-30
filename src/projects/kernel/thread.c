@@ -21,6 +21,7 @@ typedef struct KernelThread {
 typedef struct RunQueue {
     _Alignas(CACHE_LINE) bool locked;
     KernelThread *head, *tail;
+    u32 local_net_waiters;
 } RunQueue;
 
 typedef struct FutexBucket {
@@ -48,14 +49,19 @@ static FutexBucket *futex_bucket(const Space *space, usize addr) {
     return &futexes[hash % FUTEX_BUCKETS];
 }
 
-void futex_arm(FutexWait *wait, Space *space, usize address, void (*wake)(void *), void *context) {
+static void arm_locked(FutexBucket *bucket, FutexWait *wait, Space *space, usize address,
+                       void (*wake)(void *), void *context) {
     if (wait->previous) panic("futex waiter already queued");
-    FutexBucket *bucket = futex_bucket(space, address);
     FutexWait **head = &bucket->waiters;
     *wait = (FutexWait){.next = *head, .previous = head, .space = space, .address = address,
                         .wake = wake, .context = context};
     if (wait->next) wait->next->previous = &wait->next;
     *head = wait;
+}
+
+void futex_arm(FutexWait *wait, Space *space, usize address, void (*wake)(void *), void *context) {
+    FutexBucket *bucket = futex_bucket(space, address);
+    arm_locked(bucket, wait, space, address, wake, context);
     unlock(&bucket->locked);
 }
 
@@ -77,6 +83,14 @@ void futex_disarm(FutexWait *wait) {
     unlock(&bucket->locked);
 }
 
+static void push_locked(RunQueue *q, KernelThread *t) {
+    store_release(&t->state, READY_THREAD);
+    t->next = 0;
+    if (q->tail) q->tail->next = t;
+    else q->head = t;
+    q->tail = t;
+}
+
 static bool enqueue(KernelThread *t, bool notify) {
     RunQueue *q = &queues[t->cpu];
     lock(&q->locked);
@@ -85,14 +99,20 @@ static bool enqueue(KernelThread *t, bool notify) {
         unlock(&q->locked);
         return false;
     }
-    store_release(&t->state, READY_THREAD);
-    t->next = 0;
-    if (q->tail) q->tail->next = t;
-    else q->head = t;
-    q->tail = t;
+    push_locked(q, t);
     unlock(&q->locked);
     if (notify) thread_kick(t->cpu);
     return true;
+}
+
+static void remove_local_net_waiter(u32 cpu) {
+    u32 *count = &queues[cpu].local_net_waiters;
+    if (!load_relaxed(count)) panic("missing AP network waiter");
+    store_release(count, load_relaxed(count) - 1);
+}
+
+bool thread_has_local_net_waiters(u32 cpu) {
+    return load_acquire(&queues[cpu].local_net_waiters) != 0;
 }
 
 bool thread_ready(u32 cpu) {
@@ -105,19 +125,22 @@ bool thread_ready(u32 cpu) {
 
 bool thread_pinned(const Cpu *cpu) { return cpu->thread && cpu->thread->pinned; }
 
-SysFrame *thread_pick(Cpu *cpu) {
-    RunQueue *q = &queues[cpu->id];
-    lock(&q->locked);
+static KernelThread *pop_locked(RunQueue *q) {
     KernelThread *t = q->head;
-    if (!t) {
-        unlock(&q->locked);
-        return 0;
-    }
+    if (!t) return 0;
     q->head = t->next;
     if (!q->head) q->tail = 0;
     t->next = 0;
     store_release(&t->state, RUNNING_THREAD);
+    return t;
+}
+
+SysFrame *thread_pick(Cpu *cpu) {
+    RunQueue *q = &queues[cpu->id];
+    lock(&q->locked);
+    KernelThread *t = pop_locked(q);
     unlock(&q->locked);
+    if (!t) return 0;
     enter_thread_space(cpu, t->space, &t->fp);
     cpu->thread = t;
     lapic_timer(THREAD_QUANTUM_NS);
@@ -156,6 +179,34 @@ SysFrame *thread_preempt(Cpu *cpu, SysFrame *frame) {
     return after_thread(cpu);
 }
 
+SysFrame *thread_preempt_ap(Cpu *cpu, SysFrame *frame) {
+    KernelThread *old = cpu->thread;
+    if (!cpu->id || !old || thread_has_local_net_waiters(cpu->id) ||
+        load_acquire(&cpu->dispatch.state) == DISPATCH_QUEUED) return 0;
+
+    RunQueue *q = &queues[cpu->id];
+    lock(&q->locked);
+    if (load(&old->space->thread_stopping)) {
+        unlock(&q->locked);
+        return 0;
+    }
+    KernelThread *next = pop_locked(q);
+    if (next) {
+        old->saved = *frame;
+        /* Switch roots before teardown can see the outgoing thread as ready. */
+        enter_thread_space(cpu, next->space, &next->fp);
+        cpu->thread = next;
+        push_locked(q, old);
+        frame = &next->saved;
+    }
+    unlock(&q->locked);
+    lapic_eoi();
+    lapic_timer(THREAD_QUANTUM_NS);
+    u64 *count = next ? &cpu->ap_local_switches : &cpu->ap_local_renewals;
+    __atomic_store_n(count, load_relaxed(count) + 1, __ATOMIC_RELAXED);
+    return frame;
+}
+
 void thread_stop_space(Space *space) {
     if (!space->thread_count) return;
     store(&space->thread_stopping, true);
@@ -186,6 +237,7 @@ void thread_stop_space(Space *space) {
                IF is clear until interrupt_wait's STI; HLT pair, so an early IPI stays pending. */
             while (load_acquire(&t->state) == RUNNING_THREAD) interrupt_wait();
         }
+        if (load_acquire(&t->state) == WAIT_NET && t->local_net) remove_local_net_waiter(t->cpu);
         futex_disarm(&t->wait);
         t->wait.space = 0;
         t->space = 0;
@@ -292,6 +344,56 @@ counted:
     return true;
 }
 
+static u32 announce_wait(FutexBucket *bucket) {
+    lock(&bucket->locked);
+    u32 pending = load_relaxed(&bucket->pending);
+    /* Publish the waiter before the final compare, including when a wake sees no waiters. */
+    store(&bucket->pending, pending + 1);
+    return pending;
+}
+
+static void cancel_wait(FutexBucket *bucket, u32 pending) {
+    store_release(&bucket->pending, pending);
+    unlock(&bucket->locked);
+}
+
+SysFrame *thread_futex_park_ap(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
+    KernelThread *t = cpu->thread;
+    if (!cpu->id || !t || len > (u32)-1) return 0;
+    Space *space = t->space;
+    if (load(&space->thread_stopping) || !user_fixed_word(&space->vm, arg)) return 0;
+
+    FutexBucket *bucket = futex_bucket(space, arg);
+    u32 pending = announce_wait(bucket);
+    u32 value;
+    bool valid = user_read_fixed32(&space->vm, arg, &value);
+    if (!valid || value != len) {
+        cancel_wait(bucket, pending);
+        frame->rax = valid ? 0 : (u64)BOOT_INVALID;
+        return frame;
+    }
+
+    RunQueue *q = &queues[cpu->id];
+    lock(&q->locked);
+    if (load(&space->thread_stopping)) {
+        unlock(&q->locked);
+        cancel_wait(bucket, pending);
+        return 0;
+    }
+    t->saved = *frame;
+    t->saved.rax = 0;
+    /* Detach before teardown can see WAIT_WORD or a wake can make this thread runnable. */
+    leave_space(cpu);
+    cpu->thread = 0;
+    lapic_timer(0);
+    arm_locked(bucket, &t->wait, space, arg, 0, t);
+    store_release(&t->state, WAIT_WORD);
+    unlock(&q->locked);
+    unlock(&bucket->locked);
+    __atomic_store_n(&cpu->futex_ap_parks, load_relaxed(&cpu->futex_ap_parks) + 1, __ATOMIC_RELAXED);
+    ap_resume(cpu);
+}
+
 SysFrame *thread_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     switch (frame->rax) {
     case BOOT_THREAD_START:
@@ -301,15 +403,11 @@ SysFrame *thread_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
         if (len > (u32)-1 || arg % sizeof(u32) ||
             (!cpu->thread && (!cpu->chain || cpu->id))) break;
         FutexBucket *bucket = futex_bucket(cpu->current, arg);
-        lock(&bucket->locked);
-        u32 pending = load_relaxed(&bucket->pending);
-        /* Publish the waiter before the final compare, including when a wake sees no waiters. */
-        store(&bucket->pending, pending + 1);
+        u32 pending = announce_wait(bucket);
         u32 value;
         bool valid = user_read32(&cpu->current->vm, arg, &value);
         if (!valid || value != len) {
-            store_release(&bucket->pending, pending);
-            unlock(&bucket->locked);
+            cancel_wait(bucket, pending);
             frame->rax = valid ? 0 : (u64)BOOT_INVALID;
             return frame;
         }
@@ -373,7 +471,10 @@ static u64 network_service(u32 cpu, u64 now, bool tx, bool device_ok) {
             continue;
         }
         t->saved.rax = (u64)status;
-        if (cpu) net_note_local_wake();
+        if (cpu) {
+            remove_local_net_waiter(cpu);
+            net_note_local_wake();
+        }
         enqueue(t, !cpu);
     }
     return next;
@@ -384,7 +485,7 @@ u64 thread_network_service(u64 now, bool tx, bool device_ok) {
 }
 
 void thread_network_poll(Cpu *cpu) {
-    if (!cpu->id) return;
+    if (!thread_has_local_net_waiters(cpu->id)) return;
     for (usize i = 0; i < THREADS; i++) {
         const KernelThread *t = &threads[i];
         if (!t->space || t->cpu != cpu->id || load_acquire(&t->state) != WAIT_NET || !t->local_net) continue;
@@ -409,6 +510,10 @@ SysFrame *thread_network_wait(Cpu *cpu, SysFrame *frame, u64 deadline) {
     t->saved.rax = 0;
     t->deadline = deadline;
     t->local_net = net_local_wait(t->space, cpu->id);
+    if (t->local_net) {
+        u32 *count = &queues[cpu->id].local_net_waiters;
+        store_release(count, load_relaxed(count) + 1);
+    }
     store_release(&t->state, WAIT_NET);
     if (!t->local_net) thread_kick(0);
     return after_thread(cpu);

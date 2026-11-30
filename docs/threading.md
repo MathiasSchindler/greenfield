@@ -119,6 +119,12 @@ respect to wakes on the same address. It may return at any time for any
 reason. Every caller re-checks its condition in a loop. Return values of the
 kernel calls are ignored.
 
+The word is naturally aligned, committed, and bound to the same logical
+object until all potential waiters and wakers have quiesced. Reusing the
+address or decommitting its storage is not a wake operation; see
+[virtual memory](memory.md#layer-0-virtual-memory). This contract does not
+require a global kernel lock or forbid per-address synchronization.
+
 | | wait | wake |
 | --- | --- | --- |
 | Linux | `futex(addr, 128, expected, 0)`; number 202 (x86-64), 98 (AArch64); 128 is `FUTEX_WAIT \| FUTEX_PRIVATE_FLAG` | `futex(addr, 129, n)` with n = 1 or 0x7fffffff |
@@ -255,8 +261,11 @@ part on demand. `entry` uses the Windows C calling convention.
 The executor is a fixed set of `width` threads: the main thread and
 `width - 1` workers. Work is published on a job board. Any thread that has
 nothing to do scans the board and helps.
-Workers are not pinned, and jobs are not partitioned by memory node. Affinity
-masks and processor sets imposed externally remain in effect.
+The portable executor does not request worker affinity or partition jobs by
+memory node. Affinity masks and processor sets imposed externally remain in
+effect. In a native Greenfield guest, the kernel currently assigns each
+generic worker to one CPU and does not migrate it; this does not bind jobs
+to that CPU, since all workers can claim work from the board.
 
 ### Data
 

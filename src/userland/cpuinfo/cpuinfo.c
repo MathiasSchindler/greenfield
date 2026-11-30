@@ -94,6 +94,12 @@ BOOT_MAIN void _start(const BootArgs *args) {
         command_decimal(topology.futex_fast_wakes[i]);
         COMMAND_TEXT(" native wakes: ");
         command_decimal(topology.futex_native_wakes[i]);
+        COMMAND_TEXT(" AP parks: ");
+        command_decimal(topology.futex_ap_parks[i]);
+        COMMAND_TEXT(" renewals: ");
+        command_decimal(topology.ap_local_renewals[i]);
+        COMMAND_TEXT(" switches: ");
+        command_decimal(topology.ap_local_switches[i]);
         COMMAND_TEXT("\n");
     }
     boot_exit(0);

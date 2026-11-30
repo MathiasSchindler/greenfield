@@ -70,6 +70,59 @@ static _Noreturn void teardown_worker(void *arg) {
     for (;;) cpu_relax();
 }
 
+enum { PREEMPT_ROUNDS = 16 };
+
+typedef struct PreemptProbe {
+    _Alignas(CACHE_LINE) u32 turn;
+} PreemptProbe;
+static PreemptProbe preempt_probes[BOOT_MAX_CPUS];
+
+static _Noreturn void preempt_worker(void *arg) {
+    u32 id = (u32)(usize)arg, cpu = id / 2, turn = 1 + id % 2;
+    check(boot_call(BOOT_CPU_ID, 0, 0) == cpu, "SMP: preemption worker not pinned");
+    u32 *word = &preempt_probes[cpu].turn;
+    for (u32 i = 0; i < PREEMPT_ROUNDS; i++, turn += 2) {
+        while (load(word) != turn) cpu_relax();
+        store(word, turn + 1);
+    }
+    for (;;) cpu_relax();
+}
+
+static void check_preemption(void) {
+    u32 aps = platform_width() - 1;
+    if (aps > 4) aps = 4;
+    static BootCpuInfo before, lone, paired;
+    check(!boot_call(BOOT_CPU_INFO, (usize)&before, sizeof before), "SMP: preemption snapshot");
+    for (u32 cpu = 1; cpu <= aps; cpu++) {
+        BootThread request = {.entry = (usize)preempt_worker, .arg = 2 * cpu, .cpu = cpu};
+        check(!boot_call(BOOT_THREAD_START, (usize)&request, sizeof request), "SMP: cannot start first worker");
+    }
+    for (u32 i = 0; i < 100; i++) {
+        check(!boot_call(BOOT_SLEEP, 10, 0) && !boot_call(BOOT_CPU_INFO, (usize)&lone, sizeof lone),
+              "SMP: single worker preemption snapshot");
+        bool ready = true;
+        for (u32 cpu = 1; cpu <= aps; cpu++)
+            ready &= lone.ap_local_renewals[cpu] - before.ap_local_renewals[cpu] >= 4;
+        if (ready) break;
+    }
+    for (u32 cpu = 1; cpu <= aps; cpu++) {
+        check(lone.ap_local_renewals[cpu] - before.ap_local_renewals[cpu] >= 4 &&
+              lone.ap_local_switches[cpu] == before.ap_local_switches[cpu],
+              "SMP: lone worker did not renew without switching");
+        BootThread request = {.entry = (usize)preempt_worker, .arg = 2 * cpu + 1, .cpu = cpu};
+        check(!boot_call(BOOT_THREAD_START, (usize)&request, sizeof request), "SMP: cannot start second worker");
+    }
+    for (u32 cpu = 1; cpu <= aps; cpu++) store(&preempt_probes[cpu].turn, 1);
+    for (u32 cpu = 1; cpu <= aps; cpu++)
+        while (load(&preempt_probes[cpu].turn) != 2 * PREEMPT_ROUNDS + 1) cpu_relax();
+    check(!boot_call(BOOT_CPU_INFO, (usize)&paired, sizeof paired), "SMP: paired worker preemption snapshot");
+    for (u32 cpu = 1; cpu <= aps; cpu++)
+        check(paired.ap_local_switches[cpu] - lone.ap_local_switches[cpu] >= 2 * PREEMPT_ROUNDS - 1 &&
+              paired.bkl_acquisitions[cpu] == before.bkl_acquisitions[cpu],
+              "SMP: local switching did not make progress without the BKL");
+    BOOT_PRINT("smpprobe: AP renewed and switched workers without the BKL\n");
+}
+
 enum { FUTEX_PROBE_ROUNDS = 20000, FUTEX_HANDOFFS = 256 };
 
 static void futex_probe_calls(u32 cpu) {
@@ -209,6 +262,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         check_futex_calls();
         return 0;
     }
+    if (argc == 2 && text_equal(argv[1], "preempt")) {
+        check(platform_width() > 1, "SMP: preemption probe requires an AP");
+        check_preemption();
+        return 0;
+    }
     if (argc == 2 && text_equal(argv[1], "teardown")) {
         u32 cpus = platform_width();
         for (u32 cpu = 1; cpu < cpus; cpu++) {
@@ -220,7 +278,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         BOOT_PRINT("smpprobe: teardown workers running\n");
         return 0;
     }
-    check(argc == 1, "usage: smpprobe [fault|guard|futex|teardown]");
+    check(argc == 1, "usage: smpprobe [fault|guard|futex|preempt|teardown]");
     check_reservations();
     check(par_for(ctx, 128, 1, churn, 0), "SMP: concurrent commit failed");
     check(workers == 128, "SMP: lost parallel work");

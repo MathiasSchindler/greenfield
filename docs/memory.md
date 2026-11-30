@@ -47,7 +47,8 @@ per-thread context that carries the scratch arenas used below.
 - M3. No allocation has an in-band header. Validation records, where needed,
   live separately and are reached through the owning object and the address.
 - M4. Every memory object (arena, pool, heap) has exactly one owning thread at
-  a time. The memory layer contains no locks and no atomic operations.
+  a time. The userspace allocator layer contains no locks and no atomic
+  operations. The kernel may synchronize mappings and physical page reuse.
 - M5. Allocation functions do not return null. Exhaustion is handled once per
   lifetime by the owner of the arena, not at each call site.
 - M6. Address space is reserved generously and never moved. Physical memory is
@@ -184,6 +185,10 @@ Constraints:
   every supported page size. No page-size query is needed. A padding-unmap
   failure is fatal, like any other failed release.
 - Commit and decommit ranges lie inside one reservation.
+- Before decommitting, releasing, or reusing storage for a wait word,
+  ensure that no thread can still be waiting on or waking that word. This
+  is a caller lifetime rule, not a requirement for allocator locks; see
+  [Wait and wake](threading.md#wait-and-wake).
 - No mapping is ever both writable and executable. This layer never requests
   execute permission.
 

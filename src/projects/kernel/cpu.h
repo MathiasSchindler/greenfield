@@ -80,7 +80,8 @@ typedef struct Cpu {
     bool irq_lock;
     u8 irq_next;
     _Alignas(CACHE_LINE) u64 bkl_acquisitions, bkl_spins, futex_fast_waits, futex_fast_wakes;
-    u64 futex_native_wakes;
+    u64 futex_native_wakes, futex_ap_parks;
+    u64 ap_local_renewals, ap_local_switches;
 } Cpu;
 _Static_assert(__builtin_offsetof(Cpu, syscall_stack) == CPU_SYSCALL_STACK &&
                __builtin_offsetof(Cpu, self) == CPU_SELF &&
