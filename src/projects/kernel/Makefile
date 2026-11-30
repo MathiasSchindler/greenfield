@@ -854,7 +854,7 @@ kernel-smp-check: $(IMAGE)
 	node tests/smp-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
 kernel-smp-check:
-	$(MAKE) KERNEL_SMP_TEST=1 KERNEL_CPUS=4 kernel-smp-check
+	$(MAKE) KERNEL_SMP_TEST=1 kernel-smp-check
 endif
 
 -include $(DOCS_OBJECTS:.o=.d) $(GND_OBJECTS:.o=.d) $(NET_COMMON:.o=.d) $(addprefix $(BUILD)/guest/,$(addsuffix .d,$(NET_COMMANDS)))

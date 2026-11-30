@@ -22,24 +22,29 @@ typedef struct RunQueue {
     KernelThread *head, *tail;
 } RunQueue;
 
+typedef struct FutexBucket {
+    _Alignas(CACHE_LINE) u32 pending;
+    FutexWait *waiters;
+} FutexBucket;
+
 static KernelThread threads[THREADS];
 static RunQueue queues[BOOT_MAX_CPUS];
-static FutexWait *futexes[FUTEX_BUCKETS];
+static FutexBucket futexes[FUTEX_BUCKETS];
 static u32 next_cpu = 1;
 extern _Noreturn void ap_resume(Cpu *cpu);
 
-static FutexWait **futex_bucket(Space *space, usize addr) {
-    usize hash = (addr >> 2) ^ (addr >> 12) ^ ((usize)space >> 6);
+static FutexBucket *futex_bucket(const Space *space, usize addr) {
+    usize hash = (addr >> 2) ^ (addr >> 8) ^ (addr >> 12) ^ ((usize)space >> 6);
     return &futexes[hash % FUTEX_BUCKETS];
 }
 
 void futex_arm(FutexWait *wait, Space *space, usize address, void (*wake)(void *), void *context) {
     if (wait->previous) panic("futex waiter already queued");
-    FutexWait **bucket = futex_bucket(space, address);
-    *wait = (FutexWait){.next = *bucket, .previous = bucket, .space = space, .address = address,
+    FutexWait **head = &futex_bucket(space, address)->waiters;
+    *wait = (FutexWait){.next = *head, .previous = head, .space = space, .address = address,
                         .wake = wake, .context = context};
     if (wait->next) wait->next->previous = &wait->next;
-    *bucket = wait;
+    *head = wait;
 }
 
 void futex_disarm(FutexWait *wait) {
@@ -47,6 +52,10 @@ void futex_disarm(FutexWait *wait) {
     *wait->previous = wait->next;
     if (wait->next) wait->next->previous = wait->previous;
     wait->previous = 0;
+    FutexBucket *bucket = futex_bucket(wait->space, wait->address);
+    u32 pending = load_relaxed(&bucket->pending);
+    if (!pending) panic("missing futex waiter announcement");
+    store_release(&bucket->pending, pending - 1);
 }
 
 static void enqueue(KernelThread *t, bool notify) {
@@ -93,8 +102,8 @@ static SysFrame *after_thread(Cpu *cpu) {
 SysFrame *thread_exit(Cpu *cpu, u32 status) {
     KernelThread *t = cpu->thread;
     t->state = DEAD_THREAD;
-    if (!load(&t->space->thread_stopping) && !t->space->thread_error) {
-        t->space->thread_error = status ? status : BOOT_FAULT_BASE + 6;
+    if (!load(&t->space->thread_stopping) && !load_relaxed(&t->space->thread_error)) {
+        store_release(&t->space->thread_error, status ? status : BOOT_FAULT_BASE + 6);
         scheduler_thread_failed(t->space);
     }
     if (cpu->id) thread_kick(0);
@@ -175,7 +184,7 @@ static i64 start(Cpu *cpu, usize ptr, usize len) {
 
 static void wake(Space *space, usize addr, bool all) {
     FutexWait *next;
-    for (FutexWait *wait = *futex_bucket(space, addr); wait; wait = next) {
+    for (FutexWait *wait = futex_bucket(space, addr)->waiters; wait; wait = next) {
         next = wait->next;
         if (wait->space == space && wait->address == addr) {
             futex_disarm(wait);
@@ -187,17 +196,49 @@ static void wake(Space *space, usize addr, bool all) {
 
 static void wake_thread(void *context) { enqueue(context, true); }
 
+bool thread_futex_fast(Cpu *cpu, u64 op, usize arg, usize len) {
+    Space *space = cpu->current;
+    if (space->query_worker || (cpu->thread ? load(&space->thread_stopping) :
+                               load_acquire(&space->thread_error) != 0)) return false;
+    u64 *count;
+    if (op == BOOT_WAIT32) {
+        u32 value;
+        if (len > (u32)-1 || (!cpu->thread && (!cpu->chain || cpu->id)) ||
+            !user_read_fixed32(&space->vm, arg, &value) || value == len) return false;
+        count = &cpu->futex_fast_waits;
+    } else {
+        if (len || !user_fixed_word(&space->vm, arg)) return false;
+        FutexBucket *bucket = futex_bucket(space, arg);
+        if (load_relaxed(&bucket->pending)) return false;
+        /* Pair store->load ordering with the waiter's announce-before-read. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (load_acquire(&bucket->pending)) return false;
+        count = &cpu->futex_fast_wakes;
+    }
+    __atomic_store_n(count, load_relaxed(count) + 1, __ATOMIC_RELAXED);
+    return true;
+}
+
 SysFrame *thread_call(Cpu *cpu, SysFrame *frame, usize arg, usize len) {
     switch (frame->rax) {
     case BOOT_THREAD_START:
         frame->rax = (u64)start(cpu, arg, len);
         return frame;
     case BOOT_WAIT32: {
-        u32 value;
-        if (len > (u32)-1 || !user_read32(&cpu->current->vm, arg, &value) ||
+        if (len > (u32)-1 || arg % sizeof(u32) ||
             (!cpu->thread && (!cpu->chain || cpu->id))) break;
+        FutexBucket *bucket = futex_bucket(cpu->current, arg);
+        u32 pending = load_relaxed(&bucket->pending);
+        /* The BKL owns the list and writers; announce even before the final compare. */
+        store(&bucket->pending, pending + 1);
+        u32 value;
+        bool valid = user_read32(&cpu->current->vm, arg, &value);
+        if (!valid || value != len) {
+            store_release(&bucket->pending, pending);
+            frame->rax = valid ? 0 : (u64)BOOT_INVALID;
+            return frame;
+        }
         frame->rax = 0;
-        if (value != len) return frame;
         if (!cpu->thread) return scheduler_wait_word(cpu, frame, arg);
         cpu->thread->saved = *frame;
         cpu->thread->state = WAIT_WORD;

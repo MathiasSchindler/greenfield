@@ -67,6 +67,8 @@ void vm_destroy(VmSpace *s);
 void *vm_alloc_args(VmSpace *s);
 bool user_range(const VmSpace *s, usize start, usize len, bool write);
 bool user_read32(const VmSpace *s, usize src, u32 *out);
+bool user_fixed_word(const VmSpace *s, usize addr);
+bool user_read_fixed32(const VmSpace *s, usize src, u32 *out);
 bool vm_user_entry(const VmSpace *s, usize ip);
 usize vm_thread_stack(VmSpace *s, u32 slot);
 #ifdef UEFI_RTL8168_TX_SG

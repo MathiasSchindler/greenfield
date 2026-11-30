@@ -765,15 +765,15 @@ static void cpu_info(BootCpuInfo *out) {
 #ifdef GREENFIELD_UEFI
     info.firmware = uefi_devices.cpus;
 #endif
-    info.apic_ids[0] = boot_cpu.apic_id;
-    info.bkl_acquisitions[0] = boot_cpu.bkl_acquisitions;
-    info.bkl_spins[0] = boot_cpu.bkl_spins;
-    for (u32 i = 0; i < secondary_count; i++) {
-        info.apic_ids[i + 1] = ap_cpus[i].apic_id;
-        info.ap_busy_ticks[i + 1] = load_relaxed(&ap_cpus[i].ap_busy_ticks);
-        info.ap_clock_errors[i + 1] = load_relaxed(&ap_cpus[i].ap_clock_errors);
-        info.bkl_acquisitions[i + 1] = ap_cpus[i].bkl_acquisitions;
-        info.bkl_spins[i + 1] = ap_cpus[i].bkl_spins;
+    for (u32 i = 0; i < info.online; i++) {
+        const Cpu *cpu = cpu_at(i);
+        info.apic_ids[i] = cpu->apic_id;
+        info.ap_busy_ticks[i] = load_relaxed(&cpu->ap_busy_ticks);
+        info.ap_clock_errors[i] = load_relaxed(&cpu->ap_clock_errors);
+        info.bkl_acquisitions[i] = cpu->bkl_acquisitions;
+        info.bkl_spins[i] = cpu->bkl_spins;
+        info.futex_fast_waits[i] = load_relaxed(&cpu->futex_fast_waits);
+        info.futex_fast_wakes[i] = load_relaxed(&cpu->futex_fast_wakes);
     }
     u32 shift = 0;
     info.threads_per_core = smt_width(&shift);
@@ -1245,7 +1245,8 @@ SysFrame *kernel_user_fault(const TrapFrame *frame, Cpu *cpu) {
 static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     Space *current = cpu->current;
     if (cpu->thread && load(&current->thread_stopping)) return thread_exit(cpu, 0);
-    if (!cpu->thread && current->thread_error) return process_exit_status(cpu, current->thread_error);
+    u32 error = load_relaxed(&current->thread_error);
+    if (!cpu->thread && error) return process_exit_status(cpu, error);
     if (cpu->thread && !thread_allows_call(cpu, frame->rax)) {
         frame->rax = (u64)BOOT_INVALID;
         return frame;
@@ -1578,6 +1579,10 @@ static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
 }
 
 SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
+    if (frame->rax >= BOOT_WAIT32 && frame->rax <= BOOT_WAKE_ALL && thread_futex_fast(cpu, frame->rax, arg, len)) {
+        frame->rax = 0;
+        return frame;
+    }
     if (cpu->thread && !arg && !load(&cpu->current->thread_stopping)) {
         /* Teardown waits for this running thread before destroying its VM. */
         if (frame->rax == BOOT_VM_RESERVE) {

@@ -832,6 +832,18 @@ bool user_read32(const VmSpace *s, usize src, u32 *out) {
            user_read_word(out, (const void *)src);
 }
 
+bool user_fixed_word(const VmSpace *s, usize addr) {
+    /* Only the image, initial stack and arguments have fixed mappings until teardown. */
+    _Static_assert(USER_ARGS + PAGE - USER_IMAGE <= LARGE_PAGE, "fixed user words share one page table");
+    if (addr < USER_IMAGE || addr >= USER_ARGS + PAGE || addr % sizeof(u32)) return false;
+    const u64 mask = PTE_PRESENT | PTE_USER;
+    return (load_relaxed(&s->pt[(addr - USER_IMAGE) / PAGE]) & mask) == mask;
+}
+
+bool user_read_fixed32(const VmSpace *s, usize src, u32 *out) {
+    return user_fixed_word(s, src) && user_read_word(out, (const void *)src);
+}
+
 bool vm_user_entry(const VmSpace *s, usize ip) {
     return ip >= USER_IMAGE && ip < USER_LIMIT && user_range(s, ip, 1, false) &&
            !(*user_pte(s, ip) & PTE_NX);

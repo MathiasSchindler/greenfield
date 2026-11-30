@@ -280,7 +280,8 @@ static SysFrame *dispatch(Cpu *cpu) {
     if (task->bench.id && !task->bench.assigned) task->bench.assigned = boot_tsc();
     if (cpu->current != task->space) enter_space(cpu, task->space);
     else process_resume(task->space);
-    if (task->space->thread_error) return process_exit_status(cpu, task->space->thread_error);
+    u32 error = load_relaxed(&task->space->thread_error);
+    if (error) return process_exit_status(cpu, error);
     if (task->interrupted) {
         task->interrupted = false;
         return interrupt_foreground(cpu);
@@ -366,7 +367,8 @@ static SysFrame *interrupt_locked(SysFrame *frame, Cpu *cpu, u32 vector) {
                 exit_secondary(cpu, BOOT_QUERY_TIMEOUT);
             return frame;
         }
-        if (cpu->current->thread_error) return process_exit_status(cpu, cpu->current->thread_error);
+        u32 error = load_relaxed(&cpu->current->thread_error);
+        if (error) return process_exit_status(cpu, error);
         if (!running && foreground_interruptible(cpu) && console_take_interrupt())
             return interrupt_foreground(cpu);
         (void)service_waiters(cpu, false);

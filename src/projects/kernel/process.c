@@ -350,7 +350,8 @@ SysFrame *process_exit_status(Cpu *cpu, u32 status) {
         u32 depth = --chain->depth;
         process_wait_end(&chain->spaces[depth], false, clock_ns());
         enter_space(cpu, &chain->spaces[depth]);
-        if (cpu->current->thread_error) return process_exit_status(cpu, cpu->current->thread_error);
+        u32 error = load_relaxed(&cpu->current->thread_error);
+        if (error) return process_exit_status(cpu, error);
         chain->resume[depth].rax = status;
 #ifdef GREENFIELD_SSH
         if (captured) {

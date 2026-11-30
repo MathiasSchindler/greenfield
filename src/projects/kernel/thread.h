@@ -20,6 +20,7 @@ SysFrame *thread_preempt(Cpu *cpu, SysFrame *frame);
 SysFrame *thread_exit(Cpu *cpu, u32 status);
 void thread_stop_space(struct Space *space);
 SysFrame *thread_call(Cpu *cpu, SysFrame *frame, usize arg, usize len);
+bool thread_futex_fast(Cpu *cpu, u64 op, usize arg, usize len);
 bool thread_allows_call(const Cpu *cpu, u64 op);
 bool thread_pinned(const Cpu *cpu);
 bool thread_network_waiting(void);

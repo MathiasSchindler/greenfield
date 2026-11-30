@@ -5,14 +5,28 @@ import { once } from "node:events";
 const [seconds, qemu, ...original] = process.argv.slice(2);
 const duration = Number(seconds);
 assert(qemu && Number.isInteger(duration) && duration > 0 && duration <= 600);
+const accel = process.env.KERNEL_SMP_ACCEL ?? "tcg";
+assert(["tcg", "kvm"].includes(accel), "KERNEL_SMP_ACCEL must be tcg or kvm");
+const smpArg = original.indexOf("-smp") + 1;
+const requested = /^(\d+),sockets=1,cores=(\d+),threads=(\d+)$/.exec(original[smpArg]);
+assert(smpArg > 0 && requested, "missing QEMU SMP topology");
+const max = Number(requested[1]), smt = Number(requested[3]);
+const topologies = [[1, 1], [4, 1]];
+if (smt > 1 && max / smt > 4) topologies.push([max / smt, 1]);
+if (max > 4 || smt > 1) topologies.push([max, smt]);
 const prompt = "greenfield> ";
-for (const cpus of [1, 4]) {
-    const teardowns = cpus === 4 ? 16 : 0;
-    const commands = ["meminfo", "cpuinfo", "smpprobe fault", "smpprobe guard", "smpprobe",
+for (const [cpus, threads] of topologies) {
+    const teardowns = cpus === 4 ? 16 : cpus > 4 ? 4 : 0;
+    const commands = ["meminfo", "cpuinfo", "smpprobe fault", "smpprobe guard", "smpprobe", "smpprobe futex",
         ...Array(teardowns).fill("smpprobe teardown"), "bench_parallel --quick",
         "bench_stream --quick", "cpuinfo", "meminfo", "shutdown"];
     const args = [...original];
-    args[args.indexOf("-smp") + 1] = `${cpus},sockets=1,cores=${cpus},threads=1`;
+    args[smpArg] = `${cpus},sockets=1,cores=${cpus / threads},threads=${threads}`;
+    if (cpus > 4) args[args.indexOf("-m") + 1] = "256M";
+    const cpuArg = args.indexOf("-cpu") + 1;
+    const cpu = accel === "kvm" ? "host" : args[cpuArg].replace(",topoext=on", "");
+    args[cpuArg] = threads > 1 ? `${cpu},topoext=on` : cpu;
+    if (accel === "kvm") args[args.indexOf("-machine") + 1] = "q35,accel=kvm";
     const child = spawn(qemu, args, { stdio: ["pipe", "pipe", "inherit"],
         signal: AbortSignal.timeout(duration * 1000) });
     let output = "", cursor = 0, index = 0, failure;
@@ -33,6 +47,12 @@ for (const cpus of [1, 4]) {
         assert.match(output, /smpprobe fault\nexit status 134/);
         assert.match(output, /smpprobe guard\nexit status 142/);
         assert.match(output, cpus === 1 ? /smpprobe: PASS single-CPU/ : /smpprobe: PASS pinned CPU/);
+        const futex = /^smpprobe: futex calls=(\d+) ticks=([1-9]\d*)$/m.exec(output);
+        assert(futex && Number(futex[1]) === cpus * 40000, "incomplete futex workload");
+        assert.match(output, new RegExp(`^Online CPUs: ${cpus}$`, "m"));
+        if (threads > 1) assert.match(output, new RegExp(`^Threads per core: ${threads}$`, "m"));
+        console.log(`${accel}, ${cpus / threads} cores x ${threads} threads: ${futex[1]} futex calls in ` +
+            `${futex[2]} TSC ticks`);
         assert.equal((output.match(/^smpprobe: teardown workers running$/gm) ?? []).length, teardowns);
         assert.match(output, new RegExp(`# parallel .*requested_workers=${cpus}\\b`));
         assert.match(output, new RegExp(`# stream .*requested_workers=${cpus}\\b`));
@@ -45,15 +65,17 @@ for (const cpus of [1, 4]) {
         assert.equal(free.length, 2);
         assert.equal(free[0][1], free[1][1], "thread or VM pages leaked");
         assert.match(output, /all allocated pages reclaimed/);
-        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+)$/gm)];
+        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+) futex fast waits: (\d+) wakes: (\d+)$/gm)];
         assert.equal(bkl.length, 2 * cpus);
         for (let i = 0; i < cpus; i++) {
-            const [, beforeCpu, beforeAcquires, beforeSpins] = bkl[i];
-            const [, afterCpu, afterAcquires, afterSpins] = bkl[cpus + i];
+            const [, beforeCpu, beforeAcquires, beforeSpins, beforeWaits, beforeWakes] = bkl[i];
+            const [, afterCpu, afterAcquires, afterSpins, afterWaits, afterWakes] = bkl[cpus + i];
             assert.equal(Number(beforeCpu), i);
             assert.equal(Number(afterCpu), i);
             assert(BigInt(afterAcquires) > BigInt(beforeAcquires), `no BKL activity on CPU ${i}`);
             assert(BigInt(afterSpins) >= BigInt(beforeSpins), `BKL spins decreased on CPU ${i}`);
+            assert(BigInt(afterWaits) - BigInt(beforeWaits) >= 20000n, `wait fast path missed on CPU ${i}`);
+            assert(BigInt(afterWakes) - BigInt(beforeWakes) >= 20000n, `wake fast path missed on CPU ${i}`);
             if (cpus === 1) assert.equal(afterSpins, "0");
             console.log(`CPU ${i}: ${BigInt(afterAcquires) - BigInt(beforeAcquires)} BKL acquisitions, ` +
                 `${BigInt(afterSpins) - BigInt(beforeSpins)} spins during SMP checks`);

@@ -3,10 +3,15 @@
 #include "memory.h"
 #include "platform.h"
 #include "threading.h"
+#include "../../../userland/commands.h"
 
 enum { ROUNDS = 64 };
 static volatile u64 *shared;
 static u32 phase, done, workers;
+typedef struct FutexProbe {
+    _Alignas(CACHE_LINE) u32 word, ack;
+} FutexProbe;
+static FutexProbe futex_probes[BOOT_MAX_CPUS];
 
 static void check(bool ok, const char *why) { if (!ok) die(why); }
 
@@ -65,6 +70,65 @@ static _Noreturn void teardown_worker(void *arg) {
     for (;;) cpu_relax();
 }
 
+enum { FUTEX_PROBE_ROUNDS = 20000, FUTEX_HANDOFFS = 256 };
+
+static void futex_probe_calls(u32 cpu) {
+    usize address = (usize)&futex_probes[cpu].word;
+    for (u32 i = 0; i < FUTEX_PROBE_ROUNDS; i++) {
+        check(!boot_call(BOOT_WAIT32, address, 1), "SMP: mismatched futex probe failed");
+        check(!boot_call(i & 1 ? BOOT_WAKE_ONE : BOOT_WAKE_ALL, address, 0), "SMP: empty wake failed");
+    }
+}
+
+static _Noreturn void futex_probe_worker(void *arg) {
+    u32 cpu = (u32)(usize)arg;
+    check(boot_call(BOOT_CPU_ID, 0, 0) == cpu, "SMP: futex probe worker not pinned");
+    fetch_add(&workers, 1);
+    while (!load(&phase)) cpu_relax();
+    futex_probe_calls(cpu);
+    fetch_add(&done, 1);
+    while (load(&phase) == 1) cpu_relax();
+    FutexProbe *probe = &futex_probes[cpu];
+    for (u32 i = 1; i <= FUTEX_HANDOFFS; i++) {
+        await(&probe->word, i);
+        publish(&probe->ack, i);
+    }
+    for (;;) wait32(&phase, 2);
+}
+
+static void check_futex_calls(void) {
+    u32 cpus = platform_width();
+    for (u32 cpu = 1; cpu < cpus; cpu++) {
+        BootThread request = {.entry = (usize)futex_probe_worker, .arg = cpu, .cpu = cpu};
+        check(!boot_call(BOOT_THREAD_START, (usize)&request, sizeof request), "SMP: cannot start futex probe");
+    }
+    while (load(&workers) != cpus - 1) cpu_relax();
+    u64 started = boot_tsc();
+    store(&phase, 1);
+    futex_probe_calls(0);
+    while (load(&done) != cpus - 1) cpu_relax();
+    u64 ticks = boot_tsc() - started;
+    COMMAND_TEXT("smpprobe: futex calls=");
+    command_decimal(cpus * (2 * FUTEX_PROBE_ROUNDS));
+    COMMAND_TEXT(" ticks=");
+    command_decimal(ticks);
+    COMMAND_TEXT("\n");
+    store(&phase, 2);
+    for (u32 i = 1; i <= FUTEX_HANDOFFS; i++) {
+        for (u32 cpu = 1; cpu < cpus; cpu++) publish(&futex_probes[cpu].word, i);
+        for (u32 cpu = 1; cpu < cpus; cpu++) await(&futex_probes[cpu].ack, i);
+    }
+    check(boot_call(BOOT_WAIT32, USER_LIMIT, 0) == BOOT_INVALID &&
+          boot_call(BOOT_WAKE_ONE, USER_LIMIT, 0) == BOOT_INVALID &&
+          boot_call(BOOT_WAKE_ALL, (usize)&futex_probes[0].word + 1, 0) == BOOT_INVALID,
+          "SMP: futex probe accepted a guard or misaligned address");
+    u32 *dynamic = vm_reserve(VM_GRANULE);
+    check(dynamic && vm_commit(dynamic, VM_GRANULE) &&
+          !boot_call(BOOT_WAIT32, (usize)dynamic, 1) && !boot_call(BOOT_WAKE_ONE, (usize)dynamic, 0),
+          "SMP: futex heap fallback failed");
+    vm_release(dynamic, VM_GRANULE);
+}
+
 static _Noreturn void hit_guard(void *arg) {
     (void)arg;
     u8 local;
@@ -108,6 +172,10 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         check(thread_start(hit_guard, 0), "SMP: cannot start guard worker");
         for (;;) wait32(&phase, 0);
     }
+    if (argc == 2 && text_equal(argv[1], "futex")) {
+        check_futex_calls();
+        return 0;
+    }
     if (argc == 2 && text_equal(argv[1], "teardown")) {
         u32 cpus = platform_width();
         for (u32 cpu = 1; cpu < cpus; cpu++) {
@@ -119,7 +187,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         BOOT_PRINT("smpprobe: teardown workers running\n");
         return 0;
     }
-    check(argc == 1, "usage: smpprobe [fault|guard|teardown]");
+    check(argc == 1, "usage: smpprobe [fault|guard|futex|teardown]");
     check_reservations();
     check(par_for(ctx, 128, 1, churn, 0), "SMP: concurrent commit failed");
     check(workers == 128, "SMP: lost parallel work");
