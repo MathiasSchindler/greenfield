@@ -766,10 +766,14 @@ static void cpu_info(BootCpuInfo *out) {
     info.firmware = uefi_devices.cpus;
 #endif
     info.apic_ids[0] = boot_cpu.apic_id;
+    info.bkl_acquisitions[0] = boot_cpu.bkl_acquisitions;
+    info.bkl_spins[0] = boot_cpu.bkl_spins;
     for (u32 i = 0; i < secondary_count; i++) {
         info.apic_ids[i + 1] = ap_cpus[i].apic_id;
         info.ap_busy_ticks[i + 1] = load_relaxed(&ap_cpus[i].ap_busy_ticks);
         info.ap_clock_errors[i + 1] = load_relaxed(&ap_cpus[i].ap_clock_errors);
+        info.bkl_acquisitions[i + 1] = ap_cpus[i].bkl_acquisitions;
+        info.bkl_spins[i + 1] = ap_cpus[i].bkl_spins;
     }
     u32 shift = 0;
     info.threads_per_core = smt_width(&shift);
@@ -882,12 +886,16 @@ static void tlb_local(Cpu *cpu) {
 
 void kernel_lock(Cpu *cpu) {
     if (cpu->kernel_locked) panic("recursive kernel lock");
+    u64 spins = 0;
     while (__atomic_test_and_set(&big_kernel_lock, __ATOMIC_ACQUIRE)) {
+        spins++;
         /* A CPU with IF clear must still acknowledge invalidations from the lock owner. */
         tlb_local(cpu);
         __asm__ volatile("sti; pause; cli" ::: "memory");
     }
     cpu->kernel_locked = true;
+    cpu->bkl_acquisitions++;
+    cpu->bkl_spins += spins;
 }
 
 void kernel_unlock(Cpu *cpu) {
@@ -1570,10 +1578,16 @@ static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
 }
 
 SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
-    if (cpu->thread && frame->rax == BOOT_VM_RESERVE && !arg && !load(&cpu->current->thread_stopping)) {
+    if (cpu->thread && !arg && !load(&cpu->current->thread_stopping)) {
         /* Teardown waits for this running thread before destroying its VM. */
-        frame->rax = (u64)vm_reserve_range(&cpu->current->vm, len);
-        return frame;
+        if (frame->rax == BOOT_VM_RESERVE) {
+            frame->rax = (u64)vm_reserve_range(&cpu->current->vm, len);
+            return frame;
+        }
+        if (!len && (frame->rax == BOOT_CPU_ID || frame->rax == BOOT_CLOCK_SCALE)) {
+            frame->rax = frame->rax == BOOT_CPU_ID ? cpu->id : clock_scale;
+            return frame;
+        }
     }
     kernel_lock(cpu);
     SysFrame *next = call_locked(arg, len, frame, cpu);

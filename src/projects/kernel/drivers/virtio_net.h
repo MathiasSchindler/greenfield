@@ -12,7 +12,6 @@ i64 virtio_net_queue_loan(const u8 *head, usize len, const NetDmaSpan *parts, u3
 bool virtio_net_service(u64 now);
 void virtio_net_end(const void *owner);
 u64 virtio_net_deadline(void);
-bool virtio_net_page_busy(usize page);
 bool virtio_net_loan_busy(u64 addr, usize size);
 void virtio_net_wait_tx(void);
 u64 virtio_net_stat(usize which);

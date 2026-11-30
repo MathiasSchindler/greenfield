@@ -291,9 +291,7 @@ static u64 *huge_page(void) {
 
 static void free_huge(u64 *page) {
     usize first = physical(page) / PAGE;
-    bool busy = false;
-    for (usize i = 0; i < HUGE_PAGES; i++) busy |= net_page_busy((first + i) * PAGE);
-    if (busy) {
+    if (net_range_busy(first * PAGE, LARGE_PAGE)) {
         for (usize i = 0; i < HUGE_PAGES; i++) page_free(mapped_page((first + i) * PAGE));
         return;
     }
@@ -332,7 +330,7 @@ void page_free(u64 *page) {
     usize addr = physical(page);
     if ((addr % PAGE) || addr >= PHYS_LIMIT || state(addr / PAGE) != PAGE_USED)
         panic("invalid physical page release");
-    if (net_page_busy(addr)) {
+    if (net_range_busy(addr, PAGE)) {
         /* An unconfirmed NIC reset must not put DMA-visible pages back in circulation. */
         quarantine_page(addr);
     } else {
@@ -780,9 +778,14 @@ bool vm_share_snapshot(VmSpace *worker, const VmSpace *source) {
     return true;
 }
 
-usize user_physical(const VmSpace *s, usize addr) {
-    u64 entry = *user_pte(s, addr);
+static usize user_leaf_physical(u64 entry, usize addr) {
     return (entry & PTE_ADDR) + (entry & PDE_LARGE ? (addr % LARGE_PAGE) & ~(usize)(PAGE - 1) : 0);
+}
+
+usize user_physical(const VmSpace *s, usize addr) {
+    const u64 *pte = user_pte(s, addr);
+    if (!pte || !(*pte & PTE_USER)) panic("user physical translation without a user mapping");
+    return user_leaf_physical(*pte, addr);
 }
 
 bool user_range(const VmSpace *s, usize start, usize len, bool write) {
@@ -844,7 +847,7 @@ void user_copy_check(void) {
         usize text = USER_IMAGE;
         if (!user_copy_raw(&byte, (const void *)text, 1) || smap_test_read(text))
             panic("SMAP user-copy check failed");
-        serial_text("kernel: SMAP blocked an unguarded user read\n");
+        serial_text("kernel: SMAP self-test passed: blocked an unguarded user read\n");
     }
 }
 
@@ -995,8 +998,9 @@ i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
         if (may_net) for (usize addr = start; addr < end;) {
             u32 level;
             const u64 *pte = walk_user(s, addr, &level);
-            if (pte && net_page_busy(user_physical(s, addr))) return BOOT_NO_SPACE;
-            addr = pte ? addr + PAGE : (addr | (((usize)1 << level) - 1)) + 1;
+            usize next = min_size(end, (addr | (((usize)1 << level) - 1)) + 1);
+            if (pte && net_range_busy(user_leaf_physical(*pte, addr), next - addr)) return BOOT_NO_SPACE;
+            addr = next;
         }
         if (!split_boundaries(s, start, end)) return BOOT_NO_SPACE;
         vm_unmap_range(s, start, end);

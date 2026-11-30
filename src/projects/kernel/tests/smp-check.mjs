@@ -8,9 +8,9 @@ assert(qemu && Number.isInteger(duration) && duration > 0 && duration <= 600);
 const prompt = "greenfield> ";
 for (const cpus of [1, 4]) {
     const teardowns = cpus === 4 ? 16 : 0;
-    const commands = ["meminfo", "smpprobe fault", "smpprobe guard", "smpprobe",
+    const commands = ["meminfo", "cpuinfo", "smpprobe fault", "smpprobe guard", "smpprobe",
         ...Array(teardowns).fill("smpprobe teardown"), "bench_parallel --quick",
-        "bench_stream --quick", "meminfo", "shutdown"];
+        "bench_stream --quick", "cpuinfo", "meminfo", "shutdown"];
     const args = [...original];
     args[args.indexOf("-smp") + 1] = `${cpus},sockets=1,cores=${cpus},threads=1`;
     const child = spawn(qemu, args, { stdio: ["pipe", "pipe", "inherit"],
@@ -45,6 +45,19 @@ for (const cpus of [1, 4]) {
         assert.equal(free.length, 2);
         assert.equal(free[0][1], free[1][1], "thread or VM pages leaked");
         assert.match(output, /all allocated pages reclaimed/);
+        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+)$/gm)];
+        assert.equal(bkl.length, 2 * cpus);
+        for (let i = 0; i < cpus; i++) {
+            const [, beforeCpu, beforeAcquires, beforeSpins] = bkl[i];
+            const [, afterCpu, afterAcquires, afterSpins] = bkl[cpus + i];
+            assert.equal(Number(beforeCpu), i);
+            assert.equal(Number(afterCpu), i);
+            assert(BigInt(afterAcquires) > BigInt(beforeAcquires), `no BKL activity on CPU ${i}`);
+            assert(BigInt(afterSpins) >= BigInt(beforeSpins), `BKL spins decreased on CPU ${i}`);
+            if (cpus === 1) assert.equal(afterSpins, "0");
+            console.log(`CPU ${i}: ${BigInt(afterAcquires) - BigInt(beforeAcquires)} BKL acquisitions, ` +
+                `${BigInt(afterSpins) - BigInt(beforeSpins)} spins during SMP checks`);
+        }
         console.log(`PASS: ${cpus} CPUs, thread teardown and fault isolation, VM stress, bench_parallel and bench_stream`);
     } catch (error) {
         throw new Error(output, { cause: error });

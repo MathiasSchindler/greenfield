@@ -200,6 +200,12 @@ it also carries the kernel log at 115200 baud, 8N1.
 If an exception occurs, record the full `exception` line (including RIP
 and error code) and the `page fault address` line if present.
 
+`kernel: SMAP self-test passed: blocked an unguarded user read` means
+a guarded read succeeded and a deliberately unguarded read of the same
+user page trapped on the boot CPU. If the boot CPU does not support SMAP,
+the SMAP-specific check and its message are skipped; the user-copy
+page-fault fixup check still runs.
+
 For the Milestones 0–3 capture, record the build revision and profile,
 machine and firmware version, CPU topology, and the full boot log. At
 the prompt capture `cpuinfo`, `lspci`, `lsusb`, `meminfo`, and `dmesg`,
@@ -1393,6 +1399,9 @@ on its own guarded stacks and completes two interrupt-driven kernel jobs.
 Each CPU has its own GDT, TSS, IDT, and GS-based CPU state. Secondary CPUs
 halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
 per core when CPUID describes the topology, and online hardware APIC IDs.
+It also reports cumulative big kernel lock acquisitions and spins (failed
+acquisition attempts) per CPU. Compare counter deltas around the workload;
+spins are not elapsed time and depend on scheduling.
 The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
 
 Native workers share their process's page tables and have independent
@@ -1405,8 +1414,9 @@ and `BOOT_WAKE_ALL` use a futex table keyed by address space and address.
 Exit detaches every worker before freeing its pages. Active CPUs reload CR3
 on shootdown and acknowledge before decommitted pages can be reused.
 Native worker reservations take the address space's reservation lock
-without the big kernel lock. Mapping, futex, and runqueue operations
-still use the coarse lock; userspace runs concurrently.
+without the big kernel lock. Valid native-worker CPU-ID and clock-scale
+queries also bypass it. Mapping, futex, and runqueue operations still use
+the coarse lock; userspace runs concurrently.
 
 An application with network access can claim an available modern virtio
 RX/TX pair with `BOOT_NET_QUEUE` from a pinned thread. The queue's MSI-X

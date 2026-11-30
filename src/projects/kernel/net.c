@@ -522,18 +522,19 @@ void net_space_destroy(Space *space) {
     virtio_net_end(space);
 }
 
-bool net_page_busy(usize address) {
+bool net_range_busy(usize address, usize size) {
 #ifdef UEFI_RTL8168_TX_SG
-    if (rtl_selected) return rtl8168_loan_busy(address, PAGE);
+    if (rtl_selected) return rtl8168_loan_busy(address, size);
 #endif
-    return virtio_net_page_busy(address);
+    return virtio_net_loan_busy(address, size);
 }
 
 #if !defined(EMU_RTL8153_NET) && !defined(UEFI_AMDVI)
 static u32 net_tail_spans(const VmSpace *vm, const NetFrameHeader *p, NetDmaSpan span[2]) {
     u32 spans = 0, left = p->tail_len;
     usize addr = (usize)p->tail;
-    /* The BKL holds the mappings stable until the driver records the physical loan. */
+    /* Keep range validation, translation and loan publication under the same lock as unmap. */
+    if (!current_cpu()->kernel_locked) panic("DMA loan translation without kernel lock");
     while (left) {
         usize offset = addr % PAGE;
         u32 size = (u32)min_size(left, PAGE - offset);

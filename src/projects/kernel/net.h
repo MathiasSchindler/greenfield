@@ -37,7 +37,7 @@ void net_select_rtl8153(void);
 bool net_owner_ready(const struct Space *space, u32 cpu);
 void net_distribute(usize budget, bool stop_on_delivery);
 void net_space_destroy(struct Space *space);
-bool net_page_busy(usize address);
+bool net_range_busy(usize address, usize size);
 i64 net_call(struct Space *space, u64 op, usize arg, usize len);
 void net_note_wait(bool timer);
 void net_note_timer_wake(bool polling);

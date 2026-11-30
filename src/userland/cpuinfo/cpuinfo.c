@@ -81,5 +81,14 @@ BOOT_MAIN void _start(const BootArgs *args) {
         command_decimal(topology.ap_clock_errors[i]);
         COMMAND_TEXT("\n");
     }
+    for (u32 i = 0; i < topology.online; i++) {
+        COMMAND_TEXT("CPU ");
+        command_decimal(i);
+        COMMAND_TEXT(" BKL acquisitions: ");
+        command_decimal(topology.bkl_acquisitions[i]);
+        COMMAND_TEXT(" spins: ");
+        command_decimal(topology.bkl_spins[i]);
+        COMMAND_TEXT("\n");
+    }
     boot_exit(0);
 }

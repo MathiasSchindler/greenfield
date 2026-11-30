@@ -141,6 +141,7 @@ typedef struct BootCpuInfo {
     u32 online, firmware, cores, threads_per_core;
     u32 apic_ids[BOOT_MAX_CPUS];
     u64 ap_busy_ticks[BOOT_MAX_CPUS], ap_clock_errors[BOOT_MAX_CPUS];
+    u64 bkl_acquisitions[BOOT_MAX_CPUS], bkl_spins[BOOT_MAX_CPUS];
 } BootCpuInfo;
 #define BOOT_QUERY_SNAPSHOT (64ull << 30)
 #define BOOT_THREAD_ANY ((u32)-1)

@@ -7,7 +7,7 @@ const cpuArg = qemu.indexOf("-cpu") + 1;
 const cpuFeatures = qemu[cpuArg].split(",");
 const apicLine = `kernel: ${cpuFeatures.includes("+x2apic") ? "x2APIC" : "xAPIC"} active; legacy PIC masked`;
 const timerLine = "kernel: calibrated local APIC one-shot timer ready";
-const smapLine = "kernel: SMAP blocked an unguarded user read";
+const smapLine = "kernel: SMAP self-test passed: blocked an unguarded user read";
 const secondary = Number(cpus) - 1;
 const probeCpu = index => secondary ? 1 + index % secondary : 0;
 const boot = [

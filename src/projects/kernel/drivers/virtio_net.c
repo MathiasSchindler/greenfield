@@ -492,8 +492,6 @@ bool virtio_net_loan_busy(u64 addr, usize size) {
     return false;
 }
 
-bool virtio_net_page_busy(usize page) { return virtio_net_loan_busy(page, 4096); }
-
 u64 virtio_net_stat(usize which) {
     if (which == BOOT_NET_IRQS) return retired_interrupts + queue_interrupts();
     if (which == BOOT_NET_DMA_BYTES) return loan_bytes;
