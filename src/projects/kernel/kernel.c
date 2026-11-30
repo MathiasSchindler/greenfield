@@ -774,6 +774,7 @@ static void cpu_info(BootCpuInfo *out) {
         info.bkl_spins[i] = cpu->bkl_spins;
         info.futex_fast_waits[i] = load_relaxed(&cpu->futex_fast_waits);
         info.futex_fast_wakes[i] = load_relaxed(&cpu->futex_fast_wakes);
+        info.futex_native_wakes[i] = load_relaxed(&cpu->futex_native_wakes);
     }
     u32 shift = 0;
     info.threads_per_core = smt_width(&shift);
@@ -882,6 +883,11 @@ static void tlb_local(Cpu *cpu) {
     u64 cr3;
     __asm__ volatile("mov %%cr3,%0; mov %0,%%cr3" : "=r"(cr3) :: "memory");
     store_release(&cpu->tlb_pending, 0);
+}
+
+void kernel_relax(void) {
+    tlb_local(current_cpu());
+    cpu_relax();
 }
 
 void kernel_lock(Cpu *cpu) {

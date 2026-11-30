@@ -11,6 +11,7 @@ typedef struct FutexWait {
     void *context;
 } FutexWait;
 
+/* Finish arming a waiter and release the bucket held by thread_call. */
 void futex_arm(FutexWait *wait, struct Space *space, usize address,
                void (*wake)(void *context), void *context);
 void futex_disarm(FutexWait *wait);

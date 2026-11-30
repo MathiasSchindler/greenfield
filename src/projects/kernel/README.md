@@ -1400,9 +1400,10 @@ Each CPU has its own GDT, TSS, IDT, and GS-based CPU state. Secondary CPUs
 halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
 per core when CPUID describes the topology, and online hardware APIC IDs.
 It also reports cumulative big kernel lock acquisitions and spins (failed
-acquisition attempts) and futex fast waits and wakes per CPU. Compare
-counter deltas around the workload; spins are not elapsed time and depend
-on scheduling.
+acquisition attempts) per CPU, plus counts of mismatched futex waits,
+empty-bucket wakes, and wake calls that made a native worker runnable
+without the big kernel lock. Compare counter deltas around the workload;
+spins are not elapsed time and depend on scheduling.
 The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
 
 Native workers share their process's page tables and have independent
@@ -1416,11 +1417,12 @@ Exit detaches every worker before freeing its pages. Active CPUs reload CR3
 on shootdown and acknowledge before decommitted pages can be reused.
 Native worker reservations take the address space's reservation lock
 without the big kernel lock. Valid native-worker CPU-ID and clock-scale
-queries also bypass it. `BOOT_WAIT32` with a mismatched word and wakes to
-an empty futex bucket can return without the big kernel lock on fixed ELF,
-initial-stack and argument mappings. Heap and native-worker stack futexes,
-actual parking and wakeup, and mapping and runqueue updates still use the
-coarse lock.
+queries also bypass it. On fixed ELF, initial-stack and argument mappings,
+`BOOT_WAIT32` with a mismatched word and `BOOT_WAKE_ONE`/`BOOT_WAKE_ALL`
+that don't need to wake legacy scheduler tasks can avoid the big kernel
+lock. A native wake uses per-bucket and per-CPU runqueue locks. Parking,
+runqueue dispatch, wakes involving a legacy scheduler task, and futexes on
+mutable mappings still use the coarse lock.
 
 An application with network access can claim an available modern virtio
 RX/TX pair with `BOOT_NET_QUEUE` from a pinned thread. The queue's MSI-X
@@ -1432,9 +1434,9 @@ network handling remains on the boot CPU unless an application opts in.
 
 `make kernel-smp-check KERNEL_TIMEOUT=60` runs the guest `bench_parallel`
 and `bench_stream` binaries, a faulting worker, and the shared VM/TLB stress
-probe on one and four vCPUs. It checks futex handoffs and measures mismatched
-waits and empty wakes on independent words; the result is in guest TSC ticks,
-not application throughput. The four-vCPU run also repeatedly exits a
+probe on one and four vCPUs. It measures mismatched waits and empty wakes
+separately from futex round trips between pairs of secondary CPUs. These
+results are in guest TSC ticks, not application throughput. The four-vCPU run also repeatedly exits a
 process while workers are running on the other three CPUs. On a Linux host
 with KVM access, add `KERNEL_SMP_ACCEL=kvm KERNEL_CPUS=16 KERNEL_THREADS=2`
 to include eight single-threaded cores and eight cores with two threads each.

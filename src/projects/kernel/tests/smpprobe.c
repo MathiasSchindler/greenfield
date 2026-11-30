@@ -93,7 +93,25 @@ static _Noreturn void futex_probe_worker(void *arg) {
         await(&probe->word, i);
         publish(&probe->ack, i);
     }
-    for (;;) wait32(&phase, 2);
+    await(&phase, 3);
+    if (cpu & 1) {
+        if (cpu + 1 < platform_width()) {
+            FutexProbe *peer = &futex_probes[cpu + 1];
+            for (u32 i = FUTEX_HANDOFFS + 1; i <= 2 * FUTEX_HANDOFFS; i++) {
+                store(&peer->word, i);
+                wake_one(&peer->word);
+                await(&peer->ack, i);
+            }
+        }
+    } else {
+        for (u32 i = FUTEX_HANDOFFS + 1; i <= 2 * FUTEX_HANDOFFS; i++) {
+            await(&probe->word, i);
+            publish(&probe->ack, i);
+        }
+    }
+    fetch_add(&done, 1);
+    wake_one(&done);
+    for (;;) wait32(&phase, 3);
 }
 
 static void check_futex_calls(void) {
@@ -115,9 +133,24 @@ static void check_futex_calls(void) {
     COMMAND_TEXT("\n");
     store(&phase, 2);
     for (u32 i = 1; i <= FUTEX_HANDOFFS; i++) {
-        for (u32 cpu = 1; cpu < cpus; cpu++) publish(&futex_probes[cpu].word, i);
+        for (u32 cpu = 1; cpu < cpus; cpu++) {
+            u32 *word = &futex_probes[cpu].word;
+            store(word, i);
+            if (i & 1) wake_one(word);
+            else wake_all(word);
+        }
         for (u32 cpu = 1; cpu < cpus; cpu++) await(&futex_probes[cpu].ack, i);
     }
+    store(&done, 0);
+    started = boot_tsc();
+    publish(&phase, 3);
+    await(&done, cpus - 1);
+    ticks = boot_tsc() - started;
+    COMMAND_TEXT("smpprobe: AP futex round trips=");
+    command_decimal((cpus - 1) / 2 * FUTEX_HANDOFFS);
+    COMMAND_TEXT(" ticks=");
+    command_decimal(ticks);
+    COMMAND_TEXT("\n");
     check(boot_call(BOOT_WAIT32, USER_LIMIT, 0) == BOOT_INVALID &&
           boot_call(BOOT_WAKE_ONE, USER_LIMIT, 0) == BOOT_INVALID &&
           boot_call(BOOT_WAKE_ALL, (usize)&futex_probes[0].word + 1, 0) == BOOT_INVALID,

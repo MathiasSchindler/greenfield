@@ -49,10 +49,13 @@ for (const [cpus, threads] of topologies) {
         assert.match(output, cpus === 1 ? /smpprobe: PASS single-CPU/ : /smpprobe: PASS pinned CPU/);
         const futex = /^smpprobe: futex calls=(\d+) ticks=([1-9]\d*)$/m.exec(output);
         assert(futex && Number(futex[1]) === cpus * 40000, "incomplete futex workload");
+        const handoffs = /^smpprobe: AP futex round trips=(\d+) ticks=([1-9]\d*)$/m.exec(output);
+        assert(handoffs && Number(handoffs[1]) === Math.floor((cpus - 1) / 2) * 256, "incomplete AP handoffs");
         assert.match(output, new RegExp(`^Online CPUs: ${cpus}$`, "m"));
         if (threads > 1) assert.match(output, new RegExp(`^Threads per core: ${threads}$`, "m"));
         console.log(`${accel}, ${cpus / threads} cores x ${threads} threads: ${futex[1]} futex calls in ` +
             `${futex[2]} TSC ticks`);
+        if (cpus > 1) console.log(`${handoffs[1]} AP futex round trips in ${handoffs[2]} TSC ticks`);
         assert.equal((output.match(/^smpprobe: teardown workers running$/gm) ?? []).length, teardowns);
         assert.match(output, new RegExp(`# parallel .*requested_workers=${cpus}\\b`));
         assert.match(output, new RegExp(`# stream .*requested_workers=${cpus}\\b`));
@@ -65,11 +68,15 @@ for (const [cpus, threads] of topologies) {
         assert.equal(free.length, 2);
         assert.equal(free[0][1], free[1][1], "thread or VM pages leaked");
         assert.match(output, /all allocated pages reclaimed/);
-        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+) futex fast waits: (\d+) wakes: (\d+)$/gm)];
+        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+) futex fast waits: (\d+) wakes: (\d+) native wakes: (\d+)$/gm)];
         assert.equal(bkl.length, 2 * cpus);
+        let nativeWakes = 0n, apWakes = 0n;
         for (let i = 0; i < cpus; i++) {
-            const [, beforeCpu, beforeAcquires, beforeSpins, beforeWaits, beforeWakes] = bkl[i];
-            const [, afterCpu, afterAcquires, afterSpins, afterWaits, afterWakes] = bkl[cpus + i];
+            const [, beforeCpu, beforeAcquires, beforeSpins, beforeWaits, beforeWakes, beforeNative] = bkl[i];
+            const [, afterCpu, afterAcquires, afterSpins, afterWaits, afterWakes, afterNative] = bkl[cpus + i];
+            const native = BigInt(afterNative) - BigInt(beforeNative);
+            nativeWakes += native;
+            if (i) apWakes += native;
             assert.equal(Number(beforeCpu), i);
             assert.equal(Number(afterCpu), i);
             assert(BigInt(afterAcquires) > BigInt(beforeAcquires), `no BKL activity on CPU ${i}`);
@@ -80,6 +87,9 @@ for (const [cpus, threads] of topologies) {
             console.log(`CPU ${i}: ${BigInt(afterAcquires) - BigInt(beforeAcquires)} BKL acquisitions, ` +
                 `${BigInt(afterSpins) - BigInt(beforeSpins)} spins during SMP checks`);
         }
+        if (cpus > 1) assert(nativeWakes > 0n, "no native futex wakes bypassed the BKL");
+        if (cpus > 2) assert(apWakes > 0n, "no AP woke another native worker without the BKL");
+        console.log(`${nativeWakes} futex calls woke native workers without the BKL (${apWakes} on APs)`);
         console.log(`PASS: ${cpus} CPUs, thread teardown and fault isolation, VM stress, bench_parallel and bench_stream`);
     } catch (error) {
         throw new Error(output, { cause: error });
