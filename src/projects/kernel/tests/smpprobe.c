@@ -215,6 +215,68 @@ static void check_futex_calls(void) {
     vm_release(dynamic, VM_GRANULE);
 }
 
+enum { STRESS_ROUNDS = 64 };
+static u32 stress_wakes;
+
+static _Noreturn void stress_worker(void *arg) {
+    u32 slot = (u32)(usize)arg;
+    fetch_add(&workers, 1);
+    if (slot == 0) for (;;) cpu_relax();
+    if (slot == 1) {
+        for (u32 i = 0;; i++) {
+            if (i & 1) wake_one(&phase);
+            else wake_all(&phase);
+            fetch_add(&stress_wakes, 1);
+            for (u32 n = 0; n < 128; n++) cpu_relax();
+        }
+    }
+
+    for (u32 round = 1; round <= STRESS_ROUNDS; round++) {
+        await(&phase, round);
+        fetch_add(&done, 1);
+        wake_one(&done);
+    }
+    if (slot == 2) {
+        await(&phase, STRESS_ROUNDS + 1);
+        fail_worker(0);
+    }
+    for (;;) {
+        u32 value = load(&phase);
+        wait32(&phase, value);
+    }
+}
+
+static void check_stress(bool fault) {
+    u32 aps = platform_width() - 1;
+    check(aps != 0, "SMP: stress probe requires an AP");
+    u32 waiters = aps >= 4 ? 8 : 4;
+    for (u32 slot = 0; slot < waiters + 2; slot++) {
+        BootThread worker = {.entry = (usize)stress_worker, .arg = slot, .cpu = 1 + slot % aps};
+        check(!boot_call(BOOT_THREAD_START, (usize)&worker, sizeof worker), "SMP: cannot start stress worker");
+    }
+    while (load(&workers) != waiters + 2) cpu_relax();
+    u64 *scratch = vm_reserve(VM_GRANULE);
+    check(scratch != 0, "SMP: stress VM reservation");
+    for (u32 round = 1; round <= STRESS_ROUNDS; round++) {
+        publish(&phase, round);
+        if (!(round % 8)) {
+            check(vm_commit(scratch, VM_GRANULE) && !scratch[0], "SMP: stress VM recommit");
+            scratch[0] = round;
+            vm_decommit(scratch, VM_GRANULE);
+        }
+        await(&done, round * waiters);
+    }
+    vm_release(scratch, VM_GRANULE);
+    while (load(&stress_wakes) < STRESS_ROUNDS) cpu_relax();
+
+    if (fault) {
+        BOOT_PRINT("smpprobe: stress handoffs complete; faulting worker\n");
+        publish(&phase, STRESS_ROUNDS + 1);
+        for (;;) wait32(&phase, STRESS_ROUNDS + 1);
+    }
+    BOOT_PRINT("smpprobe: stress handoffs complete; exiting with live workers\n");
+}
+
 static _Noreturn void hit_guard(void *arg) {
     (void)arg;
     u8 local;
@@ -267,6 +329,11 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         check_preemption();
         return 0;
     }
+    if ((argc == 2 || argc == 3) && text_equal(argv[1], "stress")) {
+        check(argc == 2 || text_equal(argv[2], "fault"), "usage: smpprobe stress [fault]");
+        check_stress(argc == 3);
+        return 0;
+    }
     if (argc == 2 && text_equal(argv[1], "teardown")) {
         u32 cpus = platform_width();
         for (u32 cpu = 1; cpu < cpus; cpu++) {
@@ -278,7 +345,7 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
         BOOT_PRINT("smpprobe: teardown workers running\n");
         return 0;
     }
-    check(argc == 1, "usage: smpprobe [fault|guard|futex|preempt|teardown]");
+    check(argc == 1, "usage: smpprobe [fault|guard|futex|preempt|teardown|stress [fault]]");
     check_reservations();
     check(par_for(ctx, 128, 1, churn, 0), "SMP: concurrent commit failed");
     check(workers == 128, "SMP: lost parallel work");

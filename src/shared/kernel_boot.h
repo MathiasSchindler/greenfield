@@ -146,6 +146,7 @@ typedef struct BootCpuInfo {
     u64 futex_native_wakes[BOOT_MAX_CPUS];
     u64 futex_ap_parks[BOOT_MAX_CPUS];
     u64 ap_local_renewals[BOOT_MAX_CPUS], ap_local_switches[BOOT_MAX_CPUS];
+    u64 ap_local_stops[BOOT_MAX_CPUS];
 } BootCpuInfo;
 #define BOOT_QUERY_SNAPSHOT (64ull << 30)
 #define BOOT_THREAD_ANY ((u32)-1)

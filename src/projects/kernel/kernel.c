@@ -778,6 +778,7 @@ static void cpu_info(BootCpuInfo *out) {
         info.futex_ap_parks[i] = load_relaxed(&cpu->futex_ap_parks);
         info.ap_local_renewals[i] = load_relaxed(&cpu->ap_local_renewals);
         info.ap_local_switches[i] = load_relaxed(&cpu->ap_local_switches);
+        info.ap_local_stops[i] = load_relaxed(&cpu->ap_local_stops);
     }
     u32 shift = 0;
     info.threads_per_core = smt_width(&shift);

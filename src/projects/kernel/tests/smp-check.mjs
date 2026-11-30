@@ -7,6 +7,10 @@ const duration = Number(seconds);
 assert(qemu && Number.isInteger(duration) && duration > 0 && duration <= 600);
 const accel = process.env.KERNEL_SMP_ACCEL ?? "tcg";
 assert(["tcg", "kvm"].includes(accel), "KERNEL_SMP_ACCEL must be tcg or kvm");
+const stressValue = process.env.KERNEL_SMP_STRESS ?? "1";
+assert(/^\d+$/.test(stressValue) && Number(stressValue) <= 64,
+    "KERNEL_SMP_STRESS must be a whole number in 0..64");
+const stress = Number(stressValue);
 const smpArg = original.indexOf("-smp") + 1;
 const requested = /^(\d+),sockets=1,cores=(\d+),threads=(\d+)$/.exec(original[smpArg]);
 assert(smpArg > 0 && requested, "missing QEMU SMP topology");
@@ -17,9 +21,12 @@ if (max > 4 || smt > 1) topologies.push([max, smt]);
 const prompt = "greenfield> ";
 for (const [cpus, threads] of topologies) {
     const teardowns = cpus === 4 ? 16 : cpus > 4 ? 4 : 0;
+    const stressRuns = cpus > 1 ? stress : 0;
     const commands = ["meminfo", "cpuinfo", "smpprobe fault", "smpprobe guard", "smpprobe", "smpprobe futex",
         ...(cpus > 1 ? ["smpprobe preempt"] : []),
-        ...Array(teardowns).fill("smpprobe teardown"), "bench_parallel --quick",
+        ...Array(teardowns).fill("smpprobe teardown"),
+        ...Array.from({ length: stressRuns }, () => ["smpprobe stress", "smpprobe stress fault"]).flat(),
+        "bench_parallel --quick",
         "bench_stream --quick", "cpuinfo", "meminfo", "shutdown"];
     const args = [...original];
     args[smpArg] = `${cpus},sockets=1,cores=${cpus / threads},threads=${threads}`;
@@ -62,23 +69,30 @@ for (const [cpus, threads] of topologies) {
             console.log("PASS: lone-worker quantum renewal and FIFO switches with zero AP BKL acquisitions");
         }
         assert.equal((output.match(/^smpprobe: teardown workers running$/gm) ?? []).length, teardowns);
+        assert.equal((output.match(/^smpprobe: stress handoffs complete; exiting with live workers$/gm) ?? []).length,
+            stressRuns);
+        assert.equal((output.match(/^smpprobe: stress handoffs complete; faulting worker\nexit status 134$/gm) ?? []).length,
+            stressRuns);
         assert.match(output, new RegExp(`# parallel .*requested_workers=${cpus}\\b`));
         assert.match(output, new RegExp(`# stream .*requested_workers=${cpus}\\b`));
         const workers = name => [...output.matchAll(new RegExp(`^${name},\\d+,${cpus},(\\d+),`, "gm"))]
             .map(match => Number(match[1]));
         assert(workers("compute_parallel").some(n => n >= Math.min(cpus, 2)));
         assert(workers("ordered_stream_call").some(n => n >= Math.min(cpus, 2)));
-        assert.equal((output.match(/^exit status /gm) ?? []).length, 2, output);
+        assert.equal((output.match(/^exit status /gm) ?? []).length, 2 + stressRuns, output);
         const free = [...output.matchAll(/^MemFree: (\d+) KiB$/gm)];
         assert.equal(free.length, 2);
         assert.equal(free[0][1], free[1][1], "thread or VM pages leaked");
         assert.match(output, /all allocated pages reclaimed/);
-        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+) futex fast waits: (\d+) wakes: (\d+) native wakes: (\d+) AP parks: (\d+) renewals: (\d+) switches: (\d+)$/gm)];
+        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+) futex fast waits: (\d+) wakes: (\d+) native wakes: (\d+) AP parks: (\d+) renewals: (\d+) switches: (\d+) stops: (\d+)$/gm)];
         assert.equal(bkl.length, 2 * cpus);
-        let nativeWakes = 0n, apWakes = 0n, apParks = 0n;
+        let nativeWakes = 0n, apWakes = 0n, apParks = 0n, apStops = 0n;
         for (let i = 0; i < cpus; i++) {
             const [, beforeCpu, beforeAcquires, beforeSpins, beforeWaits, beforeWakes, beforeNative, beforeParks] = bkl[i];
             const [, afterCpu, afterAcquires, afterSpins, afterWaits, afterWakes, afterNative, afterParks] = bkl[cpus + i];
+            const stops = BigInt(bkl[cpus + i][10]) - BigInt(bkl[i][10]);
+            assert(i ? stops >= BigInt(teardowns) : stops === 0n, `missing local teardown stops on CPU ${i}`);
+            apStops += stops;
             const native = BigInt(afterNative) - BigInt(beforeNative);
             const parks = BigInt(afterParks) - BigInt(beforeParks);
             nativeWakes += native;
@@ -99,6 +113,8 @@ for (const [cpus, threads] of topologies) {
         if (cpus > 2) assert(apWakes > 0n, "no AP woke another native worker without the BKL");
         console.log(`${nativeWakes} futex calls woke native workers without the BKL (${apWakes} on APs)`);
         console.log(`${apParks} AP futex parks bypassed the BKL`);
+        if (cpus > 1) console.log(`${apStops} AP stops bypassed the BKL`);
+        if (stressRuns) console.log(`PASS: ${2 * stressRuns} mixed teardown runs; all guest pages reclaimed`);
         console.log(`PASS: ${cpus} CPUs, thread teardown and fault isolation, VM stress, bench_parallel and bench_stream`);
     } catch (error) {
         throw new Error(output, { cause: error });

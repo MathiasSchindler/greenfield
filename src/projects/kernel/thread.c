@@ -126,13 +126,19 @@ bool thread_ready(u32 cpu) {
 bool thread_pinned(const Cpu *cpu) { return cpu->thread && cpu->thread->pinned; }
 
 static KernelThread *pop_locked(RunQueue *q) {
-    KernelThread *t = q->head;
-    if (!t) return 0;
-    q->head = t->next;
-    if (!q->head) q->tail = 0;
-    t->next = 0;
-    store_release(&t->state, RUNNING_THREAD);
-    return t;
+    while (q->head) {
+        KernelThread *t = q->head;
+        q->head = t->next;
+        if (!q->head) q->tail = 0;
+        t->next = 0;
+        if (load(&t->space->thread_stopping)) {
+            store_release(&t->state, DEAD_THREAD);
+            continue;
+        }
+        store_release(&t->state, RUNNING_THREAD);
+        return t;
+    }
+    return 0;
 }
 
 SysFrame *thread_pick(Cpu *cpu) {
@@ -181,12 +187,24 @@ SysFrame *thread_preempt(Cpu *cpu, SysFrame *frame) {
 
 SysFrame *thread_preempt_ap(Cpu *cpu, SysFrame *frame) {
     KernelThread *old = cpu->thread;
-    if (!cpu->id || !old || thread_has_local_net_waiters(cpu->id) ||
-        load_acquire(&cpu->dispatch.state) == DISPATCH_QUEUED) return 0;
+    if (!cpu->id || !old) return 0;
 
     RunQueue *q = &queues[cpu->id];
     lock(&q->locked);
     if (load(&old->space->thread_stopping)) {
+        /* The teardown CPU may reclaim the slot and VM as soon as it sees DEAD. */
+        leave_space(cpu);
+        cpu->thread = 0;
+        lapic_timer(0);
+        __atomic_store_n(&cpu->ap_local_stops, load_relaxed(&cpu->ap_local_stops) + 1, __ATOMIC_RELAXED);
+        store_release(&old->state, DEAD_THREAD);
+        unlock(&q->locked);
+        lapic_eoi();
+        thread_kick(0);
+        ap_resume(cpu);
+    }
+    if (thread_has_local_net_waiters(cpu->id) ||
+        load_acquire(&cpu->dispatch.state) == DISPATCH_QUEUED) {
         unlock(&q->locked);
         return 0;
     }
@@ -233,7 +251,7 @@ void thread_stop_space(Space *space) {
         if (t->space != space) continue;
         if (load_acquire(&t->state) == RUNNING_THREAD) {
             thread_kick(t->cpu);
-            /* thread_exit changes state under this lock, then sends CPU 0 an IPI.
+            /* The AP publishes its stop and sends CPU 0 an IPI.
                IF is clear until interrupt_wait's STI; HLT pair, so an early IPI stays pending. */
             while (load_acquire(&t->state) == RUNNING_THREAD) interrupt_wait();
         }

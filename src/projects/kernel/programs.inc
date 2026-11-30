@@ -56,7 +56,7 @@ PROGRAM(blockprobe, special, IMAGE_BLOCK, "blockprobe write|verify|readonly|deta
 #ifdef GREENFIELD_SMP_TEST
 PROGRAM(bench_parallel, special, 0, "bench_parallel [--quick]")
 PROGRAM(bench_stream, special, 0, "bench_stream [--quick]")
-PROGRAM(smpprobe, special, 0, "smpprobe [fault|guard|futex|preempt|teardown]")
+PROGRAM(smpprobe, special, 0, "smpprobe [fault|guard|futex|preempt|teardown|stress [fault]]")
 #endif
 #ifndef GREENFIELD_GND
 PROGRAM(queryprobe, special, IMAGE_QUERY_OWNER, "queryprobe (exercise query workers)")

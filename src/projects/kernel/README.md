@@ -1403,9 +1403,10 @@ It also reports cumulative big kernel lock acquisitions and spins (failed
 acquisition attempts) per CPU, plus counts of mismatched futex waits,
 empty-bucket wakes, wake calls that made a native worker runnable, and AP
 parks without the big kernel lock. AP `renewals` count continued execution
-of the same worker; `switches` count local preemptions that selected a
-different worker. Compare counter deltas around the workload; spins are
-not elapsed time and depend on scheduling.
+of the same worker, `switches` count local preemptions that selected a
+different worker, and `stops` count interrupt-driven teardown stops. Compare
+counter deltas around the workload; spins are not elapsed time and depend
+on scheduling.
 The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
 
 Native workers share their process's page tables and have independent
@@ -1429,6 +1430,9 @@ teardown, native preemption uses only that CPU's runqueue lock. With no
 other runnable worker it just renews the quantum; otherwise it switches
 workers in FIFO order. CPU 0 scheduling, those AP slow paths, legacy
 futex wakes, and futexes on mutable mappings still use the coarse lock.
+When the process is stopping, an AP can detach its current worker from
+the VM and acknowledge the stop without taking the BKL. Process-level
+cleanup still takes the BKL.
 
 An application with network access can claim an available modern virtio
 RX/TX pair with `BOOT_NET_QUEUE` from a pinned thread. The queue's MSI-X
@@ -1449,6 +1453,14 @@ run repeatedly exits a process while workers are running on the other
 three CPUs. On a Linux host
 with KVM access, add `KERNEL_SMP_ACCEL=kvm KERNEL_CPUS=16 KERNEL_THREADS=2`
 to include eight single-threaded cores and eight cores with two threads each.
+
+On SMP guests the suite also runs `smpprobe stress` and
+`smpprobe stress fault`. These combine a hot futex, spurious wakes, workers
+competing on the same AP, and TLB shootdowns during decommit/recommit.
+The first exits with live workers; the second faults a worker and expects
+an isolated user exception. The host checks both outcomes and that all pages
+are reclaimed. `KERNEL_SMP_STRESS=24` runs 24 pairs per SMP topology;
+the default is one pair, `0` disables the mixed cases, and `64` is the maximum.
 `KERNEL_MEMORY_ABOVE_16G=1 make
 kernel-memory-check` checks the larger physical limit with 17 GiB of guest
 RAM.
