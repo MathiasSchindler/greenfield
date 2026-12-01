@@ -1,6 +1,7 @@
 #include "../../../userland/commands.h"
 
 static const u8 guest_ip[4] = {10, 0, 2, 15};
+static const u8 guest_ip6[16] = {0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15};
 
 static u32 be16(const u8 *p) {
     return (u32)p[0] << 8 | p[1];
@@ -41,25 +42,39 @@ static u32 checksum(u32 sum) {
 }
 
 typedef struct Peer {
-    u8 mac[6], ip[4];
+    u8 mac[6], ip[16];
     u32 port, seq, expect;
+    bool ipv6;
 } Peer;
 
 static void send_tcp(const u8 *mac, const Peer *peer, u8 flags, const u8 *data, usize len) {
     u8 frame[512];
-    usize n = 54 + len;
-    for (usize i = 0; i < 54; i++) frame[i] = 0;
+    usize header = peer->ipv6 ? 40 : 20, tcp_len = 20 + len, n = 14 + header + tcp_len;
+    for (usize i = 0; i < n - len; i++) frame[i] = 0;
     copy(frame, peer->mac, 6);
     copy(frame + 6, mac, 6);
-    put16(frame + 12, 0x0800);
-    u8 *ip = frame + 14, *tcp = ip + 20;
-    ip[0] = 0x45;
-    put16(ip + 2, (u32)(n - 14));
-    ip[8] = 64;
-    ip[9] = 6;
-    copy(ip + 12, guest_ip, 4);
-    copy(ip + 16, peer->ip, 4);
-    put16(ip + 10, checksum(sum16(0, ip, 20)));
+    u8 *ip = frame + 14, *tcp = ip + header;
+    u32 pseudo;
+    if (peer->ipv6) {
+        put16(frame + 12, 0x86dd);
+        ip[0] = 0x60;
+        put16(ip + 4, (u32)tcp_len);
+        ip[6] = 6;
+        ip[7] = 64;
+        copy(ip + 8, guest_ip6, 16);
+        copy(ip + 24, peer->ip, 16);
+        pseudo = sum16(6 + (u32)tcp_len, ip + 8, 32);
+    } else {
+        put16(frame + 12, 0x0800);
+        ip[0] = 0x45;
+        put16(ip + 2, (u32)(n - 14));
+        ip[8] = 64;
+        ip[9] = 6;
+        copy(ip + 12, guest_ip, 4);
+        copy(ip + 16, peer->ip, 4);
+        put16(ip + 10, checksum(sum16(0, ip, 20)));
+        pseudo = sum16(6 + (u32)tcp_len, ip + 12, 8);
+    }
     put16(tcp, 18443);
     put16(tcp + 2, peer->port);
     put32(tcp + 4, peer->seq);
@@ -68,7 +83,7 @@ static void send_tcp(const u8 *mac, const Peer *peer, u8 flags, const u8 *data, 
     tcp[13] = flags;
     put16(tcp + 14, 1460);
     copy(tcp + 20, data, len);
-    put16(tcp + 16, checksum(sum16(sum16(26u + (u32)len, ip + 12, 8), tcp, 20 + len)));
+    put16(tcp + 16, checksum(sum16(pseudo, tcp, tcp_len)));
     for (usize attempt = 0; attempt < 10000; attempt++) {
         i64 sent = boot_call(BOOT_NET_WRITE, (usize)frame, n);
         if (sent == (i64)n) return;
@@ -251,30 +266,60 @@ static void check_tx_loan(void) {
     BOOT_PRINT("netprobe: remote unmap rejected busy TX loan; pages reusable after reset\n");
 }
 
-static void serve(const BootArgs *args, bool pinned) {
+enum { HTTP_PORT = 18443, SHARED_GATE_PORT = 18444, SHARED_REQUESTS = 128, SHARED_PEERS = 8 };
+static u32 shared_mask, shared_ready, shared_replies, shared_quotes;
+
+static void check_shared_quote(const u8 *icmp, usize len, bool ipv6, const Peer peers[SHARED_PEERS]) {
+    usize header = ipv6 ? 40 : 20, address_len = ipv6 ? 16 : 4;
+    if (len < 8 + header + 8 || icmp[0] != (ipv6 ? 2 : 3) || icmp[1] != (ipv6 ? 0 : 4)) return;
+    const u8 *ip = icmp + 8, *tcp = ip + header;
+    for (usize i = 0; i < SHARED_PEERS; i++) {
+        const Peer *p = &peers[i];
+        if (p->port && p->ipv6 == ipv6 && p->port == be16(tcp + 2) &&
+            p->seq == be32(tcp + 4) && same(ip + (ipv6 ? 24 : 16), p->ip, address_len)) {
+            fetch_add(&shared_quotes, 1);
+            return;
+        }
+    }
+    BOOT_WARN("netprobe: quoted TCP packet reached the wrong worker\n");
+    boot_exit(1);
+}
+
+static void serve(const BootArgs *args, bool pinned, u32 mask) {
     static const char response[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
                                    "Content-Length: 17\r\nConnection: close\r\n\r\n"
                                    "greenfield guest\n";
     u8 mac[6], frame[1514];
-    Peer peer;
-    bool connected = false;
+    Peer peers[SHARED_PEERS];
+    for (usize i = 0; i < SHARED_PEERS; i++) peers[i].port = 0;
+    u32 cpu = mask ? (u32)boot_call(BOOT_CPU_ID, 0, 0) : 0;
     if (boot_call(BOOT_NET_OPEN, (usize)mac, sizeof mac)) {
         BOOT_WARN("netprobe: missing supported virtio NIC\n");
         boot_exit(1);
     }
-    if (pinned && boot_call(BOOT_NET_QUEUE, 0, 0)) {
+    if (pinned && (!mask || cpu == 1) && boot_call(BOOT_NET_QUEUE, 0, 0)) {
         BOOT_WARN("netprobe: cannot pin virtio queue pair\n");
         boot_exit(1);
     }
     if (args && args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"hold", 5))
         hold_endpoint();
-    if (boot_call(BOOT_NET_BIND, BOOT_NET_ENDPOINT(BOOT_NET_TCP, 18443), 2)) {
+    if (mask) {
+        u32 different = mask == (1u << cpu) ? mask | 1u : 1u << cpu;
+        if (boot_call(BOOT_NET_BIND_SHARED, HTTP_PORT, mask & ~(1u << cpu)) != BOOT_INVALID ||
+            boot_call(BOOT_NET_BIND_SHARED, HTTP_PORT, mask) ||
+            boot_call(BOOT_NET_BIND_SHARED, HTTP_PORT, different) != BOOT_NO_SPACE ||
+            boot_call(BOOT_NET_BIND_SHARED, HTTP_PORT, mask) ||
+            boot_call(BOOT_NET_BIND, BOOT_NET_ENDPOINT(BOOT_NET_TCP, HTTP_PORT), 0) != BOOT_NO_SPACE)
+            boot_exit(1);
+        fetch_add(&shared_ready, 1);
+        (void)boot_call(BOOT_WAKE_ONE, (usize)&shared_ready, 0);
+    } else if (boot_call(BOOT_NET_BIND, BOOT_NET_ENDPOINT(BOOT_NET_TCP, HTTP_PORT), 2)) {
         BOOT_WARN("netprobe: cannot bind TCP port\n");
         boot_exit(1);
     }
     if (args && args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"fault", 6))
         __asm__ volatile("ud2");
-    BOOT_PRINT("netprobe: ready\n");
+    if (!mask) BOOT_PRINT("netprobe: ready\n");
     for (;;) {
         i64 n = boot_call(BOOT_NET_READ, (usize)frame, sizeof frame);
         if (n < 0) {
@@ -292,43 +337,66 @@ static void serve(const BootArgs *args, bool pinned) {
             be16(frame + 16) == 0x0800 && frame[18] == 6 && frame[19] == 4 &&
             be16(frame + 20) == 1 && same(frame + 38, guest_ip, 4)) {
             reply_arp(frame, mac);
-            BOOT_PRINT("netprobe: ARP reply sent\n");
+            if (!mask) BOOT_PRINT("netprobe: ARP reply sent\n");
         }
-        if (n < 54 || be16(frame + 12) != 0x0800 || frame[14] != 0x45 ||
-            frame[23] != 6 || !same(frame + 30, guest_ip, 4)) continue;
-        const u8 *ip = frame + 14, *tcp = ip + 20;
-        usize ip_len = be16(ip + 2);
-        if (ip_len < 40 || ip_len > (usize)n - 14 || (be16(ip + 6) & 0x3fffu) ||
-            checksum(sum16(0, ip, 20)) || be16(tcp + 2) != 18443 ||
-            checksum(sum16(sum16((u32)ip_len - 14, ip + 12, 8), tcp, ip_len - 20))) continue;
+        if (n < 34) continue;
+        bool ipv6 = mask && be16(frame + 12) == 0x86dd;
+        usize ip_header = ipv6 ? 40 : 20, address_len = ipv6 ? 16 : 4;
+        if ((usize)n < 14 + ip_header) continue;
+        const u8 *ip = frame + 14, *tcp = ip + ip_header;
+        const u8 *remote = ip + (ipv6 ? 8 : 12);
+        if (ipv6 ? (ip[0] >> 4 != 6 || !same(remote + 16, guest_ip6, 16)) :
+                   (be16(frame + 12) != 0x0800 || ip[0] != 0x45 || !same(remote + 4, guest_ip, 4) ||
+                    (be16(ip + 6) & 0x3fffu) || checksum(sum16(0, ip, 20)))) continue;
+        usize ip_len = ipv6 ? ip_header + be16(ip + 4) : be16(ip + 2);
+        if (ip_len < ip_header || ip_len > (usize)n - 14) continue;
+        usize transport_len = ip_len - ip_header;
+        u8 protocol = ip[ipv6 ? 6 : 9];
+        if (mask && protocol == (ipv6 ? 58 : 1)) check_shared_quote(tcp, transport_len, ipv6, peers);
+        if (protocol != 6 || transport_len < 20 || be16(tcp + 2) != HTTP_PORT ||
+            checksum(sum16(sum16(6 + (u32)transport_len, remote, 2 * address_len), tcp, transport_len))) continue;
         usize header = (usize)(tcp[12] >> 4) * 4;
-        if (header < 20 || header > ip_len - 20) continue;
+        if (header < 20 || header > transport_len) continue;
         const u8 *data = tcp + header;
-        usize len = ip_len - 20 - header;
+        usize len = transport_len - header;
+        u32 port = be16(tcp);
+        if (!port) continue;
+        Peer *peer = 0, *free = 0;
+        for (usize i = 0, limit = mask ? SHARED_PEERS : 1; i < limit; i++) {
+            Peer *p = &peers[i];
+            if (!p->port) { if (!free) free = p; continue; }
+            if (p->port == port && p->ipv6 == ipv6 && same(remote, p->ip, address_len)) { peer = p; break; }
+        }
         if ((tcp[13] & 0x17) == 2) {
-            if (!connected) {
-                u32 lo, hi;
-                __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-                peer.seq = lo ^ hi;
-                peer.expect = be32(tcp + 4) + 1;
-                peer.port = be16(tcp);
-                copy(peer.mac, frame + 6, 6);
-                copy(peer.ip, ip + 12, 4);
-                connected = true;
+            if (!peer && free) {
+                peer = free;
+                peer->seq = (u32)boot_tsc();
+                peer->expect = be32(tcp + 4) + 1;
+                peer->port = port;
+                peer->ipv6 = ipv6;
+                copy(peer->mac, frame + 6, 6);
+                copy(peer->ip, remote, address_len);
             }
-            if (be16(tcp) == peer.port && same(ip + 12, peer.ip, 4) &&
-                be32(tcp + 4) + 1 == peer.expect) send_tcp(mac, &peer, 0x12, 0, 0);
+            if (peer && be32(tcp + 4) + 1 == peer->expect) send_tcp(mac, peer, 0x12, 0, 0);
             continue;
         }
-        if (!connected || be16(tcp) != peer.port || !same(ip + 12, peer.ip, 4) ||
-            (tcp[13] & 0x17) != 0x10 || be32(tcp + 4) != peer.expect ||
-            be32(tcp + 8) != peer.seq + 1 || len < 14 || len > 1024 ||
+        if (!peer || (tcp[13] & 0x17) != 0x10 || be32(tcp + 4) != peer->expect ||
+            be32(tcp + 8) != peer->seq + 1 || len < 14 || len > 1024 ||
             !same(data, (const u8 *)"GET /health ", 12) ||
             data[len - 4] != '\r' || data[len - 3] != '\n' ||
             data[len - 2] != '\r' || data[len - 1] != '\n') continue;
-        peer.seq++;
-        peer.expect += (u32)len;
-        send_tcp(mac, &peer, 0x19, (const u8 *)response, sizeof response - 1);
+        peer->seq++;
+        peer->expect += (u32)len;
+        if (mask) {
+            char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n0\n";
+            reply[sizeof reply - 3] = (char)('0' + cpu);
+            send_tcp(mac, peer, 0x19, (const u8 *)reply, sizeof reply - 1);
+            peer->port = 0;
+            if (fetch_add(&shared_replies, 1) == SHARED_REQUESTS - 1)
+                (void)boot_call(BOOT_WAKE_ONE, (usize)&shared_replies, 0);
+            continue;
+        }
+        send_tcp(mac, peer, 0x19, (const u8 *)response, sizeof response - 1);
         BOOT_PRINT("netprobe: HTTP response sent\n");
         return;
     }
@@ -338,7 +406,7 @@ static _Noreturn void serve_pinned(void *arg) {
     if (boot_call(BOOT_CPU_ID, 0, 0) != (i64)(usize)arg) boot_exit(1);
     i64 before = boot_call(BOOT_NET_STATS, BOOT_NET_LOCAL_WAKES, 0);
     BOOT_PRINT("netprobe: running on pinned CPU\n");
-    serve(0, true);
+    serve(0, true, 0);
     if (arg && (before < 0 || boot_call(BOOT_NET_STATS, BOOT_NET_LOCAL_WAKES, 0) <= before)) {
         BOOT_WARN("netprobe: pinned receive did not wake on its own CPU\n");
         boot_exit(1);
@@ -346,6 +414,50 @@ static _Noreturn void serve_pinned(void *arg) {
     store(&pinned_done, 1);
     (void)boot_call(BOOT_WAKE_ONE, (usize)&pinned_done, 0);
     for (;;) (void)boot_call(BOOT_WAIT32, (usize)&pinned_done, 1);
+}
+
+static _Noreturn void serve_shared(void *arg) {
+    if (boot_call(BOOT_CPU_ID, 0, 0) != (i64)(usize)arg) boot_exit(1);
+    serve(0, true, shared_mask);
+    boot_exit(1);
+}
+
+static void await_count(u32 *count, u32 expected) {
+    u32 seen;
+    while ((seen = load(count)) != expected) (void)boot_call(BOOT_WAIT32, (usize)count, seen);
+}
+
+static void await_shared_gate(void) {
+    u8 mac[6], packet[BOOT_NET_FRAME_MAX];
+    u32 key = BOOT_NET_ENDPOINT(BOOT_NET_UDP, SHARED_GATE_PORT);
+    if (boot_call(BOOT_NET_OPEN, (usize)mac, sizeof mac) || boot_call(BOOT_NET_BIND, key, 1)) boot_exit(1);
+    BOOT_PRINT("netprobe: shared listener incomplete\n");
+    for (;;) {
+        i64 n = boot_call(BOOT_NET_READ, (usize)packet, sizeof packet);
+        if (n < 0) boot_exit(1);
+        if (n >= 43 && packet[23] == 17 && be16(packet + 36) == SHARED_GATE_PORT && packet[42] == 'g') break;
+        if (!n && boot_call(BOOT_NET_IDLE, BOOT_NET_NO_DEADLINE, 0)) boot_exit(1);
+    }
+    if (boot_call(BOOT_NET_BIND, key, 0)) boot_exit(1);
+}
+
+static void check_shared(u32 width) {
+    const u32 cpus[] = {1, 2, 3, 0};
+    if (width != 1 && width != 2 && width != 4) boot_exit(1);
+    for (u32 i = 0; i < width; i++) shared_mask |= 1u << cpus[i];
+    for (u32 i = 0; i < width; i++) {
+        if (i && i + 1 == width) {
+            await_count(&shared_ready, i);
+            await_shared_gate();
+        }
+        BootThread thread = {.entry = (usize)serve_shared, .arg = cpus[i], .cpu = cpus[i]};
+        if (boot_call(BOOT_THREAD_START, (usize)&thread, sizeof thread)) boot_exit(1);
+    }
+    await_count(&shared_ready, width);
+    BOOT_PRINT("netprobe: shared listener ready\n");
+    await_count(&shared_replies, SHARED_REQUESTS);
+    if (load(&shared_quotes) != SHARED_REQUESTS) boot_exit(1);
+    BOOT_PRINT("netprobe: shared replies complete\n");
 }
 
 BOOT_MAIN void _start(const BootArgs *args) {
@@ -360,6 +472,8 @@ BOOT_MAIN void _start(const BootArgs *args) {
         BootThread thread = {.entry = (usize)serve_pinned, .arg = cpu, .cpu = cpu};
         if (boot_call(BOOT_THREAD_START, (usize)&thread, sizeof thread)) boot_exit(1);
         while (!load(&pinned_done)) (void)boot_call(BOOT_WAIT32, (usize)&pinned_done, 0);
-    } else serve(args, false);
+    } else if (args->count == 3 && command_is(args->word[1], "shared") && !args->word[2][1])
+        check_shared((u32)(args->word[2][0] - '0'));
+    else serve(args, false, 0);
     boot_exit(0);
 }

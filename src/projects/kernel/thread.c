@@ -472,7 +472,7 @@ bool thread_allows_call(const Cpu *cpu, u64 op) {
         return true;
     case BOOT_BLOCK_SIZE: case BOOT_BLOCK_READ: case BOOT_BLOCK_SUBMIT: case BOOT_BLOCK_COLLECT:
         return cpu->current->may_block;
-    case BOOT_NET_OPEN: case BOOT_NET_CONFIG: case BOOT_NET_BIND: case BOOT_NET_READ:
+    case BOOT_NET_OPEN: case BOOT_NET_CONFIG: case BOOT_NET_BIND: case BOOT_NET_BIND_SHARED: case BOOT_NET_READ:
     case BOOT_NET_WRITE: case BOOT_NET_BATCH: case BOOT_NET_TX_PENDING: case BOOT_NET_STATS:
     case BOOT_NET_TRAFFIC: case BOOT_NET_IDLE: case BOOT_NET_QUEUE:
         return thread_pinned(cpu) && cpu->current->may_net && (!cpu->id || net_thread_io(op));

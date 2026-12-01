@@ -2,7 +2,7 @@
 #include "kernel_boot.h"
 #include "memory.h"
 #include "platform.h"
-#include "tcp_key.h"
+#include "crypto/siphash.h"
 #include "tcp_options.h"
 #include "net_ipv6.h"
 
@@ -197,7 +197,7 @@ static bool ensure_storage(void) {
     pool = (Payload *)((u8 *)p + TCP_POOL_OFFSET);
     for (usize i = 0; i < CONNECTIONS; i++) storage->free_slots[i] = (u16)(CONNECTIONS - i - 1);
     free_count = CONNECTIONS;
-    ephemeral = (u32)tcp_siphash(keys[1], guest_ip, sizeof guest_ip);
+    ephemeral = (u32)siphash24(keys[1], guest_ip, sizeof guest_ip);
     return true;
 }
 
@@ -213,7 +213,7 @@ static usize tuple(u8 out[36], const Conn *c) {
 static u64 flow_hash(const Conn *c) {
     u8 bytes[36];
     usize size = tuple(bytes, c);
-    return tcp_siphash(keys[0], bytes, size);
+    return siphash24(keys[0], bytes, size);
 }
 
 static bool flow_equal(const Conn *a, const Conn *b) {
@@ -244,7 +244,7 @@ static void flow_remove(Conn *c) {
 static u32 initial_sequence(const Conn *c, u64 now) {
     u8 bytes[36];
     usize size = tuple(bytes, c);
-    return (u32)(now / 4000) + (u32)tcp_siphash(keys[1], bytes, size);
+    return (u32)(now / 4000) + (u32)siphash24(keys[1], bytes, size);
 }
 
 static Conn *allocate_conn(void) {
@@ -726,7 +726,7 @@ static u32 cookie(const Conn *c, u32 isn, u8 state, u64 bucket) {
     put32(bytes + n, isn);
     put32(bytes + n + 4, (u32)bucket);
     bytes[n + 8] = state;
-    return ((u32)tcp_siphash(keys[2], bytes, n + 9) & 0xffffff00u) | state;
+    return ((u32)siphash24(keys[2], bytes, n + 9) & 0xffffff00u) | state;
 }
 
 static bool consume_cookie(Conn *c, u32 seq, u32 ack, u64 now) {

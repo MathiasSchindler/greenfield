@@ -32,7 +32,7 @@ Do **not** take any claim in this file on faith. Code may have changed, an invar
 | C15 | NVMe and initial VirtIO MSI-X queue setup can fall back to another online CPU when the preferred APIC ID cannot be encoded. Explicit queue pinning still requires an exact route, and boot-CPU-only routes are unchanged. Interrupt remapping and high-ID physical validation remain open. |
 | C16 | Four-vCPU OVMF smoke and AMD-Vi checks pass. An initial physical UEFI boot reached the shell and passed the SMAP self-test. A full capture and a second hardware configuration remain open; see the [kernel README](../src/projects/kernel/README.md#physical-uefi-validation) for the capture procedure. |
 | C17 | The kernel README and RTL815x driver distinguish the browser-Wasm/WebUSB transport from the PCIe NIC track. |
-| C18 | Still open. Docs and GND each run a single TCP stack and loop. Same-port flow steering, per-loop TCP state, and ownership of the Docs journal and WebSocket fan-out need to be designed together; the pinned-network fixture checks only the underlying mechanism. |
+| C18 | The kernel can steer same-port TCP flows to a fixed group of pinned workers in one address space. The isolated HTTP fixture uses independent worker state at 1, 2 and 4 workers. Docs and GND still use single TCP instances; per-loop runtime state, application integration and production scaling measurements remain open. |
 | C19 | The native heap spans 124 TiB, the sorted reservation table supports 4,096 ranges, and worker stacks are 8 MiB with an unmapped guard. The worker slot limit is the kernel's supported CPU count (16). The shared scratch reservation is 16 GiB on guest and host. QEMU tests 1,536 simultaneous reservations and sparse cross-PML4 commits. Running the full memory conformance suite unchanged on the guest remains open. |
 | C20 | The guest build exceptions are documented in [memory.md](./memory.md), and baseline/CET work is tracked in Milestone 5. No hardening flag was enabled by this documentation change. |
 | C21 | A same-address renewal installed before the old expiry now preserves established IPv4 TCP connections. The host fixture also verifies genuine expiry and listener recovery. Renewal is still manual; automatic T1/T2 scheduling remains open. |
@@ -310,19 +310,21 @@ servers (C18) are still open. See the table for other remaining gates.
 
 ### C18. Docs and GND do not use the per-core "loop per thread" server pattern
 
+- **Kernel progress:** `BOOT_NET_BIND_SHARED` takes a TCP port and an online CPU mask. One pinned worker per CPU joins from the same process, and the port starts receiving only when the full set has joined. Keyed software steering keeps each IPv4/IPv6 flow and its quoted ICMP errors on the same worker. The membership is fixed until process teardown; this is not hardware RSS or dynamic load balancing.
+- **Fixture:** `make kernel-net-flow-check` serves 128 IPv4/IPv6 HTTP requests per width on one port from independent pinned workers. It checks inactive-group behavior, stable SYN retransmits, matching ICMP quotations, exclusive rebind after teardown, and page reclamation. It uses a minimal test server, not the production TCP runtime. More workers did not improve this small fixed-batch test.
 - **Baseline:** GND's 8,192-search full-snapshot check yielded identical checksums on 1, 2 and 4 TCG vCPUs, taking 8.81, 9.38 and 4.88 s respectively in one run. This excludes HTTP and block reads. The direct-Ethernet Docs run in C8 confirmed that booting more vCPUs did not move any of that workload's kernel calls off CPU 0. Neither server has per-core TCP loops yet.
 - **Where to look:**
   - [threading.md](./threading.md#io-patterns) ("Loop per thread")
-  - [src/shared/kernel_boot.h](../src/shared/kernel_boot.h) (`BOOT_NET_QUEUE`)
-  - [netprobe.c](../src/projects/kernel/tests/netprobe.c) (the only caller found)
+  - [src/shared/kernel_boot.h](../src/shared/kernel_boot.h) (`BOOT_NET_QUEUE`, `BOOT_NET_BIND_SHARED`)
+  - [netprobe.c](../src/projects/kernel/tests/netprobe.c) (pinned and shared-listener fixtures)
   - [docs_start.c](../src/system/greenfield/docs_start.c), [gnd_start.c](../src/projects/kernel/gnd_start.c), [tcp_greenfield.c](../src/system/greenfield/tcp_greenfield.c) (single static TCP state, one `tcp_pump` loop)
   - [todo.md](./todo.md) Milestone 2 ("Support shared-nothing per-core I/O pinning", marked done)
 - **Claimed issue:**
   - The kernel can steer a modern virtio-net queue pair to a pinned thread, but in a 2026-11-29 review the only `BOOT_NET_QUEUE` call outside the kernel was in the `netprobe` test fixture. Docs and GND still run one TCP stack and one event loop on the boot CPU. The server pattern prescribed by threading.md (k event loops, each owning its `Io`, connection pool and request arenas, sharing nothing) is therefore not exercised by any real workload, so Milestone 2's "done" covers the mechanism only.
   - The TCP stack keeps its connection table, flow table and timers in file-scope statics, which suggests it cannot be instantiated once per loop without refactoring.
 - **Verify independently first:**
-  - Search the whole tree for callers of `BOOT_NET_QUEUE` and for any multi-loop server startup path.
-  - Check how much of `tcp_greenfield.c` state is global and whether flow-to-queue steering (RSS hash or a software equivalent on QEMU) exists for inbound connections.
+  - Move the process-global TCP state to a per-loop instance and give each GND loop its own `Io`, request arenas and connection pool. Avoid exposing per-loop sockets until all workers have joined the kernel group.
+  - Verify neighbor discovery, retransmission, link/lease recovery and ephemeral port ownership with multiple live TCP instances. Design the Docs journal and WebSocket fan-out ownership before enabling Docs.
 - **Target fix & done when:**
   - TCP state is an object owned by one loop, and Docs and GND can start k loops pinned to k CPUs, each with its own queue pair, without shared mutable state on the request path.
   - A multi-vCPU benchmark shows mixed HTTP throughput scaling up from one to two and four loops (this depends on C8/C9 removing the boot-CPU bottlenecks).

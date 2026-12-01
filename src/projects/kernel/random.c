@@ -86,16 +86,28 @@ void random_init(u8 *firmware, bool firmware_ok) {
     if (firmware) wipe(firmware, sizeof key);
 }
 
+static void random_block(u32 block[16]) {
+    while (__atomic_test_and_set(&locked, __ATOMIC_ACQUIRE)) cpu_relax();
+    /* Reserve half of each block for rekeying; no output uses the new key bytes. */
+    chacha20(block, key);
+    for (u32 i = 0; i < 8; i++) key[i] = block[i];
+    __atomic_clear(&locked, __ATOMIC_RELEASE);
+}
+
+void random_key(u8 dst[16]) {
+    u32 block[16];
+    random_block(block);
+    const u8 *bytes = (const u8 *)(block + 8);
+    for (usize i = 0; i < 16; i++) dst[i] = bytes[i];
+    wipe(block, sizeof block);
+}
+
 i64 random_user(const VmSpace *vm, usize dst, usize len) {
     if (len > BOOT_RANDOM_MAX || !user_range(vm, dst, len, true)) return BOOT_INVALID;
     while (len) {
         u32 block[16];
         usize n = min_size(len, sizeof key);
-        while (__atomic_test_and_set(&locked, __ATOMIC_ACQUIRE)) cpu_relax();
-        /* Reserve half of each block for rekeying; no output uses the new key bytes. */
-        chacha20(block, key);
-        for (u32 i = 0; i < 8; i++) key[i] = block[i];
-        __atomic_clear(&locked, __ATOMIC_RELEASE);
+        random_block(block);
         bool ok = copy_to_user(vm, dst, block + 8, n);
         wipe(block, sizeof block);
         if (!ok) return BOOT_INVALID;

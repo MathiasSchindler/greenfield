@@ -78,6 +78,7 @@ bool copy_from_user(const VmSpace *s, void *dst, usize src, usize len);
 bool copy_to_user(const VmSpace *s, usize dst, const void *src, usize len);
 void user_copy_check(void);
 void random_init(u8 *firmware, bool firmware_ok);
+void random_key(u8 dst[16]);
 i64 random_user(const VmSpace *s, usize dst, usize len);
 usize user_physical(const VmSpace *s, usize addr);
 i64 vm_reserve_range(VmSpace *s, usize size);

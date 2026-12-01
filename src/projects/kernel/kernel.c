@@ -1392,6 +1392,7 @@ static SysFrame *call_locked(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
     case BOOT_NET_CONFIG:
     case BOOT_NET_SET_CONFIG:
     case BOOT_NET_BIND:
+    case BOOT_NET_BIND_SHARED:
     case BOOT_NET_QUEUE:
     case BOOT_NET_READ:
     case BOOT_NET_WRITE:

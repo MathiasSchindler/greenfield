@@ -64,6 +64,7 @@
 #define BOOT_BLOCK_SUBMIT 59
 #define BOOT_BLOCK_COLLECT 60
 #define BOOT_BLOCK_CLAIM 61
+#define BOOT_NET_BIND_SHARED 62
 
 #ifndef __ASSEMBLER__
 #include "base.h"

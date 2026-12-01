@@ -284,7 +284,7 @@ endif
 TIMING_FLAGS := $(if $(filter 1,$(BOOT_TIMING)),-DBOOT_TIMING)
 ELF := $(BUILD)/kernel.elf
 IMAGE := $(BUILD)/kernel.bin
-OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o random.o process.o scheduler.o thread.o query.o elf.o ramfs.o pci.o pci_caps.o pci_irq.o virtio_pci.o virtio_net.o rtl8168.o images.o)
+OBJECTS := $(addprefix $(BUILD)/,entry.o kernel.o net.o vm.o random.o siphash.o process.o scheduler.o thread.o query.o elf.o ramfs.o pci.o pci_caps.o pci_irq.o virtio_pci.o virtio_net.o rtl8168.o images.o)
 ifeq ($(KERNEL_BOOT),uefi)
 ELF := $(BUILD)/kernel-uefi.elf
 IMAGE := $(BUILD)/esp/EFI/BOOT/BOOTX64.EFI
@@ -378,7 +378,7 @@ DOCS_COMMON := base memory \
 	crypto/aes crypto/aes_gcm crypto/crypto_util crypto/curve25519 crypto/hkdf_sha256 \
 	crypto/hmac_sha2 crypto/rsa crypto/sha256 crypto/sha512 \
 	tls/tls13 tls/tls13_record tls/tls13_transcript tls/tls13_server
-GUEST_TRANSPORT := $(addprefix $(BUILD)/guest/runtime/,os_greenfield.o net_greenfield.o net_ipv6.o tcp_greenfield.o tcp_key.o tcp_options.o)
+GUEST_TRANSPORT := $(addprefix $(BUILD)/guest/runtime/,os_greenfield.o net_greenfield.o net_ipv6.o tcp_greenfield.o tcp_options.o) $(BUILD)/guest/crypto/siphash.o
 GUEST_IO := $(BUILD)/guest/runtime/io_greenfield.o
 SMP_RUNTIME := $(addprefix $(BUILD)/guest/,base.o memory.o arch.o threading.o runtime/os_greenfield.o)
 DOCS_OBJECTS := $(addprefix $(BUILD)/guest/,$(addsuffix .o,$(DOCS_COMMON) arch server websocket doc)) \
@@ -534,9 +534,12 @@ kernel-memory-check: $(IMAGE)
 kernel-net-check: $(IMAGE)
 	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/net-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
-.PHONY: kernel-net-ap-check
+.PHONY: kernel-net-ap-check kernel-net-flow-check
 kernel-net-ap-check: $(IMAGE)
 	node tests/net-ap-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+
+kernel-net-flow-check: $(IMAGE)
+	node tests/net-flow-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
 kernel-network-check: $(IMAGE)
 	node tests/network-tools-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
@@ -550,7 +553,7 @@ kernel-churn-check: $(IMAGE)
 kernel-docs-check: $(IMAGE)
 	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/docs-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
-kernel-net-check kernel-net-ap-check kernel-network-check kernel-docs-check kernel-memory-check kernel-churn-check:
+kernel-net-check kernel-net-ap-check kernel-net-flow-check kernel-network-check kernel-docs-check kernel-memory-check kernel-churn-check:
 	@printf '%s\n' 'This check requires KERNEL_BOOT=multiboot.' >&2; exit 2
 endif
 
@@ -586,7 +589,7 @@ $(BUILD)/virtio_blk.o: drivers/virtio_blk.c drivers/block.h drivers/virtio_pci.h
 $(BUILD)/nvme.o: drivers/nvme.c drivers/block.h dma.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl8168.h port.h Makefile | $(BUILD)
+$(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl8168.h $(SHARED)/crypto/siphash.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/net.o: $(if $(filter 1,$(KERNEL_EMU_RTL8153_NET)),drivers/rtl815x.h drivers/xhci.h $(SHARED)/emu_xhci.h)
@@ -595,6 +598,9 @@ $(BUILD)/vm.o: vm.c pci.h $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h)
 
 $(BUILD)/random.o: random.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/siphash.o: $(SHARED)/crypto/siphash.c $(SHARED)/crypto/siphash.h $(SHARED)/base.h Makefile | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/process.o: process.c $(KERNEL_PRIVATE_HEADERS) drivers/block.h boot_image.h ramfs.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
@@ -824,8 +830,8 @@ $(addprefix $(BUILD)/,$(addsuffix .user.elf,$(SMP_PROGRAMS))): $(BUILD)/%.user.e
 	$(LD) --fatal-warnings --no-undefined --gc-sections -z max-page-size=4096 -T user.ld $(filter %.o,$^) -o $@
 
 .PHONY: kernel-tcp-host-check kernel-tcp-fuzz kernel-tcp-ipv6-check
-TCP_HOST_SOURCES := tests/tcp-host-check.c $(GUEST)/tcp_key.c $(GUEST)/tcp_options.c $(GUEST)/net_ipv6.c
-TCP_HOST_HEADERS := $(wildcard $(GUEST)/tcp_*.h) $(GUEST)/net_ipv6.h $(GUEST)/tcp_greenfield.c $(BOOT_HEADER) $(SHARED)/base.h
+TCP_HOST_SOURCES := tests/tcp-host-check.c $(SHARED)/crypto/siphash.c $(GUEST)/tcp_options.c $(GUEST)/net_ipv6.c
+TCP_HOST_HEADERS := $(wildcard $(GUEST)/tcp_*.h) $(GUEST)/net_ipv6.h $(GUEST)/tcp_greenfield.c $(BOOT_HEADER) $(SHARED)/base.h $(SHARED)/crypto/siphash.h
 $(BUILD)/tcp-host-check: $(TCP_HOST_SOURCES) $(TCP_HOST_HEADERS) Makefile | $(BUILD)
 	$(CC) -std=c11 -O1 -g $(TCP_POOL_FLAGS) -fsanitize=address,undefined -I$(SHARED) -I$(GUEST) $(TCP_HOST_SOURCES) -o $@
 $(BUILD)/tcp-fuzz: $(TCP_HOST_SOURCES) $(TCP_HOST_HEADERS) Makefile | $(BUILD)

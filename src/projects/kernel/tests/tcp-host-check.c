@@ -161,9 +161,9 @@ static void check_key(void) {
         if (i < sizeof key) key[i] = i;
         message[i] = i;
     }
-    assert(tcp_siphash(key, message, 0) == 0x726fdb47dd0e0e31ull);
-    assert(tcp_siphash(key, message, 15) == 0xa129ca6149be45e5ull);
-    assert(tcp_siphash(key, message, 63) == 0x958a324ceb064572ull);
+    assert(siphash24(key, message, 0) == 0x726fdb47dd0e0e31ull);
+    assert(siphash24(key, message, 15) == 0xa129ca6149be45e5ull);
+    assert(siphash24(key, message, 63) == 0x958a324ceb064572ull);
 }
 
 static void check_admission(void) {

@@ -3,6 +3,7 @@
 #include "process.h"
 #include "vm.h"
 #include "elf.h"
+#include "crypto/siphash.h"
 #include "drivers/virtio_net.h"
 #include "drivers/rtl8168.h"
 #ifdef EMU_RTL8153_NET
@@ -14,7 +15,8 @@
 #include "thread.h"
 #include "kernel_boot.h"
 
-enum { NET_ENDPOINTS = 12, ENDPOINT_PAGES = 4, ENDPOINT_DEPTH = NET_RX_BUDGET,
+enum { NET_ENDPOINTS = 12 + BOOT_MAX_CPUS, NET_SHARED_LISTENERS = 4,
+       ENDPOINT_PAGES = 4, ENDPOINT_DEPTH = NET_RX_BUDGET,
        NET_TRAFFIC_PREFIX = 14 + 8 + 60 + 4 };
 typedef struct NetFrameHeader {
     u32 len, tail_len;
@@ -45,6 +47,16 @@ static struct {
     u32 cpu;
     bool listener;
 } endpoints[NET_ENDPOINTS];
+static usize endpoint_limit;
+typedef struct SharedListener {
+    Space *owner;
+    u32 port, mask, joined;
+    u8 endpoint[BOOT_MAX_CPUS];
+    const struct KernelThread *worker[BOOT_MAX_CPUS];
+} SharedListener;
+static SharedListener shared_listeners[NET_SHARED_LISTENERS];
+static usize shared_count;
+static u8 flow_key[16];
 static u64 endpoint_drops;
 static BootNetTraffic traffic;
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
@@ -178,17 +190,31 @@ static void release_endpoint(usize i) {
     }
     endpoints[i].owner = 0;
     endpoints[i].head = endpoints[i].count = 0;
+    while (endpoint_limit && !endpoints[endpoint_limit - 1].owner) endpoint_limit--;
 }
 
 static void release_endpoints(Space *space) {
-    for (usize i = 0; i < NET_ENDPOINTS; i++)
+    for (usize i = 0; i < endpoint_limit; i++)
         if (endpoints[i].owner == space) release_endpoint(i);
+    for (usize i = 0; i < NET_SHARED_LISTENERS; i++) {
+        if (shared_listeners[i].owner != space) continue;
+        shared_listeners[i].owner = 0;
+        shared_count--;
+    }
 }
 
 static u32 endpoint_cpu(void) {
     const Cpu *cpu = current_cpu();
     return thread_pinned(cpu) ? cpu->id : BOOT_THREAD_ANY;
 }
+
+static SharedListener *shared_listener(u32 port) {
+    if (shared_count) for (usize i = 0; i < NET_SHARED_LISTENERS; i++)
+        if (shared_listeners[i].owner && shared_listeners[i].port == port) return &shared_listeners[i];
+    return 0;
+}
+
+static i64 allocate_endpoint(Space *space, u32 key, u32 cpu, bool listener);
 
 static i64 net_bind(Space *space, u32 key, usize operation) {
     u32 protocol = key >> 16, id = key & 65535;
@@ -198,26 +224,67 @@ static i64 net_bind(Space *space, u32 key, usize operation) {
          protocol != BOOT_NET_TCP && protocol != BOOT_NET_UDP && protocol != 58) ||
         (operation == 2 && protocol != BOOT_NET_TCP) || operation > 2)
         return BOOT_INVALID;
-    usize slot = NET_ENDPOINTS;
-    for (usize i = 0; i < NET_ENDPOINTS; i++) {
-        if (!endpoints[i].owner) {
-            if (slot == NET_ENDPOINTS) slot = i;
-        } else if (endpoints[i].key == key) {
-            if (endpoints[i].owner != space || endpoints[i].cpu != endpoint_cpu()) return BOOT_NO_SPACE;
-            if (!operation) release_endpoint(i);
-            return 0;
-        }
+    if (protocol == BOOT_NET_TCP && shared_listener(id)) return BOOT_NO_SPACE;
+    u32 cpu = endpoint_cpu();
+    for (usize i = 0; i < endpoint_limit; i++) {
+        if (!endpoints[i].owner || endpoints[i].key != key) continue;
+        if (endpoints[i].owner != space || endpoints[i].cpu != cpu) return BOOT_NO_SPACE;
+        if (!operation) release_endpoint(i);
+        return 0;
     }
     if (!operation) return BOOT_NOT_FOUND;
+    i64 slot = allocate_endpoint(space, key, cpu, operation == 2);
+    return slot < 0 ? slot : 0;
+}
+
+static i64 allocate_endpoint(Space *space, u32 key, u32 cpu, bool listener) {
+    usize slot = 0;
+    while (slot < endpoint_limit && endpoints[slot].owner) slot++;
     if (slot == NET_ENDPOINTS) return BOOT_NO_SPACE;
     for (usize i = 0; i < ENDPOINT_PAGES; i++) {
         endpoints[slot].pages[i] = (QueuedFrame *)page_try_alloc();
         if (!endpoints[slot].pages[i]) { release_endpoint(slot); return BOOT_NO_MEMORY; }
     }
     endpoints[slot].owner = space;
-    endpoints[slot].cpu = endpoint_cpu();
-    endpoints[slot].listener = operation == 2;
+    endpoints[slot].cpu = cpu;
+    endpoints[slot].listener = listener;
     endpoints[slot].key = key;
+    if (slot == endpoint_limit) endpoint_limit++;
+    return (i64)slot;
+}
+
+static i64 net_bind_shared(Space *space, usize port, usize mask) {
+    const Cpu *cpu = current_cpu();
+    if (!port || port > 65535 || !thread_pinned(cpu) ||
+        mask >= (1u << irq_cpu_count()) || !(mask & (1u << cpu->id))) return BOOT_INVALID;
+    u32 key = BOOT_NET_ENDPOINT(BOOT_NET_TCP, port), bit = 1u << cpu->id;
+    SharedListener *group = shared_listener((u32)port);
+    bool fresh = !group;
+    if (group) {
+        if (group->owner != space || group->mask != mask) return BOOT_NO_SPACE;
+        if (group->joined & bit) return group->worker[cpu->id] == cpu->thread ? 0 : BOOT_NO_SPACE;
+    } else {
+        for (usize i = 0; i < endpoint_limit; i++)
+            if (endpoints[i].owner && endpoints[i].key == key) return BOOT_NO_SPACE;
+        for (usize i = 0; i < NET_SHARED_LISTENERS; i++)
+            if (!shared_listeners[i].owner) { group = &shared_listeners[i]; break; }
+        if (!group) return BOOT_NO_SPACE;
+    }
+    i64 slot = allocate_endpoint(space, key, cpu->id, false);
+    if (slot < 0) return slot;
+    if (fresh) {
+        if (!shared_count) random_key(flow_key);
+        group->owner = space;
+        group->port = (u32)port;
+        group->mask = (u32)mask;
+        group->joined = 0;
+        shared_count++;
+    }
+    group->endpoint[cpu->id] = (u8)slot;
+    group->worker[cpu->id] = cpu->thread;
+    group->joined |= bit;
+    if (group->joined == group->mask)
+        endpoints[group->endpoint[__builtin_ctz(group->mask)]].listener = true;
     return 0;
 }
 
@@ -231,7 +298,36 @@ static bool net_ip_shape(const u8 *ip, usize len, usize *header) {
     return *header >= 20 && *header <= len;
 }
 
-static u32 net_packet_key(const u8 *p, usize len) {
+typedef struct TcpFlow {
+    const u8 *ip, *ports;
+    bool ipv6, quoted;
+} TcpFlow;
+
+static u32 tcp_packet_key(TcpFlow *flow, const u8 *ip, const u8 *ports, bool ipv6, bool quoted) {
+    if (flow) *flow = (TcpFlow){ip, ports, ipv6, quoted};
+    return BOOT_NET_ENDPOINT(BOOT_NET_TCP, net_be16(ports + (quoted ? 0 : 2)));
+}
+
+static usize flow_endpoint(const SharedListener *group, const TcpFlow *f) {
+    if (group->joined != group->mask || !f->ip) return NET_ENDPOINTS;
+    u32 cpus = group->mask;
+    if (cpus & (cpus - 1)) {
+        usize len = f->ipv6 ? 16 : 4;
+        const u8 *addresses = f->ip + (f->ipv6 ? 8 : 12);
+        u8 tuple[36];
+        /* A quoted outbound segment has its endpoints reversed relative to incoming TCP. */
+        for (usize i = 0; i < len; i++) {
+            tuple[i] = addresses[i + (f->quoted ? len : 0)];
+            tuple[len + i] = addresses[i + (f->quoted ? 0 : len)];
+        }
+        for (usize i = 0; i < 4; i++) tuple[2 * len + i] = f->ports[i ^ (f->quoted ? 2 : 0)];
+        u64 rank = siphash24(flow_key, tuple, 2 * len + 4) % (u32)__builtin_popcount(cpus);
+        while (rank) { cpus &= cpus - 1; rank--; }
+    }
+    return group->endpoint[__builtin_ctz(cpus)];
+}
+
+static u32 net_packet_key(const u8 *p, usize len, TcpFlow *flow) {
     u32 type = net_be16(p + 12);
     if (type == BOOT_NET_ARP)
         return len >= 42 ? BOOT_NET_ENDPOINT(BOOT_NET_ARP, 0) : 0;
@@ -239,10 +335,10 @@ static u32 net_packet_key(const u8 *p, usize len) {
         usize payload = net_be16(p + 18);
         if (payload > len - 54) return 0;
         if (p[20] == BOOT_NET_TCP && payload >= 20)
-            return BOOT_NET_ENDPOINT(BOOT_NET_TCP, net_be16(p + 56));
+            return tcp_packet_key(flow, p + 14, p + 54, true, false);
         if (p[20] == 58 && payload >= 4) {
             if (p[54] == 2 && payload >= 56 && p[68] == BOOT_NET_TCP)
-                return BOOT_NET_ENDPOINT(BOOT_NET_TCP, net_be16(p + 102));
+                return tcp_packet_key(flow, p + 62, p + 102, true, true);
             if (p[54] >= 134 && p[54] <= 136) return BOOT_NET_ENDPOINT(58, 0);
         }
         return 0;
@@ -255,7 +351,8 @@ static u32 net_packet_key(const u8 *p, usize len) {
     if (total > len - 14 || total < header + 8) return 0;
     const u8 *l4 = ip + header;
     u32 protocol = ip[9];
-    if (protocol == BOOT_NET_TCP || protocol == BOOT_NET_UDP)
+    if (protocol == BOOT_NET_TCP) return tcp_packet_key(flow, ip, l4, false, false);
+    if (protocol == BOOT_NET_UDP)
         return BOOT_NET_ENDPOINT(protocol, net_be16(l4 + 2));
     if (protocol != BOOT_NET_ICMP) return 0;
     if (l4[0] == 8) return NET_ECHO_REQUEST;
@@ -266,7 +363,8 @@ static u32 net_packet_key(const u8 *p, usize len) {
     if (!net_ip_shape(ip, quoted, &header) || quoted - header < 8) return 0;
     l4 = ip + header;
     protocol = ip[9];
-    if (protocol == BOOT_NET_TCP || protocol == BOOT_NET_UDP)
+    if (protocol == BOOT_NET_TCP) return tcp_packet_key(flow, ip, l4, false, true);
+    if (protocol == BOOT_NET_UDP)
         return BOOT_NET_ENDPOINT(protocol, net_be16(l4));
     if (protocol == BOOT_NET_ICMP && l4[0] == 8)
         return BOOT_NET_ENDPOINT(protocol, net_be16(l4 + 4));
@@ -330,7 +428,7 @@ static void traffic_record(BootTrafficCount *counts, const u8 *head, usize len,
 }
 
 bool net_owner_ready(const Space *space, u32 cpu) {
-    for (usize i = 0; i < NET_ENDPOINTS; i++)
+    for (usize i = 0; i < endpoint_limit; i++)
         if (endpoints[i].owner == space && endpoints[i].cpu == cpu && endpoints[i].count) return true;
     return false;
 }
@@ -341,7 +439,7 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
 #ifndef GREENFIELD_DOCS_BENCH_TRACE
     (void)timing;
 #endif
-    if (out) for (usize i = 0; i < NET_ENDPOINTS; i++) {
+    if (out) for (usize i = 0; i < endpoint_limit; i++) {
         if (endpoints[i].owner != space || endpoints[i].cpu != receiver || !endpoints[i].count) continue;
         QueuedFrame *frame = net_queue_slot(i, endpoints[i].head++);
         endpoints[i].count--;
@@ -377,11 +475,14 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
         u64 observed = clock_ns();
 #endif
         traffic_record(traffic.rx, p, (usize)n, 0, 0);
-        u32 key = net_packet_key(p, (usize)n);
+        TcpFlow flow = {0};
+        u32 key = net_packet_key(p, (usize)n, shared_count ? &flow : 0);
+        const SharedListener *group = (key >> 16) == BOOT_NET_TCP ? shared_listener(key & 65535) : 0;
+        usize selected = group ? flow_endpoint(group, &flow) : NET_ENDPOINTS;
         bool arp_request = key == BOOT_NET_ENDPOINT(BOOT_NET_ARP, 0) && net_be16(p + 20) == 1;
         bool echo_request = key == NET_ECHO_REQUEST || key == BOOT_NET_ENDPOINT(58, 0);
         usize control = NET_ENDPOINTS;
-        if (arp_request || echo_request) for (usize i = 0; i < NET_ENDPOINTS; i++) {
+        if (arp_request || echo_request) for (usize i = 0; i < endpoint_limit; i++) {
             Space *owner = endpoints[i].owner;
             if (!owner || !net_link_current(owner)) continue;
             if (key == BOOT_NET_ENDPOINT(58, 0) && endpoints[i].key == key) { control = i; break; }
@@ -389,14 +490,15 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
             if (endpoints[i].listener) { control = i; break; }
         }
         bool direct = false, delivered = false, released = false, copy_failed = false;
-        for (usize i = 0; key && i < NET_ENDPOINTS; i++) {
+        for (usize i = group ? selected : 0, end = group ? min_size(selected + 1, endpoint_limit) : endpoint_limit;
+             key && i < end; i++) {
             Space *owner = endpoints[i].owner;
             if (!owner || !net_link_current(owner)) continue;
             if (endpoints[i].key != key && i != control) continue;
             if (i == control && !endpoints[i].listener && arp_request) {
                 /* An active ARP lookup or address probe handles these requests. */
                 bool bound = false;
-                for (usize j = 0; j < NET_ENDPOINTS; j++)
+                for (usize j = 0; j < endpoint_limit; j++)
                     if (endpoints[j].owner && net_link_current(endpoints[j].owner) &&
                         endpoints[j].key == key) { bound = true; break; }
                 if (bound && endpoints[i].key != key) continue;
@@ -596,6 +698,10 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (!current->net_opened || arg > (u32)-1) break;
         if (len && !net_link_current(current)) return BOOT_NET_LINK_CHANGED;
         return net_bind(current, (u32)arg, len);
+    case BOOT_NET_BIND_SHARED:
+        if (!current->net_opened) break;
+        if (!net_link_current(current)) return BOOT_NET_LINK_CHANGED;
+        return net_bind_shared(current, arg, len);
     case BOOT_NET_QUEUE:
         if (len || !current->net_opened || !thread_pinned(current_cpu())) break;
         return nic->pin ? nic->pin(current, current_cpu()->id, arg) : BOOT_UNSUPPORTED;

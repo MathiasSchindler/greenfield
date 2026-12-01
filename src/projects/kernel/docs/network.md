@@ -379,6 +379,7 @@ make -C src/projects/kernel kernel-rtl8168-check
 # Kernel virtio-net + TCP/IP + Docs + churn tests in QEMU
 make -C src/projects/kernel kernel-net-check
 make -C src/projects/kernel kernel-net-ap-check
+make -C src/projects/kernel kernel-net-flow-check
 make -C src/projects/kernel kernel-network-check
 make -C src/projects/kernel kernel-docs-check
 make -C src/projects/kernel kernel-churn-check
@@ -401,6 +402,17 @@ make OS=linux ARCH=x86_64 docs-tls-check
   repolls beyond the receive budget, all 72 replies, and no leaked pages
   when the guest shuts down. Its p99 is fixture round-trip time, not
   HTTP latency or a hardware line-rate measurement.
+- **Same-port HTTP flow affinity:** `make kernel-net-flow-check` holds the
+  QEMU topology at four vCPUs and varies the listener group over one, two
+  and four workers. Each width handles 128 requests in batches of four.
+  The fixture includes IPv4 and IPv6, a repeated SYN on each flow, and an
+  ICMP error quoting the outgoing segment. The fixture's p99 measures
+  GET-to-response, not connect time. The reported rate includes fixture
+  pacing and is not server capacity. The production TCP runtime is not
+  used by this test. Across three serial TCG runs, median p99 was
+  0.44, 0.75 and 0.85 ms at one, two and four workers, respectively.
+  All runs served every request and used every configured worker. This
+  small workload did not benefit from more workers.
 - **Kernel virtio-net regression comparison** (baseline vs. candidate image):
   ```sh
   node src/projects/kernel/tests/docs-network-bench.mjs \

@@ -1,4 +1,4 @@
-#include "tcp_key.h"
+#include "siphash.h"
 
 static u64 rotate(u64 v, u32 n) { return v << n | v >> (64 - n); }
 
@@ -15,7 +15,7 @@ static u64 get_le64(const u8 *p) {
     v2 += v1; v1 = rotate(v1, 17) ^ v2; v2 = rotate(v2, 32);                 \
 } while (0)
 
-u64 tcp_siphash(const u8 key[16], const u8 *bytes, usize len) {
+u64 siphash24(const u8 key[16], const u8 *bytes, usize len) {
     u64 k0 = get_le64(key), k1 = get_le64(key + 8);
     u64 v0 = 0x736f6d6570736575ull ^ k0, v1 = 0x646f72616e646f6dull ^ k1;
     u64 v2 = 0x6c7967656e657261ull ^ k0, v3 = 0x7465646279746573ull ^ k1;

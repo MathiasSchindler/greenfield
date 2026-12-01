@@ -1481,9 +1481,19 @@ descriptors pending, it rearms interrupts and schedules another bounded
 poll immediately instead of waiting for the 50 ms link/config fallback.
 `make kernel-net-ap-check` exercises three pinned endpoints on a single
 VirtIO RX queue over an isolated Ethernet stream. It reports reply
-latency, direct handoffs, and immediate repolls. This is not hardware RSS
-or same-port TCP steering; Docs, GND and the shell still handle network
-traffic on CPU 0.
+latency, direct handoffs, and immediate repolls.
+
+`BOOT_NET_BIND_SHARED` lets a pinned thread join a TCP listener at a port
+with a fixed CPU mask. All workers must be in the same process, at most
+one per CPU, and use the same mask. The port is reserved on the first join
+but TCP ingress starts only when the full group has joined. The kernel
+hashes the IPv4 or IPv6 flow tuple, including the original tuple from
+quoted ICMP errors, to route each packet to exactly one worker. A worker
+can rejoin idempotently; removing or resizing the group requires process
+teardown. This is software steering under the BKL, not hardware RSS.
+`make kernel-net-flow-check` tests one, two and four HTTP fixture workers
+on the same port. Docs, GND and the shell still handle network traffic
+on CPU 0.
 
 `make kernel-smp-check KERNEL_TIMEOUT=60` runs the guest `bench_parallel`
 and `bench_stream` binaries, a faulting worker, and the shared VM/TLB stress
