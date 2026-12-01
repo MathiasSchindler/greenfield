@@ -595,3 +595,19 @@ bool virtio_net_tx_ready(void) {
 void virtio_net_ack(void) {
     if (ports && (in8((u16)(ports + 19)) & 2) && link_status) check_link();
 }
+
+static bool service_device(u64 now) {
+    u64 resets = virtio_net_stat(BOOT_NET_TX_RESETS);
+    if (virtio_net_service(now)) return true;
+    if (virtio_net_stat(BOOT_NET_TX_RESETS) != resets)
+        serial_text("kernel: virtio TX stalled or invalid; stopped networking for this command\n");
+    return false;
+}
+
+const NetDeviceOps virtio_net_device = {
+    .open = virtio_net_open, .link = virtio_net_link, .generation = virtio_net_generation,
+    .service = service_device, .ready = virtio_net_ready, .rx_ready = virtio_net_rx_ready,
+    .tx_ready = virtio_net_tx_ready, .deadline = virtio_net_deadline, .rx_peek = virtio_net_rx_peek,
+    .rx_release = virtio_net_rx_release, .write = virtio_net_write, .kick = virtio_net_kick,
+    .stat = virtio_net_stat, .pin = virtio_net_pin, .pinned = virtio_net_pinned,
+};

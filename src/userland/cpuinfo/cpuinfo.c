@@ -102,6 +102,10 @@ BOOT_MAIN void _start(const BootArgs *args) {
         command_decimal(topology.ap_local_switches[i]);
         COMMAND_TEXT(" stops: ");
         command_decimal(topology.ap_local_stops[i]);
+        COMMAND_TEXT(" contended: ");
+        command_decimal(topology.bkl_contended[i]);
+        COMMAND_TEXT(" wait ticks: ");
+        command_decimal(topology.bkl_wait_ticks[i]);
         COMMAND_TEXT("\n");
     }
     boot_exit(0);

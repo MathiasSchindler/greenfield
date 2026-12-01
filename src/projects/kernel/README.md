@@ -411,6 +411,34 @@ work it overlaps; don't add those two intervals. Keyboard readiness to
 userland can be checked by sending a QMP `send-key` at the first prompt
 and waiting for the character echo.
 
+## Kernel payload compression
+
+The boot images are currently uncompressed. To measure kernel code and
+initialized data without the embedded userspace programs, extract a
+measurement-only flat image from the default UEFI ELF:
+
+```sh
+llvm-objcopy -O binary --remove-section=.boot_images \
+    build/kernel/x86_64/uefi/kernel-uefi.elf kernel-only.bin
+llvm-objcopy -O binary --only-section=.text \
+    build/kernel/x86_64/uefi/kernel-uefi.elf text.bin
+```
+
+These are not boot images. They exclude zero-fill memory and the EFI loader.
+On the `5fa35e2` build, the byte counts were:
+
+| Input | Raw | XZ | XZ with x86 BCJ | Zstd `-19` |
+| --- | ---: | ---: | ---: | ---: |
+| Kernel without `.boot_images` | 164,056 | 68,728 | 66,852 | 72,758 |
+| `.text` only | 132,971 | 64,624 | 62,676 | 68,396 |
+
+Both XZ runs used `-T1 --check=crc32 --lzma2=preset=9,dict=256KiB`;
+the BCJ run added `--x86` before `--lzma2`. All decoded samples matched
+their inputs byte for byte. BCJ saved 2.7% on the compressed kernel-only
+image; it is worth testing on code separately, not assuming it improves a
+bundle of code and user assets. Compare the final EFI size including the
+decoder, and measure physical cold-boot latency, before choosing a codec.
+
 ## RAM filesystem
 
 The guest starts with an empty, flat RAM filesystem. It never writes host
@@ -458,7 +486,11 @@ The file utilities are separate ELF programs under
   queues. [drivers/](drivers/) contains device-specific code, including
   [virtio-net](drivers/virtio_net.c), [virtio-blk](drivers/virtio_blk.c),
   [xHCI](drivers/xhci.c), and [RTL8168 diagnostics](drivers/rtl8168.c).
-  TCP remains in guest userspace.
+  The selected NIC supplies [typed device operations](net.h) for common
+  receive, readiness, transmit and optional queue pinning. Selection is
+  made during bring-up, not per packet. Batch TX, DMA loans and some
+  interrupt handling still have device-specific paths. TCP remains in
+  guest userspace.
 
 ### Realtek Ethernet bring-up
 
@@ -1399,14 +1431,18 @@ on its own guarded stacks and completes two interrupt-driven kernel jobs.
 Each CPU has its own GDT, TSS, IDT, and GS-based CPU state. Secondary CPUs
 halt between jobs. `cpuinfo` reports online CPUs, physical cores and threads
 per core when CPUID describes the topology, and online hardware APIC IDs.
-It also reports cumulative big kernel lock acquisitions and spins (failed
-acquisition attempts) per CPU, plus counts of mismatched futex waits,
-empty-bucket wakes, wake calls that made a native worker runnable, and AP
-parks without the big kernel lock. AP `renewals` count continued execution
+It also reports cumulative big kernel lock acquisitions, contended acquisitions,
+spin iterations and elapsed guest TSC wait ticks per CPU. Waiters use shared
+reads while the lock is held and retry the atomic acquisition when it looks
+free; they still service pending TLB invalidations. Wait ticks start at the
+first failed acquisition and include interrupt and scheduling delays, not
+lock hold time. `cpuinfo` also counts mismatched futex waits, empty-bucket
+wakes, wake calls that made a worker runnable, and AP parks without the BKL.
+AP `renewals` count continued execution
 of the same worker, `switches` count local preemptions that selected a
 different worker, and `stops` count interrupt-driven teardown stops. Compare
-counter deltas around the workload; spins are not elapsed time and depend
-on scheduling.
+counter deltas around the workload; spin counts are not directly comparable
+to builds that issued a locked atomic operation per spin.
 The UEFI `kernel-check` verifies the advertised CR4 protections on each QEMU CPU.
 
 Native workers share their process's page tables and have independent

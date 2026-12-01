@@ -170,7 +170,8 @@ servers (C18) are still open. See the table for other remaining gates.
   - CPU 0 scheduling, page-table mutation and device I/O still serialize on `big_kernel_lock`. Waking a legacy scheduler waiter or using a mutable mapping still takes the BKL. Native AP preemption, idle dispatch and interrupt-driven stops use local runqueues; process-level teardown, legacy dispatch and local network service still take the BKL.
   - Lock order is BKL (if needed), one futex bucket, then one runqueue. A blocking caller publishes its intent before rereading the user word; the empty-wake fast path orders the caller's prior stores before testing the bucket. A native AP detaches before publishing a parked state and switches to the next worker's VM before publishing a preempted worker as ready. Teardown marks the space stopping before sweeping runqueues; racing native parks, wakes and preemptions check that flag under the same runqueue lock.
 - **Verify independently first:**
-  - Profile or count `big_kernel_lock` wait spins under 4-vCPU `bench_parallel`, `gnd`, and pinned-thread `virtio-net` workloads to confirm which syscalls actually contend on BKL.
+  - `cpuinfo` now snapshots per-CPU contended acquisitions and elapsed wait ticks. Waiters poll with shared reads before retrying the atomic acquisition; they still service TLB acknowledgements. The mixed SMP suite showed contention and passed at 1, 4 and 16 vCPUs, including six mixed teardown runs per SMP topology. The isolated AP preemption probe still acquired no BKL.
+  - The direct-Ethernet Docs load gate served all 1,800 requests at 600/s with 1, 2 and 4 vCPUs (healthy-client p99: 0.88, 0.94 and 0.91 ms). All BKL acquisitions were on CPU 0; none contended. This is a fixed-rate baseline, not a capacity measurement. Profile a workload with concurrent AP I/O before attributing HTTP limits to the lock.
   - Map out every global variable currently protected implicitly by `big_kernel_lock` before removing it from any path.
 - **Target fix & done when:**
   - Break `big_kernel_lock` down incrementally in lock-order-documented stages:
@@ -317,6 +318,7 @@ servers (C18) are still open. See the table for other remaining gates.
 
 ### C18. Docs and GND do not use the per-core "loop per thread" server pattern
 
+- **Baseline:** GND's 8,192-search full-snapshot check yielded identical checksums on 1, 2 and 4 TCG vCPUs, taking 8.81, 9.38 and 4.88 s respectively in one run. This excludes HTTP and block reads. The direct-Ethernet Docs run in C8 confirmed that booting more vCPUs did not move any of that workload's kernel calls off CPU 0. Neither server has per-core TCP loops yet.
 - **Where to look:**
   - [threading.md](./threading.md#io-patterns) ("Loop per thread")
   - [src/shared/kernel_boot.h](../src/shared/kernel_boot.h) (`BOOT_NET_QUEUE`)

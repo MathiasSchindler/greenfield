@@ -418,6 +418,14 @@ i64 rtl8153_net_write(const u8 *frame, usize size) {
     i64 result = rtl8153_net_queue(frame, size, 0, 0);
     return result > 0 && !rtl8153_net_flush() ? BOOT_NOT_FOUND : result;
 }
+
+const NetDeviceOps rtl8153_net_device = {
+    .open = rtl8153_net_open, .link = rtl8153_net_link, .generation = rtl8153_net_generation,
+    .service = rtl8153_net_service, .ready = rtl8153_net_rx_ready, .rx_ready = rtl8153_net_rx_ready,
+    .tx_ready = rtl8153_net_tx_ready, .deadline = rtl8153_net_deadline, .rx_peek = rtl8153_net_rx_peek,
+    .rx_release = rtl8153_net_rx_release, .write = rtl8153_net_write, .kick = rtl8153_net_kick,
+    .stat = rtl8153_net_stat,
+};
 #endif
 
 enum { PAIR_BURST = 4, PAIR_BATCHES = 64, MAX_FRAME = 1514, PAIR_HEADER = 32 };

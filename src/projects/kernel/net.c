@@ -10,9 +10,6 @@
 #include "drivers/xhci.h"
 #include "emu_xhci.h"
 #endif
-#ifdef UEFI_AMDVI
-#include "drivers/amdvi.h"
-#endif
 #include "cpu.h"
 #include "thread.h"
 #include "kernel_boot.h"
@@ -62,47 +59,39 @@ static BootNetConfig network_config = {
 static u32 config_generation;
 
 #ifdef EMU_RTL8153_NET
-#define NIC(op, ...) rtl8153_net_##op(__VA_ARGS__)
-void net_select_rtl8153(void) { network_config = (BootNetConfig){0}; }
-#elif defined(UEFI_RTL8168_NET)
-static bool rtl_selected;
-#define NIC(op, ...) (rtl_selected ? rtl8168_##op(__VA_ARGS__) : virtio_net_##op(__VA_ARGS__))
-void net_select_rtl8168(void) {
-    rtl_selected = true;
+static const NetDeviceOps *nic = &rtl8153_net_device;
+#else
+static const NetDeviceOps *nic = &virtio_net_device;
+#endif
+
+#ifdef UEFI_RTL8168_NET
+static bool rtl_selected(void) { return nic == &rtl8168_device; }
+#endif
+
+void net_select_device(const NetDeviceOps *device) {
+    nic = device;
     network_config = (BootNetConfig){0};
 }
-#else
-#define NIC(op, ...) virtio_net_##op(__VA_ARGS__)
-#endif
 
-bool net_link(void) { return NIC(link); }
-bool net_rx_ready(void) { return NIC(rx_ready); }
-bool net_tx_ready(void) { return NIC(tx_ready); }
-u64 net_deadline(void) { return NIC(deadline); }
-
-bool net_ready(void) {
-#ifdef EMU_RTL8153_NET
-    return net_rx_ready();
-#endif
-#ifdef UEFI_RTL8168_NET
-    if (rtl_selected) return !rtl8168_active() || net_rx_ready() || rtl8168_tx_wake_pending();
-#endif
-    return virtio_net_ready();
-}
+bool net_link(void) { return nic->link(); }
+bool net_rx_ready(void) { return nic->rx_ready(); }
+bool net_tx_ready(void) { return nic->tx_ready(); }
+u64 net_deadline(void) { return nic->deadline(); }
+bool net_ready(void) { return nic->ready(); }
 
 u32 net_irq(void) {
 #ifdef EMU_RTL8153_NET
     return rtl8153_net_generation() ? EMU_XHCI_IRQ : 0;
 #endif
 #ifdef UEFI_RTL8168_NET
-    if (rtl_selected) return 0;
+    if (rtl_selected()) return 0;
 #endif
     return virtio_net_irq();
 }
 
 bool net_msi(void) {
 #ifdef UEFI_RTL8168_NET
-    if (rtl_selected) {
+    if (rtl_selected()) {
 #ifdef UEFI_RTL8168_MSI
         return rtl8168_msi();
 #else
@@ -114,26 +103,18 @@ bool net_msi(void) {
 }
 
 bool net_thread_io(u64 op) {
-#ifdef EMU_RTL8153_NET
-    (void)op;
-    return false;
-#else
-#ifdef UEFI_RTL8168_NET
-    if (rtl_selected) return false;
-#endif
-    return op == BOOT_NET_OPEN || virtio_net_msi();
-#endif
+    return nic->pin && (op == BOOT_NET_OPEN || net_msi());
 }
 
 bool net_local_wait(const Space *space, u32 cpu) {
-    return cpu && virtio_net_pinned(space, cpu);
+    return cpu && nic->pinned && nic->pinned(space, cpu);
 }
 
 static u64 local_wakes;
 void net_note_local_wake(void) { local_wakes++; }
 
 #ifdef UEFI_RTL8168_MSI
-bool net_msi_pending(void) { return rtl_selected && rtl8168_irq_pending(); }
+bool net_msi_pending(void) { return rtl_selected() && rtl8168_irq_pending(); }
 
 void net_msi_interrupt_ack(void) {
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
@@ -148,14 +129,14 @@ void net_msi_interrupt_ack(void) {
 
 void net_arm(void) {
 #ifdef UEFI_RTL8168_MSI
-    if (rtl_selected) { rtl8168_arm(); return; }
+    if (rtl_selected()) { rtl8168_arm(); return; }
 #endif
     virtio_net_arm();
 }
 
 void net_disarm(void) {
 #ifdef UEFI_RTL8168_MSI
-    if (rtl_selected) { rtl8168_disarm(); return; }
+    if (rtl_selected()) { rtl8168_disarm(); return; }
 #endif
     virtio_net_disarm();
 }
@@ -165,37 +146,16 @@ BootNetInfo net_info(u32 state, u32 driver) {
     if (state >= BOOT_NET_UNKNOWN) {
         info.config = network_config;
         if (info.config.kind == BOOT_NET_DHCP &&
-            (config_generation != NIC(generation) || clock_ns() >= info.config.expires))
+            (config_generation != nic->generation() || clock_ns() >= info.config.expires))
             info.config.address = 0;
     }
     return info;
 }
 
-bool net_service(u64 now) {
-#ifdef EMU_RTL8153_NET
-    return rtl8153_net_service(now);
-#endif
-#ifdef UEFI_RTL8168_NET
-    if (rtl_selected) {
-#ifdef UEFI_AMDVI
-        u64 resets = rtl8168_stat(BOOT_NET_TX_RESETS);
-#endif
-        bool ready = rtl8168_service(now);
-#ifdef UEFI_AMDVI
-        if (rtl8168_stat(BOOT_NET_TX_RESETS) != resets) amdvi_report_events();
-#endif
-        return ready;
-    }
-#endif
-    u64 resets = virtio_net_stat(BOOT_NET_TX_RESETS);
-    if (virtio_net_service(now)) return true;
-    if (virtio_net_stat(BOOT_NET_TX_RESETS) != resets)
-        serial_text("kernel: virtio TX stalled or invalid; stopped networking for this command\n");
-    return false;
-}
+bool net_service(u64 now) { return nic->service(now); }
 
 bool net_link_current(const Space *space) {
-    return space->link_generation == NIC(generation);
+    return space->link_generation == nic->generation();
 }
 
 static QueuedFrame *net_queue_slot(usize i, u32 position) {
@@ -403,7 +363,7 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
     }
     while (*budget) {
         u8 *p;
-        i64 n = NIC(rx_peek, &p);
+        i64 n = nic->rx_peek(&p);
         if (n <= 0) {
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
             rx_irq_at = 0;
@@ -461,7 +421,7 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
 #ifdef UEFI_RTL8168_RX_LOAN
                 frame->loan = 0;
                 // Only TCP port bindings have exactly one eligible recipient here.
-                if (rtl_selected && (key >> 16) == BOOT_NET_TCP) {
+                if (rtl_selected() && (key >> 16) == BOOT_NET_TCP) {
                     frame->loan = rtl8168_rx_take();
                     released = frame->loan != 0;
                     if (released) traffic.rx_endpoint_loans++;
@@ -477,7 +437,7 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
                 if (was_empty && target != current_cpu()->id) thread_kick(target);
             }
         }
-        if (!released) NIC(rx_release);
+        if (!released) nic->rx_release();
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
         if (rx_irq_at && (direct || delivered) && (key >> 16) == BOOT_NET_TCP) {
             boot_net_latency_record(&traffic.irq_to_endpoint, clock_ns() - rx_irq_at);
@@ -502,7 +462,7 @@ void net_distribute(usize budget, bool stop_on_delivery) {
     }
     (void)net_read(0, 0, 0, &budget, stop_on_delivery, 0);
     if (!budget && net_rx_ready()) traffic.budget_hits++;
-    NIC(kick);
+    nic->kick();
 }
 
 void net_interrupt_ack(void) {
@@ -517,14 +477,14 @@ void net_interrupt_ack(void) {
 void net_space_destroy(Space *space) {
     release_endpoints(space);
 #ifdef UEFI_RTL8168_TX_SG
-    if (rtl_selected) { rtl8168_end(space); return; }
+    if (rtl_selected()) { rtl8168_end(space); return; }
 #endif
     virtio_net_end(space);
 }
 
 bool net_range_busy(usize address, usize size) {
 #ifdef UEFI_RTL8168_TX_SG
-    if (rtl_selected) return rtl8168_loan_busy(address, size);
+    if (rtl_selected()) return rtl8168_loan_busy(address, size);
 #endif
     return virtio_net_loan_busy(address, size);
 }
@@ -553,7 +513,7 @@ static i64 net_queue_packet(Space *space, const NetFrameHeader *p, u8 *bytes) {
     NetDmaSpan span[2];
 #endif
 #ifdef UEFI_RTL8168_NET
-    if (rtl_selected) {
+    if (rtl_selected()) {
 #ifdef UEFI_RTL8168_TX_SG
         if (user_image_readonly(&space->vm, (usize)p->tail, p->tail_len)) {
             u32 spans = net_tail_spans(&space->vm, p, span);
@@ -596,12 +556,12 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         u8 mac[6];
         if (!current->may_net || len != 6 || !user_range(&current->vm, arg, len, true)) break;
 #ifdef UEFI_RTL8168_NET
-        if (rtl_selected && current->may_configure_net) rtl8168_retry_stopped_tx();
+        if (rtl_selected() && current->may_configure_net) rtl8168_retry_stopped_tx();
 #endif
-        if (NIC(open, mac)) {
+        if (nic->open(mac)) {
             if (!copy_to_user(&current->vm, arg, mac, sizeof mac)) break;
             bool up = net_link();
-            u32 generation = NIC(generation);
+            u32 generation = nic->generation();
             if (config_generation != generation) {
                 if (network_config.kind == BOOT_NET_DHCP) network_config.address = 0;
                 config_generation = generation;
@@ -633,14 +593,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         return net_bind(current, (u32)arg, len);
     case BOOT_NET_QUEUE:
         if (len || !current->net_opened || !thread_pinned(current_cpu())) break;
-#ifdef EMU_RTL8153_NET
-        return BOOT_UNSUPPORTED;
-#else
-#ifdef UEFI_RTL8168_NET
-        if (rtl_selected) return BOOT_UNSUPPORTED;
-#endif
-        return virtio_net_pin(current, current_cpu()->id, arg);
-#endif
+        return nic->pin ? nic->pin(current, current_cpu()->id, arg) : BOOT_UNSUPPORTED;
     case BOOT_NET_READ:
     case BOOT_NET_WRITE: {
         bool read = op == BOOT_NET_READ;
@@ -656,19 +609,9 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (read) {
             usize budget = 16;
             status = net_read(current, arg, len, &budget, false, 0);
-            NIC(kick);
+            nic->kick();
         } else {
-#ifdef EMU_RTL8153_NET
-            status = rtl8153_net_write(bytes, len);
-#else
-#ifdef UEFI_RTL8168_NET
-            if (rtl_selected) {
-                status = rtl8168_queue(bytes, len, 0, 0);
-                rtl8168_kick();
-            } else
-#endif
-                status = virtio_net_write(bytes, len);
-#endif
+            status = nic->write(bytes, len);
             if (status > 0) traffic_record(traffic.tx, bytes, len, 0, 0);
         }
         return status;
@@ -758,7 +701,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
 #ifdef EMU_RTL8153_NET
         if (!read && !rtl8153_net_flush()) return BOOT_NOT_FOUND;
 #endif
-        NIC(kick);
+        nic->kick();
         return result < 0 && result != BOOT_NO_SPACE ? result : (i64)done;
     }
     case BOOT_NET_TX_PENDING: {
@@ -770,14 +713,14 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
 #endif
 #ifdef UEFI_RTL8168_NET
 #ifndef UEFI_RTL8168_TX_SG
-        if (rtl_selected) return 0;
+        if (rtl_selected()) return 0;
 #endif
 #endif
         while (len) {
             usize offset = arg % PAGE, n = min_size(len, PAGE - offset);
             usize phys = user_physical(&current->vm, arg) + offset;
 #ifdef UEFI_RTL8168_TX_SG
-            if (rtl_selected) {
+            if (rtl_selected()) {
                 if (rtl8168_loan_busy(phys, n)) {
                     rtl8168_wait_loan();
                     return 1;
@@ -803,7 +746,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (arg == BOOT_NET_LOCAL_WAKES) return (i64)local_wakes;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;
         if (arg == BOOT_NET_IRQS) return (i64)(load_relaxed(&net_irqs) + virtio_net_stat(BOOT_NET_IRQS));
-        return (i64)NIC(stat, arg);
+        return (i64)nic->stat(arg);
     case BOOT_NET_TRAFFIC:
         if (!current->may_net || len != sizeof traffic || arg % _Alignof(BootNetTraffic) ||
             !user_range(&current->vm, arg, len, true)) break;

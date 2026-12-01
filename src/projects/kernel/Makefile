@@ -585,7 +585,7 @@ $(BUILD)/nvme.o: drivers/nvme.c drivers/block.h dma.h pci_irq.h pci.h $(KERNEL_P
 $(BUILD)/net.o: net.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h drivers/rtl8168.h port.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/net.o: drivers/amdvi.h
+$(BUILD)/net.o: $(if $(filter 1,$(KERNEL_EMU_RTL8153_NET)),drivers/rtl815x.h drivers/xhci.h $(SHARED)/emu_xhci.h)
 $(BUILD)/vm.o: vm.c pci.h $(KERNEL_PRIVATE_HEADERS) $(if $(KERNEL_FLAGS),acpi.h) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -630,10 +630,10 @@ $(BUILD)/pci_caps.o: pci_caps.c pci.h $(SHARED)/base.h Makefile | $(BUILD)
 $(BUILD)/pci_irq.o: pci_irq.c pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h drivers/rtl815x.h kernel.h pci.h pci_irq.h cpu.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/xhci.o: drivers/xhci.c drivers/xhci.h drivers/rtl815x.h kernel.h net.h pci.h pci_irq.h cpu.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
-$(addprefix $(BUILD)/,rtl8152.o rtl8153.o rtl815x.o): $(BUILD)/%.o: drivers/%.c drivers/rtl815x.h drivers/xhci.h kernel.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(addprefix $(BUILD)/,rtl8152.o rtl8153.o rtl815x.o): $(BUILD)/%.o: drivers/%.c drivers/rtl815x.h drivers/xhci.h kernel.h net.h pci.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 .PHONY: kernel-rtl815x-check
@@ -654,7 +654,7 @@ $(BUILD)/virtio_net.o: drivers/virtio_net.c drivers/virtio_net.h drivers/virtio_
 $(BUILD)/virtio_pci.o: drivers/virtio_pci.c drivers/virtio_pci.h pci_irq.h pci.h $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h kernel.h net.h cpu.h cpu_offsets.h pci.h pci_irq.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile | $(BUILD)
+$(BUILD)/rtl8168.o: drivers/rtl8168.c drivers/rtl8168.h kernel.h net.h cpu.h cpu_offsets.h pci.h pci_irq.h $(SHARED)/rtl8168_info.h $(BOOT_HEADER) $(SHARED)/base.h Makefile $(if $(filter 1,$(KERNEL_UEFI_AMDVI)),drivers/amdvi.h dma.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 .PHONY: kernel-rtl8168-check

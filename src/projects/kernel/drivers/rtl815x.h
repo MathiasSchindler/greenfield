@@ -18,6 +18,9 @@ const char *rtl8153_start(u32 slot, u16 xid);
 const char *rtl815x_packet_test(u32 slot, u16 product);
 const char *rtl815x_pair_test(u32 slot_8152, u32 slot_8153);
 #ifdef EMU_RTL8153_NET
+#include "../net.h"
+
+extern const NetDeviceOps rtl8153_net_device;
 const char *rtl8153_net_start(u32 slot);
 bool rtl8153_net_open(u8 *mac);
 bool rtl8153_net_link(void);

@@ -195,8 +195,11 @@ static int wired(const PciDevice *dev) {
     if (model[0x38] != 0x40) return 40;
     model[0x38] = 0;
     tx[0].status &= 0x7fffffffu;
-    if (!rtl8168_tx_ready() || !rtl8168_service(ticks) || rtl8168_stat(BOOT_NET_TX_COMPLETED) != 1 ||
-        model[0x38] != 0x40 || rtl8168_queue(head, sizeof head, 0, 0) != 14 || packet[0] || packet[14]) return 41;
+    if (!rtl8168_device.ready() || !rtl8168_device.tx_ready() || !rtl8168_device.service(ticks) ||
+        rtl8168_device.stat(BOOT_NET_TX_COMPLETED) != 1 || model[0x38] != 0x40) return 41;
+    model[0x38] = 0;
+    if (rtl8168_device.write(head, sizeof head) != 14 || model[0x38] != 0x40 ||
+        packet[0] || packet[14]) return 41;
 
     rx[0].status = 0x30000000u | (1u << 21) | 64u;
     rx[1].status = 0x30000000u | 64u;

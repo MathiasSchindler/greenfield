@@ -145,6 +145,24 @@ async function until(test, label, ms = 1000) {
     }
 }
 
+async function readBkl() {
+    const start = output.length;
+    guest.stdin.write("cpuinfo\n");
+    let end;
+    await until(() => {
+        const topology = output.indexOf("\nOnline CPUs: ", start);
+        return topology >= 0 && (end = output.indexOf("greenfield> ", topology)) >= 0;
+    }, "cpuinfo snapshot");
+    const snapshot = output.slice(start, end);
+    const online = /^Online CPUs: (\d+)$/m.exec(snapshot);
+    const rows = [...snapshot.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) .* contended: (\d+) wait ticks: (\d+)$/gm)];
+    assert(online && rows.length === Number(online[1]), "incomplete BKL snapshot");
+    return rows.map(([, cpu, acquisitions, contended, waitTicks], index) => {
+        assert.equal(Number(cpu), index);
+        return { acquisitions: Number(acquisitions), contended: Number(contended), waitTicks: Number(waitTicks) };
+    });
+}
+
 async function open({ unconfirmed = false } = {}) {
     const port = nextPort++, initial = port * 1000;
     const f = { port, initial, seq: initial, ack: 0, data: empty, unconfirmed };
@@ -657,8 +675,19 @@ try {
     guest.stdin.write(`docs ${serverPort} &\n`);
     await until(() => output.includes(`http://${loopback}:${serverPort}\n`), "Docs listener", 5000);
     if (loadOnly) {
-        const result = await ramp(600, "asset-mix", await referenceAssets(), 3000);
-        console.log(JSON.stringify({ experiment: "direct-ethernet-load", ...result }));
+        const expected = await referenceAssets();
+        const before = await readBkl();
+        const result = await ramp(600, "asset-mix", expected, 3000);
+        const after = await readBkl();
+        assert.equal(after.length, before.length);
+        const bkl = after.map((row, cpu) => {
+            const acquisitions = row.acquisitions - before[cpu].acquisitions;
+            const contended = row.contended - before[cpu].contended;
+            const waitTicks = row.waitTicks - before[cpu].waitTicks;
+            assert(contended >= 0 && contended <= acquisitions && waitTicks >= 0);
+            return { cpu, acquisitions, contended, waitTicks };
+        });
+        console.log(JSON.stringify({ experiment: "direct-ethernet-load", ...result, bkl }));
         assert.equal(result.served, result.offers, "new connections must complete without resets, timeouts or shedding");
         assert(result.probe.p99Ms <= 20, "healthy-client p99 exceeded 20 ms");
     } else if (largePools) await checkLargePools();

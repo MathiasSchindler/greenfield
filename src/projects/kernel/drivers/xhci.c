@@ -589,7 +589,7 @@ static const char *run_realtek_net(void) {
     if (!rtl[1].slot) return "RTL8153 not found";
     const char *failure = rtl8153_net_start(rtl[1].slot);
     if (failure) return failure;
-    net_select_rtl8153();
+    net_select_device(&rtl8153_net_device);
     serial_text("kernel: USB RTL8153 ready; run dhcp\n");
     return 0;
 }

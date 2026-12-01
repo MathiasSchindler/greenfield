@@ -5,6 +5,7 @@
 #include "../net.h"
 
 enum { NET_FRAME_MAX = 1514 };
+extern const NetDeviceOps virtio_net_device;
 bool virtio_net_open(u8 *mac);
 i64 virtio_net_write(const u8 *frame, usize size);
 i64 virtio_net_queue(const u8 *frame, usize size);

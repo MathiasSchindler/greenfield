@@ -5,6 +5,9 @@
 #endif
 #ifdef UEFI_RTL8168_NET
 #include "kernel.h"
+#ifdef UEFI_AMDVI
+#include "amdvi.h"
+#endif
 #endif
 
 enum { PCI_COMMAND_MEMORY = 2 };
@@ -917,4 +920,36 @@ i64 rtl8168_rx_peek(u8 **frame) {
     }
     return 0;
 }
+
+static bool ready_device(void) {
+    return !rtl8168_active() || rtl8168_rx_ready() || rtl8168_tx_wake_pending();
+}
+
+static i64 write_device(const u8 *frame, usize len) {
+    i64 status = rtl8168_queue(frame, len, 0, 0);
+    rtl8168_kick();
+    return status;
+}
+
+#ifdef UEFI_AMDVI
+static bool service_device(u64 now) {
+    u64 resets = rtl8168_stat(BOOT_NET_TX_RESETS);
+    bool ready = rtl8168_service(now);
+    if (rtl8168_stat(BOOT_NET_TX_RESETS) != resets) amdvi_report_events();
+    return ready;
+}
+#endif
+
+const NetDeviceOps rtl8168_device = {
+    .open = rtl8168_open, .link = rtl8168_link, .generation = rtl8168_generation,
+#ifdef UEFI_AMDVI
+    .service = service_device,
+#else
+    .service = rtl8168_service,
+#endif
+    .ready = ready_device, .rx_ready = rtl8168_rx_ready,
+    .tx_ready = rtl8168_tx_ready, .deadline = rtl8168_deadline, .rx_peek = rtl8168_rx_peek,
+    .rx_release = rtl8168_rx_release, .write = write_device, .kick = rtl8168_kick,
+    .stat = rtl8168_stat,
+};
 #endif

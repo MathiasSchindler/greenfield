@@ -101,7 +101,7 @@ async function check() {
     if (scaleSearch) {
         assert(snapshot, "set GND_SNAPSHOT to the full snapshot for the search scaling check");
         const samples = [];
-        for (const cpus of [1, 4]) {
+        for (const cpus of [1, 2, 4]) {
             const args = [...boot];
             args[args.indexOf("-smp") + 1] = `${cpus},sockets=1,cores=${cpus},threads=1`;
             const deadline = AbortSignal.timeout(duration * 1000);
@@ -117,10 +117,10 @@ async function check() {
             assert.match(output, /all allocated pages reclaimed/);
             samples.push({ cpus, ns: Number(match[1]), checksum: match[2] });
         }
-        assert.equal(samples[0].checksum, samples[1].checksum);
-        const speedup = samples[0].ns / samples[1].ns;
-        console.log(JSON.stringify({ workload: "8192 full-snapshot searches", samples, speedup: +speedup.toFixed(2) }));
-        assert(speedup > 1, "shared-memory GND search did not improve on four vCPUs");
+        for (const sample of samples) assert.equal(sample.checksum, samples[0].checksum);
+        const speedups = samples.map(({ ns }) => +(samples[0].ns / ns).toFixed(2));
+        console.log(JSON.stringify({ workload: "8192 full-snapshot searches", samples, speedup: speedups[2], speedups }));
+        assert(samples[2].ns < samples[0].ns, "shared-memory GND search did not improve on four vCPUs");
         return;
     }
     if (!snapshot) {

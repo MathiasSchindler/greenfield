@@ -78,7 +78,9 @@ static usize pci_count;
 static bool pci_scanned, pci_truncated;
 static u64 boot_tsc_start, uptime_scale;
 static bool log_lock;
-static bool big_kernel_lock;
+static struct {
+    _Alignas(CACHE_LINE) bool held;
+} big_kernel_lock;
 typedef struct KernelLogLine {
     u64 ticks;
     char text[BOOT_LOG_TEXT];
@@ -772,6 +774,8 @@ static void cpu_info(BootCpuInfo *out) {
         info.ap_clock_errors[i] = load_relaxed(&cpu->ap_clock_errors);
         info.bkl_acquisitions[i] = cpu->bkl_acquisitions;
         info.bkl_spins[i] = cpu->bkl_spins;
+        info.bkl_contended[i] = cpu->bkl_contended;
+        info.bkl_wait_ticks[i] = cpu->bkl_wait_ticks;
         info.futex_fast_waits[i] = load_relaxed(&cpu->futex_fast_waits);
         info.futex_fast_wakes[i] = load_relaxed(&cpu->futex_fast_wakes);
         info.futex_native_wakes[i] = load_relaxed(&cpu->futex_native_wakes);
@@ -896,21 +900,26 @@ void kernel_relax(void) {
 
 void kernel_lock(Cpu *cpu) {
     if (cpu->kernel_locked) panic("recursive kernel lock");
-    u64 spins = 0;
-    while (__atomic_test_and_set(&big_kernel_lock, __ATOMIC_ACQUIRE)) {
-        spins++;
-        /* A CPU with IF clear must still acknowledge invalidations from the lock owner. */
-        tlb_local(cpu);
-        __asm__ volatile("sti; pause; cli" ::: "memory");
+    if (__atomic_test_and_set(&big_kernel_lock.held, __ATOMIC_ACQUIRE)) {
+        u64 start = boot_tsc(), spins = 0;
+        do {
+            spins++;
+            /* A CPU with IF clear must still acknowledge invalidations from the lock owner. */
+            tlb_local(cpu);
+            __asm__ volatile("sti; pause; cli" ::: "memory");
+        } while (load_relaxed(&big_kernel_lock.held) ||
+                 __atomic_test_and_set(&big_kernel_lock.held, __ATOMIC_ACQUIRE));
+        cpu->bkl_contended++;
+        cpu->bkl_wait_ticks += boot_tsc() - start;
+        cpu->bkl_spins += spins;
     }
     cpu->kernel_locked = true;
     cpu->bkl_acquisitions++;
-    cpu->bkl_spins += spins;
 }
 
 void kernel_unlock(Cpu *cpu) {
     cpu->kernel_locked = false;
-    __atomic_clear(&big_kernel_lock, __ATOMIC_RELEASE);
+    __atomic_clear(&big_kernel_lock.held, __ATOMIC_RELEASE);
 }
 
 void interrupt_wait(void) {

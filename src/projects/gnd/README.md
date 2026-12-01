@@ -193,9 +193,10 @@ flushed. The optional throughput test uses the same fixed query mix as
 the native benchmark, with four clients. Compare `searchSha256` between
 serial and AP runs to check ID, multi-term, prefix, pagination, and
 empty-result response parity.
-The search-scale check times 8,192 deterministic index searches on one
-and four guest CPUs with identical checksums. It excludes HTTP, rendering,
-block reads, and index loading; it does not predict mixed HTTP throughput.
+The search-scale check times 8,192 deterministic index searches on one,
+two and four guest CPUs and checks for identical results at every width.
+It excludes HTTP, rendering, block reads, and index loading; it does not
+predict mixed HTTP throughput.
 
 On the full 10.46-million-record snapshot, compact v2 uses 6.56 GB
 (6.11 GiB), down from 8.49 GB (7.91 GiB). The index grows to 1.23 GB

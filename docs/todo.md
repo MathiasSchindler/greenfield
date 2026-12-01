@@ -72,7 +72,7 @@ Move from asymmetric multiprocessing (BSP does all I/O and allocation; APs run s
 
 **Done when:** `bench_parallel`, `bench_stream`, and multi-threaded `vm_commit`/`vm_decommit` stress tests pass on 4+ CPUs with zero page leaks and zero TLB-shootdown races, and multi-core `gnd` search scales *up* with core count instead of regressing behind single-core boot-CPU execution.
 
-**Verification:** QEMU passed the executor and VM stress checks on one and four vCPUs, a 17 GiB memory check, and HTTP from a pinned virtio thread. The full-snapshot search-only benchmark produced identical checksums and completed faster on four vCPUs. The mixed HTTP workload did not improve; response rendering and block I/O are still serial.
+**Verification:** QEMU passed executor and VM stress checks through 16 vCPUs, a 17 GiB memory check, and HTTP from a pinned virtio thread. The full-snapshot search-only benchmark produced identical checksums on one, two and four vCPUs and completed faster on four. This does not extend to mixed HTTP: response rendering and block I/O are still serial, and the 1/2/4-vCPU Docs direct-Ethernet baseline showed no BKL contention because the workload stayed on CPU 0. Follow-up for concurrent I/O and per-core servers is tracked in [cleanup.md](./cleanup.md#c8-decompose-big_kernel_lock-into-fine-grained-subsystem-locks) (C8 and C18).
 
 ---
 

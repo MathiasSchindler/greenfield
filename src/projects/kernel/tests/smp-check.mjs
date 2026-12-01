@@ -84,12 +84,17 @@ for (const [cpus, threads] of topologies) {
         assert.equal(free.length, 2);
         assert.equal(free[0][1], free[1][1], "thread or VM pages leaked");
         assert.match(output, /all allocated pages reclaimed/);
-        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+) futex fast waits: (\d+) wakes: (\d+) native wakes: (\d+) AP parks: (\d+) renewals: (\d+) switches: (\d+) stops: (\d+)$/gm)];
+        const bkl = [...output.matchAll(/^CPU (\d+) BKL acquisitions: (\d+) spins: (\d+) futex fast waits: (\d+) wakes: (\d+) native wakes: (\d+) AP parks: (\d+) renewals: (\d+) switches: (\d+) stops: (\d+) contended: (\d+) wait ticks: (\d+)$/gm)];
         assert.equal(bkl.length, 2 * cpus);
-        let nativeWakes = 0n, apWakes = 0n, apParks = 0n, apStops = 0n;
+        let nativeWakes = 0n, apWakes = 0n, apParks = 0n, apStops = 0n, totalContended = 0n;
         for (let i = 0; i < cpus; i++) {
             const [, beforeCpu, beforeAcquires, beforeSpins, beforeWaits, beforeWakes, beforeNative, beforeParks] = bkl[i];
             const [, afterCpu, afterAcquires, afterSpins, afterWaits, afterWakes, afterNative, afterParks] = bkl[cpus + i];
+            const acquisitions = BigInt(afterAcquires) - BigInt(beforeAcquires);
+            const spins = BigInt(afterSpins) - BigInt(beforeSpins);
+            const contended = BigInt(bkl[cpus + i][11]) - BigInt(bkl[i][11]);
+            const waitTicks = BigInt(bkl[cpus + i][12]) - BigInt(bkl[i][12]);
+            totalContended += contended;
             const stops = BigInt(bkl[cpus + i][10]) - BigInt(bkl[i][10]);
             assert(i ? stops >= BigInt(teardowns) : stops === 0n, `missing local teardown stops on CPU ${i}`);
             apStops += stops;
@@ -101,14 +106,17 @@ for (const [cpus, threads] of topologies) {
             if (i) apWakes += native;
             assert.equal(Number(beforeCpu), i);
             assert.equal(Number(afterCpu), i);
-            assert(BigInt(afterAcquires) > BigInt(beforeAcquires), `no BKL activity on CPU ${i}`);
-            assert(BigInt(afterSpins) >= BigInt(beforeSpins), `BKL spins decreased on CPU ${i}`);
+            assert(acquisitions > 0n, `no BKL activity on CPU ${i}`);
+            assert(contended >= 0n && contended <= acquisitions && spins >= contended,
+                `inconsistent BKL contention counters on CPU ${i}`);
+            assert(contended ? waitTicks > 0n : waitTicks === 0n && spins === 0n,
+                `inconsistent BKL wait timing on CPU ${i}`);
             assert(BigInt(afterWaits) - BigInt(beforeWaits) >= 20000n, `wait fast path missed on CPU ${i}`);
             assert(BigInt(afterWakes) - BigInt(beforeWakes) >= 20000n, `wake fast path missed on CPU ${i}`);
-            if (cpus === 1) assert.equal(afterSpins, "0");
-            console.log(`CPU ${i}: ${BigInt(afterAcquires) - BigInt(beforeAcquires)} BKL acquisitions, ` +
-                `${BigInt(afterSpins) - BigInt(beforeSpins)} spins during SMP checks`);
+            console.log(`CPU ${i}: ${acquisitions} BKL acquisitions, ${contended} contended, ` +
+                `${spins} spins, ${waitTicks} wait ticks during SMP checks`);
         }
+        assert(cpus > 1 ? totalContended > 0n : totalContended === 0n, "unexpected BKL contention");
         if (cpus > 1) assert(nativeWakes > 0n, "no native futex wakes bypassed the BKL");
         if (cpus > 2) assert(apWakes > 0n, "no AP woke another native worker without the BKL");
         console.log(`${nativeWakes} futex calls woke native workers without the BKL (${apWakes} on APs)`);

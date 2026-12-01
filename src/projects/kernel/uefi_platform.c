@@ -344,7 +344,7 @@ void uefi_rtl8168_net_init(void) {
         else {
             i64 status = rtl8168_start(rtl8168_pci, mmio, &info, clock_ns);
             if (!status) {
-                net_select_rtl8168();
+                net_select_device(&rtl8168_device);
 #ifdef UEFI_RTL8168_MSI
                 rtl8168_enable_msi();
 #endif

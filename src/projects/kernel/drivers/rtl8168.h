@@ -12,8 +12,9 @@ i64 rtl8168_packet_test(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info
                         u64 (*now)(void), BootRtl8168Load *load);
 #endif
 #ifdef UEFI_RTL8168_NET
-#include "kernel_boot.h"
+#include "../net.h"
 
+extern const NetDeviceOps rtl8168_device;
 i64 rtl8168_start(const PciDevice *dev, volatile u8 *mmio, BootRtl8168Info *info, u64 (*now)(void));
 bool rtl8168_active(void);
 bool rtl8168_stop(void);
@@ -28,8 +29,6 @@ bool rtl8168_tx_wake_pending(void);
 bool rtl8168_tx_ready(void);
 i64 rtl8168_queue(const u8 *head, usize len, const u8 *tail, usize tail_len);
 #ifdef UEFI_RTL8168_TX_SG
-#include "../net.h"
-
 i64 rtl8168_queue_loan(const u8 *head, usize len, const u8 *tail, usize tail_len,
                        const NetDmaSpan *parts, u32 count, const void *owner);
 bool rtl8168_loan_busy(u64 addr, usize len);
