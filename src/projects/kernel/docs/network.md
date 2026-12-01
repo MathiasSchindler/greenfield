@@ -395,6 +395,36 @@ make OS=linux ARCH=x86_64 docs-tls-check
 
 ### 5.2 Reproducible Benchmarks
 
+#### Latency and SMP experiments
+
+The following comparisons ran in x86-64 QEMU TCG on an ARM64 host, not on
+physical NIC or NVMe hardware.
+
+| Change | Result | Remaining boundary |
+| --- | --- | --- |
+| GND `--loops=N` | At 1,200 offered requests/s, a clean run served all 900 requests at 1/2/4 loops with p99 3.17/2.49/2.94 ms. Another pass reached only 600/900/1,200 without shedding. | These are short fixed-client trials with a 20 ms budget, not sustained capacity or evidence of linear scaling. |
+| Pinned VirtIO queue polling | AP polls now drain and rearm their owned RX queue. AP receive, same-port TCP and production GND passed on the isolated single-queue backend. One instrumented run recorded 0, 5,601 and 8,503 contended BKL acquisitions over the full 1/2/4-loop fixtures, respectively; the widths did not all reach the same final rate. | The ring changes and reset still use the BKL. This backend did not exercise multi-queue RSS. |
+| Bounded RX wake preference | Under two compute competitors on the same AP, FIFO mean ready-to-run time was 6.29–6.97 ms versus about 13 us with preference. UDP round-trip p99 was 7.56–8.79 versus 1.37–1.42 ms. Both competitors kept making progress. | Applies only to a receive wake with another thread already runnable on that AP; it does not change all quanta. |
+| VM mapping lock | In one paired 16-vCPU churn run, AP BKL acquisitions fell from 496 to 0; elapsed churn was 153M versus 159M guest TSC ticks. | This is one address space and not a latency improvement by itself. DMA-, block- and shared-query-capable spaces still use the BKL. |
+| IRQ-backed block waits | Twelve throttled reads took about 159–160 ms total with either policy. VirtIO/NVMe polling entered the wait loop 52,873/41,386 times; the IRQ builds made 11 sleeps and no busy polls. With the compact GND snapshot throttled to 64 KiB/s, cold p99 was about 244–258 ms at every width. Across two runs, warm p99 was 133–258 ms at one loop, 2.15–32.43 ms at two and 2.46–2.65 ms at four. | GND still blocks the requesting loop on a cold read. Its other loops can serve warm requests. No physical NVMe result. |
+
+```sh
+make kernel-gnd-latency KERNEL_CPUS=4 KERNEL_TIMEOUT=70 \
+    GND_SNAPSHOT=build/gnd/gnd-compact.gnd
+KERNEL_NET_AP_COMPETE=1 make kernel-net-ap-check KERNEL_NET_WAKE_FIFO=1
+KERNEL_NET_AP_COMPETE=1 make kernel-net-ap-check
+make kernel-smp-check KERNEL_CPUS=16 KERNEL_TIMEOUT=60 KERNEL_VM_BKL=1
+make kernel-smp-check KERNEL_CPUS=16 KERNEL_TIMEOUT=60
+make kernel-block-check KERNEL_CPUS=4 KERNEL_TIMEOUT=60 KERNEL_BLOCK_BUSY_POLL=1
+make kernel-block-check KERNEL_CPUS=4 KERNEL_TIMEOUT=60
+```
+
+Use `KERNEL_BLOCK_TEST=nvme` for the NVMe pair. Compare zero-shed offered
+rates, not just p99 of completed requests. The GND ladder caps each
+plateau at 900 offers; the 1,200/s sample lasts about 0.75 seconds.
+
+#### Transport fixtures
+
 - **Pinned AP receive wakes:** `make kernel-net-ap-check` boots four
   QEMU vCPUs and sends 24 Ethernet bursts, each containing ten unmatched
   UDP frames followed by a request for each of three pinned workers.

@@ -113,6 +113,7 @@ async function trial(readonly, stopAfterFlush, lba, ...modes) {
         if (nvme) assert.equal([...trace.matchAll(/pci_nvme_flush_ns:?.*nsid 0x1\b/g)].length,
             expectedFlushes, "unexpected number of NVMe namespace flushes");
         if (amdvi) assert.doesNotMatch(output, /AMD-Vi event type=/);
+        return output;
     } catch (cause) {
         throw new Error(output + trace, { cause });
     } finally {
@@ -242,7 +243,14 @@ try {
         console.log(`PASS: ${nvme ? "NVMe" : "VirtIO"} ${lba}-byte blocks, async I/O, flush, restart and DMA cleanup`);
     }
     if (cpus > 1) {
-        await trial(false, false, 512, "progress");
+        const output = await trial(false, false, 512, "progress");
+        const wait = /blockprobe: sleeps=(\d+) polls=(\d+) total_ns=(\d+) max_ns=(\d+)/.exec(output);
+        assert(wait, output);
+        const [, sleeps, polls, total, max] = wait.map(Number);
+        const polling = process.env.KERNEL_BLOCK_BUSY_POLL === "1";
+        assert(polling ? !sleeps && polls > 0 : sleeps > 0 && !polls, "unexpected block wait path");
+        console.log(JSON.stringify({ device: nvme ? "NVMe" : "VirtIO", wait: polling ? "poll" : "irq",
+            sleeps, polls, totalNs: total, maxNs: max }));
         console.log("PASS: synchronous reads on a throttled block device did not stall other CPUs' syscalls");
     }
     if (nvme) await checkDocs();

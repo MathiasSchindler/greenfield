@@ -52,6 +52,9 @@ usize gnd_encode(u32 point, char out[4]);
 
 void index_open(Index *idx, const char *path, bool ram);
 #ifdef GREENFIELD_GUEST
+void index_share(Index *dst, const Index *src, Arena *arena);
+#endif
+#ifdef GREENFIELD_GUEST
 u64 index_block_reads(const Index *idx);
 u64 index_cache_hits(const Index *idx);
 #endif

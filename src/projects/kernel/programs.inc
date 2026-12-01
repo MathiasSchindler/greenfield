@@ -12,7 +12,7 @@ PROGRAM(reboot,     tool,    IMAGE_NO_ARGS | IMAGE_SHUTDOWN, "reboot (request a 
 PROGRAM(sshd,       special, IMAGE_NET | IMAGE_SSH_SERVER, "sshd [PORT] (key-only remote diagnostic shell, default port 2222)")
 #endif
 #ifdef GREENFIELD_GND
-PROGRAM(gnd,        special, IMAGE_NET | IMAGE_BLOCK | IMAGE_BACKGROUND, "gnd [PORT [--ram] [--ap] [--no-cache] [--bench-search]] [&]")
+PROGRAM(gnd,        special, IMAGE_NET | IMAGE_BLOCK | IMAGE_BACKGROUND, "gnd [PORT [--ram] [--ap|--loops=N] [--no-cache] [--bench-search]] [&]")
 #else
 #ifdef GREENFIELD_DOCS_TLS
 PROGRAM(docs,       special, IMAGE_NET | IMAGE_BACKGROUND | IMAGE_BLOCK, "docs [PORT] [--tls] [&] (serve the built-in documentation)")

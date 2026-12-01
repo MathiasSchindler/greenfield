@@ -5,7 +5,8 @@
 
 #ifdef GREENFIELD_GUEST
 #include "kernel_boot.h"
-#include "tcp_greenfield.h"
+#include "io_greenfield.h"
+#include "platform.h"
 enum { CONNECTIONS = 6 };
 #else
 enum { CONNECTIONS = 64 };
@@ -51,6 +52,8 @@ typedef struct Server {
     IoOp accept, cancel;
     bool accepting;
 #ifdef GREENFIELD_GUEST
+    TcpLoop *tcp;
+    u32 loop_mask, loop_cpu;
     u32 ap_workers, ap_cpu_mask;
     u64 ap_searches, ap_parallel_batches, early_flushes;
 #endif
@@ -274,12 +277,16 @@ static u32 response(const Server *s, Client *c, Writer *out, Arena *a, u32 *mime
 #ifdef GREENFIELD_GUEST
         number(out, 1);
         append(out, STR(",\"apWorkers\":")); number(out, s->ap_workers);
+        if (s->loop_mask) {
+            append(out, STR(",\"loopCpu\":")); number(out, s->loop_cpu);
+            append(out, STR(",\"loopCount\":")); number(out, (u32)__builtin_popcount(s->loop_mask));
+        }
         append(out, STR(",\"apCpuMask\":")); number(out, s->ap_cpu_mask);
         append(out, STR(",\"apSearches\":")); number(out, s->ap_searches);
         append(out, STR(",\"apFailures\":0,\"apFallbacks\":0"));
         append(out, STR(",\"apParallelBatches\":")); number(out, s->ap_parallel_batches);
         append(out, STR(",\"earlyFlushes\":")); number(out, s->early_flushes);
-        TcpMetrics tcp = tcp_metrics();
+        TcpMetrics tcp = tcp_loop_metrics(s->tcp);
         append(out, STR(",\"tcpPayloadFull\":")); number(out, tcp.payload_full);
         append(out, STR(",\"tcpBacklogFull\":")); number(out, tcp.backlog_full);
         append(out, STR(",\"tcpReclaimedCloses\":")); number(out, tcp.reclaimed_closes);
@@ -690,7 +697,7 @@ static void deliver(Server *s, Client *c) {
 
 #ifdef GREENFIELD_GUEST
 static void flush_responses(Server *s) {
-    tcp_pump();
+    tcp_loop_pump(s->tcp);
     s->early_flushes++;
 }
 
@@ -818,17 +825,104 @@ static u64 pump(Server *s) {
     return deadline;
 }
 
+static Server *make_server(Arena *perm, Ctx *ctx, bool cache, u32 loop_mask) {
+    Server *s = new(perm, Server);
+    s->ctx = ctx;
+    s->clients = new_array(perm, Client, CONNECTIONS);
+    if (cache) s->cache = new_array(perm, CacheEntry, CACHE_SLOTS);
+#ifdef GREENFIELD_GUEST
+    Arena *request = arena_create(2 * MiB, 2 * MiB);
+    if (!request) die("gnd: cannot reserve guest request arena");
+    for (u32 i = 0; i < CONNECTIONS; i++) s->clients[i].request = request;
+    s->loop_mask = loop_mask;
+    s->tcp = loop_mask ? tcp_loop_create() : tcp_default_loop();
+    if (!s->tcp) die("gnd: cannot allocate a TCP loop");
+    s->io = io_create_with_tcp(perm, CONNECTIONS + 1, s->tcp);
+#else
+    (void)loop_mask;
+    for (u32 i = 0; i < CONNECTIONS; i++) {
+        s->clients[i].request = arena_create(MiB, 192 * KiB);
+        if (!s->clients[i].request) die("gnd: cannot reserve request arena");
+    }
+    s->io = io_create(perm, CONNECTIONS + 1);
+#endif
+    return s;
+}
+
+static void announce(u16 port) {
+    Out origin = {0};
+    out_text(&origin, "http://127.0.0.1:"); out_u64(&origin, port);
+    out_text(&origin, "/\n"); out_flush(&origin, 1);
+}
+
+static _Noreturn void serve(Server *s) {
+    for (;;) {
+        u64 deadline = pump(s);
+        IoOp *done[TURN];
+        u32 count = io_wait_until(s->io, done, TURN, deadline);
+        for (u32 i = 0; i < count; i++) completed(s, done[i]);
+    }
+}
+
+#ifdef GREENFIELD_GUEST
+typedef struct ListenerGroup { u32 ready; u16 port; } ListenerGroup;
+typedef struct WorkerLoop { Server *server; ListenerGroup *group; } WorkerLoop;
+
+static _Noreturn void worker_loop(void *arg) {
+    WorkerLoop *worker = arg;
+    Server *s = worker->server;
+    i64 cpu = boot_call(BOOT_CPU_ID, 0, 0);
+    if (cpu < 0 || cpu >= BOOT_MAX_CPUS) die("gnd: invalid worker CPU");
+    s->loop_cpu = (u32)cpu;
+    u8 mac[6];
+    if (boot_call(BOOT_NET_OPEN, (usize)mac, sizeof mac)) die("gnd: cannot open worker NIC");
+    if (cpu == 1 && boot_call(BOOT_NET_QUEUE, 0, 0)) die("gnd: cannot pin receive queue");
+    i64 listener = io_listen_shared(s->io, worker->group->port, s->loop_mask);
+    if (listener < 0) die("gnd: cannot join worker listener");
+    s->listener = (u64)listener;
+    fetch_add(&worker->group->ready, 1);
+    wake_one(&worker->group->ready);
+    serve(s);
+}
+
+static _Noreturn void serve_workers(Arena *arena, const Index *index, u16 port, u32 count, bool cache) {
+    ListenerGroup *group = new(arena, ListenerGroup);
+    group->port = port;
+    u32 mask = (1u << count) - 1;
+    for (u32 i = 0; i < count; i++) {
+        u32 cpu = (i + 1) % count;
+        Server *s = make_server(arena, new(arena, Ctx), cache, mask);
+        index_share(&s->index, index, arena);
+        WorkerLoop *w = new(arena, WorkerLoop);
+        *w = (WorkerLoop){s, group};
+        BootThread thread = {.entry = (usize)worker_loop, .arg = (usize)w, .cpu = cpu};
+        if (boot_call(BOOT_THREAD_START, (usize)&thread, sizeof thread)) die("gnd: cannot start worker loop");
+    }
+    u32 ready;
+    while ((ready = load(&group->ready)) != count) wait32(&group->ready, ready);
+    announce(port);
+    for (;;) wait32(&group->ready, count);
+}
+#endif
+
 int tool_main(Ctx *ctx, int argc, char **argv) {
     bool ram = false, cache = true;
 #ifdef GREENFIELD_GUEST
     bool ap = false, bench_search = false;
+    usize loops = 0;
     for (int i = 3; i < argc; i++) {
+        usize len = 0;
+        while (argv[i][len]) len++;
         if (!ram && text_equal(argv[i], "--ram")) ram = true;
         else if (!ap && text_equal(argv[i], "--ap")) ap = true;
         else if (!bench_search && text_equal(argv[i], "--bench-search")) bench_search = true;
         else if (cache && text_equal(argv[i], "--no-cache")) cache = false;
-        else die("usage: gnd PORT [--ram] [--ap] [--no-cache] [--bench-search]");
+        else if (!loops && begins((Str){argv[i], len}, STR("--loops="))) {
+            loops = parse_size(argv[i] + 8, "gnd: invalid loop count");
+            if (!loops || loops > platform_width()) die("gnd: loop count exceeds online CPUs");
+        } else die("usage: gnd PORT [--ram] [--ap|--loops=N] [--no-cache] [--bench-search]");
     }
+    if (loops && (ap || bench_search)) die("gnd: --loops cannot be combined with --ap or --bench-search");
 #else
     if (argc == 4 && text_equal(argv[3], "--no-cache")) cache = false;
     if (argc < 2 || (argc > 3 && cache)) die("usage: gnd-server SNAPSHOT.gnd [PORT [--no-cache]]");
@@ -837,22 +931,14 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     if (configured > 65535) die("gnd: invalid port");
     Arena *perm = arena_create(64 * GiB, 32 * MiB);
     if (!perm) die("gnd: cannot allocate server arena");
-    Server *s = new(perm, Server);
-    s->ctx = ctx;
-    s->clients = new_array(perm, Client, CONNECTIONS);
-    if (cache) s->cache = new_array(perm, CacheEntry, CACHE_SLOTS);
 #ifdef GREENFIELD_GUEST
-    // The boot CPU renders responses serially, resetting this arena between requests.
-    Arena *request = arena_create(2 * MiB, 2 * MiB);
-    if (!request) die("gnd: cannot reserve guest request arena");
-    for (u32 i = 0; i < CONNECTIONS; i++) s->clients[i].request = request;
-#else
-    for (u32 i = 0; i < CONNECTIONS; i++) {
-        s->clients[i].request = arena_create(MiB, 192 * KiB);
-        if (!s->clients[i].request) die("gnd: cannot reserve request arena");
+    if (loops) {
+        Index index;
+        index_open(&index, argv[1], ram);
+        serve_workers(perm, &index, configured ? (u16)configured : 18443, (u32)loops, cache);
     }
 #endif
-    s->io = io_create(perm, CONNECTIONS + 1);
+    Server *s = make_server(perm, ctx, cache, 0);
     index_open(&s->index, argv[1], ram);
 #ifdef GREENFIELD_GUEST
     if (ap) {
@@ -871,13 +957,6 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     i64 listener = io_listen_loopback(&port);
     if (listener < 0) die_os("gnd: listen on loopback", (u32)-listener);
     s->listener = (u64)listener;
-    Out origin = {0};
-    out_text(&origin, "http://127.0.0.1:"); out_u64(&origin, port);
-    out_text(&origin, "/\n"); out_flush(&origin, 1);
-    for (;;) {
-        u64 deadline = pump(s);
-        IoOp *done[TURN];
-        u32 count = io_wait_until(s->io, done, TURN, deadline);
-        for (u32 i = 0; i < count; i++) completed(s, done[i]);
-    }
+    announce(port);
+    serve(s);
 }

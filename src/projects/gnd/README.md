@@ -117,6 +117,23 @@ Unicode composition still use the full character path.
 
 ## Run in Greenfield
 
+The guest's default TCP event loop is unchanged. For an experimental,
+read-only, IPv4 service, start `gnd 18084 --loops=4 &` on a guest with four
+online CPUs and the modern VirtIO profiles. `--loops=N` pins one TCP and
+I/O loop per CPU, shares the loaded index, and keeps connection state,
+request arenas and caches private. It cannot be combined with `--ap` or
+`--bench-search`. The test profile does not do shared-loop IPv6 or
+recover from a lost link in place. A cold read sleeps its CPU until the
+block queue signals completion; it still blocks its own loop, not the
+other loops. Use the default mode where IPv6 or link recovery is needed.
+
+Run `make kernel-gnd-latency KERNEL_CPUS=4 KERNEL_TIMEOUT=70
+GND_SNAPSHOT=build/gnd/gnd-compact.gnd` to compare 1, 2 and 4 loops
+over direct Ethernet with the full compact snapshot. It measures a
+short offered-rate ladder and a separate warm/cold test with throttled
+storage. See the [latency and SMP results](../kernel/docs/network.md#latency-and-smp-experiments)
+before choosing a width.
+
 The guest serves the same snapshot and routes in the QEMU Multiboot
 profile. With the full `build/gnd/gnd.gnd` snapshot already built:
 

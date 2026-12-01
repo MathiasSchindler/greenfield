@@ -140,6 +140,15 @@ static u32 pinned_done;
 
 enum { AP_RX_PORT = 19000, AP_RX_ROUNDS = 24, AP_RX_WORKERS = 3 };
 static u32 ap_rx_ready, ap_rx_done;
+static u32 ap_rx_busy[2];
+
+static _Noreturn void compete_with_rx(void *arg) {
+    u32 *progress = &ap_rx_busy[(usize)arg];
+    for (;;) {
+        fetch_add(progress, 1);
+        for (u32 n = 0; n < 128; n++) cpu_relax();
+    }
+}
 
 static _Noreturn void serve_ap_rx(void *arg) {
     u32 cpu = (u32)(usize)arg;
@@ -179,7 +188,7 @@ static _Noreturn void serve_ap_rx(void *arg) {
     for (;;) if (boot_call(BOOT_NET_IDLE, BOOT_NET_NO_DEADLINE, 0)) boot_exit(1);
 }
 
-static void check_ap_rx(void) {
+static void check_ap_rx(bool compete) {
     i64 handoffs = boot_call(BOOT_NET_STATS, BOOT_NET_RX_HANDOFFS, 0);
     i64 repolls = boot_call(BOOT_NET_STATS, BOOT_NET_AP_REPOLLS, 0);
     if (handoffs < 0 || repolls < 0) boot_exit(1);
@@ -190,6 +199,12 @@ static void check_ap_rx(void) {
     u32 seen;
     while ((seen = load(&ap_rx_ready)) != AP_RX_WORKERS)
         (void)boot_call(BOOT_WAIT32, (usize)&ap_rx_ready, seen);
+    u32 before[2];
+    if (compete) for (usize i = 0; i < 2; i++) {
+        BootThread thread = {.entry = (usize)compete_with_rx, .arg = i, .cpu = 2};
+        if (boot_call(BOOT_THREAD_START, (usize)&thread, sizeof thread)) boot_exit(1);
+        while (!(before[i] = load(&ap_rx_busy[i]))) cpu_relax();
+    }
     BOOT_PRINT("netprobe: AP receive burst ready\n");
     while ((seen = load(&ap_rx_done)) != AP_RX_WORKERS)
         (void)boot_call(BOOT_WAIT32, (usize)&ap_rx_done, seen);
@@ -201,6 +216,23 @@ static void check_ap_rx(void) {
     COMMAND_TEXT(" repolls=");
     command_decimal((u64)(after_repolls - repolls));
     COMMAND_TEXT("\n");
+    if (compete) {
+        BootCpuInfo info;
+        if (load(&ap_rx_busy[0]) <= before[0] || load(&ap_rx_busy[1]) <= before[1] ||
+            boot_call(BOOT_CPU_INFO, (usize)&info, sizeof info)) boot_exit(1);
+        i64 scale = boot_call(BOOT_CLOCK_SCALE, 0, 0);
+        u64 samples = info.rx_wake_samples[2];
+        if (scale <= 0 || !samples) boot_exit(1);
+        COMMAND_TEXT("netprobe: CPU 2 wakes=");
+        command_decimal(samples);
+        COMMAND_TEXT(" preferred=");
+        command_decimal(info.rx_wake_preferred[2]);
+        COMMAND_TEXT(" mean_ns=");
+        command_decimal((u64)(((__uint128_t)(info.rx_wake_ticks[2] / samples) * (u64)scale) >> 32));
+        COMMAND_TEXT(" max_ns=");
+        command_decimal((u64)(((__uint128_t)info.rx_wake_max[2] * (u64)scale) >> 32));
+        COMMAND_TEXT("\n");
+    }
     /* Leave live network waiters for process teardown to remove. */
     if (boot_call(BOOT_SLEEP, 5, 0)) boot_exit(1);
     BOOT_PRINT("netprobe: AP receive burst complete\n");
@@ -463,8 +495,10 @@ static void check_shared(u32 width) {
 BOOT_MAIN void _start(const BootArgs *args) {
     if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"loan", 5))
         check_tx_loan();
-    else if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"ap-rx", 6))
-        check_ap_rx();
+    else if (args->count == 2 && command_is(args->word[1], "ap-rx"))
+        check_ap_rx(false);
+    else if (args->count == 2 && command_is(args->word[1], "ap-rx-busy"))
+        check_ap_rx(true);
     else if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"pinned", 7)) {
         BootCpuInfo info;
         if (boot_call(BOOT_CPU_INFO, (usize)&info, sizeof info)) boot_exit(1);

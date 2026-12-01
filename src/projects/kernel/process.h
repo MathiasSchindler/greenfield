@@ -22,7 +22,7 @@ typedef struct Space {
     bool may_shutdown, may_net, may_configure_net, on_ap, may_background, net_opened;
     bool may_query, query_worker, may_block, may_input, may_sched_bench, may_test_rtl8168;
     u32 thread_count, thread_error;
-    bool thread_stopping;
+    bool thread_stopping, vm_mapping_lock;
 #ifdef GREENFIELD_SSH
     bool may_run_remote, capture_output;
 #endif

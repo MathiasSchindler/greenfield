@@ -107,6 +107,19 @@ BOOT_MAIN void _start(const BootArgs *args) {
         COMMAND_TEXT(" wait ticks: ");
         command_decimal(topology.bkl_wait_ticks[i]);
         COMMAND_TEXT("\n");
+        if (topology.rx_wake_samples[i]) {
+            COMMAND_TEXT("CPU ");
+            command_decimal(i);
+            COMMAND_TEXT(" RX wake samples: ");
+            command_decimal(topology.rx_wake_samples[i]);
+            COMMAND_TEXT(" preferred: ");
+            command_decimal(topology.rx_wake_preferred[i]);
+            COMMAND_TEXT(" wait ticks: ");
+            command_decimal(topology.rx_wake_ticks[i]);
+            COMMAND_TEXT(" max ticks: ");
+            command_decimal(topology.rx_wake_max[i]);
+            COMMAND_TEXT("\n");
+        }
     }
     boot_exit(0);
 }

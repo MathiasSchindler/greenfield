@@ -1,4 +1,4 @@
-#include "kernel_boot.h"
+#include "../../../userland/commands.h"
 
 enum { PAGE_BYTES = 4096, FIRST = PAGE_BYTES, SECOND = 7 * PAGE_BYTES, BYTES = 3 * PAGE_BYTES };
 static u8 a[BYTES], b[BYTES];
@@ -52,17 +52,33 @@ static void check_smp_progress(void) {
     check(scale > 0, "blockprobe: missing clock scale\n");
     BootBlockRead sync = {.offset = FIRST, .buffer = a, .size = BYTES};
     u32 measured = 0;
+    static BootCpuInfo before_info, after_info;
+    check(!boot_call(BOOT_CPU_INFO, (usize)&before_info, sizeof before_info), "blockprobe: inspect CPU counters\n");
+    u64 sum = 0, longest = 0;
     for (u32 i = 0; i < 12; i++) {
         u64 start = boot_clock_ns((u64)scale);
         u32 before = load(&progress);
         check(boot_call(BOOT_BLOCK_READ, (usize)&sync, sizeof sync) == BYTES, "blockprobe: timed read failed\n");
         u32 count = load(&progress) - before;
-        if (boot_clock_ns((u64)scale) - start >= 10000000) {
+        u64 elapsed = boot_clock_ns((u64)scale) - start;
+        sum += elapsed;
+        if (elapsed > longest) longest = elapsed;
+        if (elapsed >= 10000000) {
             check(count >= 64, "blockprobe: concurrent syscalls stalled during synchronous read\n");
             measured++;
         }
     }
     check(measured >= 3, "blockprobe: test device did not throttle reads\n");
+    check(!boot_call(BOOT_CPU_INFO, (usize)&after_info, sizeof after_info), "blockprobe: inspect CPU counters\n");
+    COMMAND_TEXT("blockprobe: sleeps=");
+    command_decimal(after_info.block_sleeps[0] - before_info.block_sleeps[0]);
+    COMMAND_TEXT(" polls=");
+    command_decimal(after_info.block_polls[0] - before_info.block_polls[0]);
+    COMMAND_TEXT(" total_ns=");
+    command_decimal(sum);
+    COMMAND_TEXT(" max_ns=");
+    command_decimal(longest);
+    COMMAND_TEXT("\n");
 }
 
 static void verify(bool pristine) {

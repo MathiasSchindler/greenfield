@@ -11,6 +11,8 @@ assert(qemu && Number.isInteger(duration) && duration > 0 && duration <= 600);
 const signal = AbortSignal.timeout(duration * 1000);
 const mac = Buffer.of(2, 0, 0, 0, 0, 1), guestMac = Buffer.of(2, 0, 0, 0, 0, 2);
 const ip = 0x0a000202, guestIp = 0x0a00020f, port = 19000, workers = 3, rounds = 24;
+const compete = process.env.KERNEL_NET_AP_COMPETE === "1";
+const fifo = process.env.KERNEL_NET_WAKE_FIFO === "1";
 const fixture = createServer().listen(0, "127.0.0.1");
 await once(fixture, "listening", { signal });
 const connected = once(fixture, "connection", { signal });
@@ -72,7 +74,7 @@ try {
         } catch (error) { failure ??= error; }
     });
     await until(() => output.includes("greenfield> "), "shell", 5000);
-    guest.stdin.write("netprobe ap-rx\n");
+    guest.stdin.write(compete ? "netprobe ap-rx-busy\n" : "netprobe ap-rx\n");
     await until(() => output.includes("AP receive burst ready\n"), "AP listeners", 5000);
     const prefix = Buffer.concat(Array.from({ length: 10 }, () => request(0, 0)));
     for (; seq < rounds; seq++) {
@@ -90,6 +92,13 @@ try {
     const stats = /AP receive handoffs=(\d+) repolls=(\d+)\n/.exec(output);
     assert(stats && Number(stats[1]) > 0, "no remote waiter was made runnable by RX delivery");
     assert(Number(stats[2]) > 0, "no pinned receiver repolled its queued descriptors immediately");
+    if (compete) {
+        const wakes = /CPU 2 wakes=(\d+) preferred=(\d+) mean_ns=(\d+) max_ns=(\d+)\n/.exec(output);
+        assert(wakes && Number(wakes[1]) > 0, "no RX wake latency samples");
+        assert(fifo ? Number(wakes[2]) === 0 : Number(wakes[2]) > 0, "unexpected RX preference count");
+        console.log(JSON.stringify({ policy: fifo ? "fifo" : "bounded-rx-preference", samples: Number(wakes[1]),
+            preferred: Number(wakes[2]), meanWaitNs: Number(wakes[3]), maxWaitNs: Number(wakes[4]) }));
+    }
     guest.stdin.end("shutdown\n");
     assert.equal((await exited)[0], 33);
     assert.ifError(failure);

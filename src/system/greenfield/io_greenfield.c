@@ -1,6 +1,5 @@
-#include "io.h"
+#include "io_greenfield.h"
 #include "kernel_boot.h"
-#include "tcp_greenfield.h"
 #ifdef GREENFIELD_DOCS_NVME
 #include "crypto/sha256.h"
 #endif
@@ -22,6 +21,7 @@ typedef struct Pending {
 
 struct Io {
     Pending *slots;
+    TcpLoop *tcp;
     u32 depth, cursor;
 };
 
@@ -265,11 +265,20 @@ i64 io_listen_loopback(unsigned short *port) {
 }
 
 Io *io_create(Arena *arena, u32 depth) {
+    return io_create_with_tcp(arena, depth, tcp_default_loop());
+}
+
+Io *io_create_with_tcp(Arena *arena, u32 depth, TcpLoop *loop) {
     if (!depth || depth > 64) die("invalid guest I/O depth");
     Io *io = new(arena, Io);
     io->slots = new_array(arena, Pending, depth + 1);
     io->depth = depth;
+    io->tcp = loop;
     return io;
+}
+
+i64 io_listen_shared(Io *io, u16 port, u32 cpu_mask) {
+    return tcp_loop_listen_shared(io->tcp, port, cpu_mask) ? LISTENER : -19;
 }
 
 static void file_op(IoOp *op) {
@@ -302,7 +311,7 @@ static void file_op(IoOp *op) {
     op->result = op->len;
 }
 
-static bool advance(Pending *pending) {
+static bool advance(Io *io, Pending *pending) {
     IoOp *op = pending->op;
     i64 result;
     switch (op->kind) {
@@ -330,16 +339,16 @@ static bool advance(Pending *pending) {
         return true;
     case IO_ACCEPT:
         if (op->handle != LISTENER) die("invalid guest listener");
-        result = tcp_accept();
+        result = tcp_loop_accept(io->tcp);
         break;
-    case IO_RECV: result = op->len ? tcp_recv(op->handle, op->buf, op->len) : 0; break;
+    case IO_RECV: result = op->len ? tcp_loop_recv(io->tcp, op->handle, op->buf, op->len) : 0; break;
     case IO_SEND: {
         if (pending->loaned) {
-            result = pending->cancelled ? TCP_CLOSED : tcp_loan_done(op->handle);
+            result = pending->cancelled ? TCP_CLOSED : tcp_loop_loan_done(io->tcp, op->handle);
             if (result == TCP_AGAIN) break;
             const void *body = op->send_tail_len ? op->send_tail : op->buf;
             i64 busy = boot_call(BOOT_NET_TX_PENDING, (usize)body, pending->loaned);
-            if (busy < 0) tcp_transport_error(busy);
+            if (busy < 0) tcp_loop_transport_error(io->tcp, busy);
             if (busy) return false; /* Do not recycle buffers while their DMA status is unknown. */
             if (pending->cancelled) {
                 op->status = IO_ERR_CANCELLED;
@@ -350,17 +359,17 @@ static bool advance(Pending *pending) {
         }
         if (op->send_tail_len) {
             u32 prefix = op->len - op->send_tail_len;
-            result = tcp_send(op->handle, op->buf, prefix);
+            result = tcp_loop_send(io->tcp, op->handle, op->buf, prefix);
             if (result != (i64)prefix) break;
             pending->prefix_sent = (u64)result;
         }
         const void *body = op->send_tail_len ? op->send_tail : op->buf;
         u32 len = op->send_tail_len ? op->send_tail_len : op->len;
         if ((op->send_loan || op->send_tail_len) && len >= 4096) {
-            result = tcp_send_loan(op->handle, body, len);
+            result = tcp_loop_send_loan(io->tcp, op->handle, body, len);
             if (result > 0) { pending->loaned = (u64)result; return false; }
         } else {
-            result = len ? tcp_send(op->handle, body, len) : 0;
+            result = len ? tcp_loop_send(io->tcp, op->handle, body, len) : 0;
         }
         if (pending->prefix_sent && result == TCP_AGAIN) result = 0;
         if (result >= 0) result += (i64)pending->prefix_sent;
@@ -377,7 +386,7 @@ static bool advance(Pending *pending) {
             vm_release(journal, JOURNAL_CAP);
             journal = 0;
             journal_len = 0;
-        } else tcp_close(op->handle);
+        } else tcp_loop_close(io->tcp, op->handle);
         return true;
     default: die("unsupported guest I/O operation");
     }
@@ -415,7 +424,7 @@ bool io_submit(Io *io, IoOp *op) {
         if (!target) die("invalid guest I/O cancel target");
         if (!target->ready) {
             if (target->loaned) {
-                tcp_abort_loan(target->op->handle);
+                tcp_loop_abort_loan(io->tcp, target->op->handle);
                 target->cancelled = true;
 #ifdef GREENFIELD_DOCS_NVME
             } else if (sync_owner == target) {
@@ -433,7 +442,7 @@ bool io_submit(Io *io, IoOp *op) {
     }
     Pending *pending = &io->slots[i];
     *pending = (Pending){.op = op};
-    pending->ready = cancel || advance(pending);
+    pending->ready = cancel || advance(io, pending);
     return true;
 }
 
@@ -445,15 +454,15 @@ u32 io_wait_until(Io *io, IoOp **done, u32 max, u64 deadline) {
         for (u32 i = 0; i < io->depth; i++) {
             Pending *p = &io->slots[i];
             if (p->op && !p->ready && p->op->kind == IO_RECV)
-                p->read_posted = tcp_post_read(p->op->handle, p->op->buf, p->op->len, &p->direct_rx);
+                p->read_posted = tcp_loop_post_read(io->tcp, p->op->handle, p->op->buf, p->op->len, &p->direct_rx);
         }
 #endif
-        tcp_pump();
+        tcp_loop_pump(io->tcp);
 #ifdef GREENFIELD_TCP_DIRECT_RX
         for (u32 i = 0; i < io->depth; i++) {
             Pending *p = &io->slots[i];
             if (!p->read_posted) continue;
-            tcp_end_read(p->op->handle);
+            tcp_loop_end_read(io->tcp, p->op->handle);
             p->read_posted = false;
             if (!p->direct_rx) continue;
             p->op->result = p->direct_rx;
@@ -466,7 +475,7 @@ u32 io_wait_until(Io *io, IoOp **done, u32 max, u64 deadline) {
         for (u32 n = 0; n < slots && count < max; n++) {
             u32 i = (io->cursor + n) % slots;
             Pending *p = &io->slots[i];
-            if (p->op && (p->ready || advance(p))) {
+            if (p->op && (p->ready || advance(io, p))) {
                 p->op->state = IO_DONE;
                 done[count++] = p->op;
                 p->op = 0;
@@ -475,7 +484,7 @@ u32 io_wait_until(Io *io, IoOp **done, u32 max, u64 deadline) {
         io->cursor = (io->cursor + 1) % slots;
         u64 now = time_ns();
         if (count || (deadline && now >= deadline)) return count;
-        u64 at = tcp_deadline();
+        u64 at = tcp_loop_deadline(io->tcp);
         if (!at || (deadline && deadline < at)) at = deadline;
 #if defined(GREENFIELD_DOCS_TLS) || defined(GREENFIELD_DOCS_NVME)
         for (u32 i = 0; i < io->depth; i++) {
@@ -500,12 +509,13 @@ u32 io_wait_until(Io *io, IoOp **done, u32 max, u64 deadline) {
             continue;
         }
 #endif
-        if (!tcp_available()) {
+        if (!tcp_loop_available(io->tcp)) {
+            if (io->tcp != tcp_default_loop()) die("guest shared listener: network transport unavailable");
             sleep_ns(min_size(delay, 250000000));
             continue;
         }
         i64 slept = boot_call(BOOT_NET_IDLE, (usize)delay, 0);
-        if (slept) tcp_transport_error(slept);
+        if (slept) tcp_loop_transport_error(io->tcp, slept);
     }
 }
 

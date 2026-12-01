@@ -472,9 +472,12 @@ tlb_entry:
     jz 1f
     swapgs
 1:  push %rax
+    push %rcx
+    movl %gs:CPU_TLB_REQUEST, %ecx
     mov %cr3, %rax
     mov %rax, %cr3
-    movl $0, %gs:CPU_TLB_PENDING
+    movl %ecx, %gs:CPU_TLB_ACK
+    pop %rcx
     pop %rax
     testb $3, 8(%rsp)
     jz .Llapic_eoi

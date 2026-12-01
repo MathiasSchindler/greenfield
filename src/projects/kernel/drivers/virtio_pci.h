@@ -19,6 +19,8 @@ typedef struct VirtioPci {
 
 typedef struct VirtioQueue {
     volatile u16 *notify;
+    IrqHandler *wake;
+    void *wake_context;
     u64 interrupts;
     u16 index, vector_index;
 } VirtioQueue;

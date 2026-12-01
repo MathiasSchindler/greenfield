@@ -125,15 +125,22 @@ i64 virtio_net_pin(const void *owner, u32 cpu, usize pair) {
     return 0;
 }
 
-void virtio_net_arm(void) {
+static bool receive_owned(const Pair *p, u32 cpu) {
+    return cpu == BOOT_THREAD_ANY || (p->affinity_owner && p->affinity_cpu == cpu);
+}
+
+static void arm_on(u32 cpu) {
     if ((!irq && !virtio_net_msi()) || blocked) return;
     for (u16 i = 0; i < pair_count; i++) {
         Pair *p = &pairs[i];
+        if (!receive_owned(p, cpu)) continue;
         set_interrupt(&p->dma->rx, p->rx_seen, true);
         set_interrupt(&p->dma->tx, p->tx_seen, p->tx_wait || completion_wait);
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
+
+void virtio_net_arm(void) { arm_on(BOOT_THREAD_ANY); }
 
 void virtio_net_disarm(void) {
     completion_ready = false;
@@ -334,11 +341,12 @@ static void release_rx(Pair *p) {
     p->dma->rx.avail[p->rx_added++ % QUEUE] = (u16)p->dma->rx.used[p->rx_seen++ % QUEUE].id;
 }
 
-i64 virtio_net_rx_peek(u8 **frame) {
+static i64 rx_peek_on(u32 cpu, u8 **frame) {
     if (!active) return BOOT_INVALID;
     for (u16 i = 0; i < pair_count; i++) {
         u16 which = (u16)((rx_selected + i) % pair_count);
         Pair *p = &pairs[which];
+        if (!receive_owned(p, cpu)) continue;
         for (usize n = 0; n < RX_BUFFERS; n++) {
             u16 used = __atomic_load_n(&p->dma->rx.used_index, __ATOMIC_ACQUIRE);
             if (p->rx_seen == used) break;
@@ -356,6 +364,8 @@ i64 virtio_net_rx_peek(u8 **frame) {
     }
     return 0;
 }
+
+i64 virtio_net_rx_peek(u8 **frame) { return rx_peek_on(BOOT_THREAD_ANY, frame); }
 
 void virtio_net_rx_release(void) {
     release_rx(&pairs[rx_selected]);
@@ -574,12 +584,16 @@ u32 virtio_net_generation(void) {
 
 bool virtio_net_ready(void) { return !active || blocked || virtio_net_rx_ready() || virtio_net_tx_ready(); }
 
-bool virtio_net_rx_ready(void) {
+static bool rx_ready_on(u32 cpu) {
     if (!active || blocked) return false;
-    for (u16 i = 0; i < pair_count; i++)
-        if (pairs[i].rx_seen != load_acquire(&pairs[i].dma->rx.used_index)) return true;
+    for (u16 i = 0; i < pair_count; i++) {
+        const Pair *p = &pairs[i];
+        if (receive_owned(p, cpu) && p->rx_seen != load_acquire(&p->dma->rx.used_index)) return true;
+    }
     return false;
 }
+
+bool virtio_net_rx_ready(void) { return rx_ready_on(BOOT_THREAD_ANY); }
 
 bool virtio_net_tx_ready(void) {
     if (!active || blocked) return false;
@@ -610,4 +624,5 @@ const NetDeviceOps virtio_net_device = {
     .tx_ready = virtio_net_tx_ready, .deadline = virtio_net_deadline, .rx_peek = virtio_net_rx_peek,
     .rx_release = virtio_net_rx_release, .write = virtio_net_write, .kick = virtio_net_kick,
     .stat = virtio_net_stat, .pin = virtio_net_pin, .pinned = virtio_net_pinned,
+    .rx_ready_on = rx_ready_on, .rx_peek_on = rx_peek_on, .arm_on = arm_on,
 };

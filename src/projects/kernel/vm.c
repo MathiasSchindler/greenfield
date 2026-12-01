@@ -788,7 +788,7 @@ usize user_physical(const VmSpace *s, usize addr) {
     return user_leaf_physical(*pte, addr);
 }
 
-bool user_range(const VmSpace *s, usize start, usize len, bool write) {
+static bool user_range_mapped(const VmSpace *s, usize start, usize len, bool write) {
     if (!len) return true;
     if (!((start >= USER_IMAGE && start < USER_ARGS + PAGE && len <= USER_ARGS + PAGE - start) ||
           (start >= USER_HEAP && start < USER_HEAP_LIMIT && len <= USER_HEAP_LIMIT - start) ||
@@ -815,21 +815,49 @@ bool user_image_readonly(const VmSpace *s, usize start, usize len) {
 }
 #endif
 
+/* Access to mutable mappings stays serialized across validation and copying. */
+static void mappings_enter(const VmSpace *s) {
+    if (s->mapping_lock)
+        while (__atomic_test_and_set(s->mapping_lock, __ATOMIC_ACQUIRE)) kernel_relax();
+}
+
+static void mappings_leave(const VmSpace *s) {
+    if (s->mapping_lock) release(s->mapping_lock);
+}
+
+bool user_range(const VmSpace *s, usize start, usize len, bool write) {
+    mappings_enter(s);
+    bool valid = user_range_mapped(s, start, len, write);
+    mappings_leave(s);
+    return valid;
+}
+
 extern bool user_copy_raw(void *dst, const void *src, usize len);
 extern bool user_read_word(u32 *dst, const void *src);
 extern bool smap_test_read(usize src);
 
 bool copy_from_user(const VmSpace *s, void *dst, usize src, usize len) {
-    return !len || (user_range(s, src, len, false) && user_copy_raw(dst, (const void *)src, len));
+    if (!len) return true;
+    mappings_enter(s);
+    bool copied = user_range_mapped(s, src, len, false) && user_copy_raw(dst, (const void *)src, len);
+    mappings_leave(s);
+    return copied;
 }
 
 bool copy_to_user(const VmSpace *s, usize dst, const void *src, usize len) {
-    return !len || (user_range(s, dst, len, true) && user_copy_raw((void *)dst, src, len));
+    if (!len) return true;
+    mappings_enter(s);
+    bool copied = user_range_mapped(s, dst, len, true) && user_copy_raw((void *)dst, src, len);
+    mappings_leave(s);
+    return copied;
 }
 
 bool user_read32(const VmSpace *s, usize src, u32 *out) {
-    return !(src % sizeof *out) && user_range(s, src, sizeof *out, false) &&
-           user_read_word(out, (const void *)src);
+    if (src % sizeof *out) return false;
+    mappings_enter(s);
+    bool copied = user_range_mapped(s, src, sizeof *out, false) && user_read_word(out, (const void *)src);
+    mappings_leave(s);
+    return copied;
 }
 
 bool user_fixed_word(const VmSpace *s, usize addr) {
@@ -941,10 +969,10 @@ static void reclaim_mappings(VmSpace *s, u64 *table, u32 level, usize start, usi
         }
         if (pte & PTE_PRESENT) continue;
         *entry = 0;
-        if (huge) { free_huge(page); s->user_pages -= HUGE_PAGES; }
+        if (huge) { free_huge(page); __atomic_sub_fetch(&s->user_pages, HUGE_PAGES, __ATOMIC_RELAXED); }
         else {
             page_free(page);
-            if (level == 12) s->user_pages--;
+            if (level == 12) __atomic_sub_fetch(&s->user_pages, 1, __ATOMIC_RELAXED);
         }
     }
 }
@@ -968,7 +996,7 @@ static bool commit_range(VmSpace *s, usize start, usize end, bool huge) {
                 u64 *page = huge_page();
                 if (page) {
                     __atomic_store_n(pde, physical(page) | flags | PDE_LARGE, __ATOMIC_RELEASE);
-                    s->user_pages += HUGE_PAGES;
+                    __atomic_add_fetch(&s->user_pages, HUGE_PAGES, __ATOMIC_RELAXED);
                     addr += LARGE_PAGE;
                     continue;
                 }
@@ -978,7 +1006,7 @@ static bool commit_range(VmSpace *s, usize start, usize end, bool huge) {
         u64 *page = pte ? page_try_alloc() : 0;
         if (!page) goto fail;
         __atomic_store_n(pte, physical(page) | flags, __ATOMIC_RELEASE);
-        s->user_pages++;
+        __atomic_add_fetch(&s->user_pages, 1, __ATOMIC_RELAXED);
         addr += PAGE;
     }
     return true;
@@ -990,10 +1018,13 @@ fail:
 usize vm_thread_stack(VmSpace *s, u32 slot) {
     if (slot >= USER_THREAD_SLOTS) return 0;
     usize top = USER_THREAD_BASE + ((usize)slot + 1) * USER_THREAD_STRIDE;
-    return commit_range(s, top - USER_THREAD_STACK, top, true) ? top : 0;
+    mappings_enter(s);
+    bool committed = commit_range(s, top - USER_THREAD_STACK, top, true);
+    mappings_leave(s);
+    return committed ? top : 0;
 }
 
-i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
+static i64 change_mappings(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
     if (!size || start % VM_GRANULE || size % VM_GRANULE ||
         start < USER_HEAP || start >= USER_HEAP_LIMIT || size > USER_HEAP_LIMIT - start)
         return BOOT_INVALID;
@@ -1036,5 +1067,12 @@ i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
         addr = (addr | (((usize)1 << level) - 1)) + 1;
     }
     return commit_range(s, start, end, true) ? 0 : BOOT_NO_SPACE;
+}
+
+i64 vm_change(VmSpace *s, bool may_net, u64 op, usize start, usize size) {
+    mappings_enter(s);
+    i64 result = change_mappings(s, may_net, op, start, size);
+    mappings_leave(s);
+    return result;
 }
 

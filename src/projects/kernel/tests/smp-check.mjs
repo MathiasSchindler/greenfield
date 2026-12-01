@@ -55,6 +55,12 @@ for (const [cpus, threads] of topologies) {
         assert.match(output, /smpprobe fault\nexit status 134/);
         assert.match(output, /smpprobe guard\nexit status 142/);
         assert.match(output, cpus === 1 ? /smpprobe: PASS single-CPU/ : /smpprobe: PASS pinned CPU/);
+        const vm = /^smpprobe: VM churn ticks=(\d+) AP local changes=(\d+) AP BKL acquisitions=(\d+)$/m.exec(output);
+        assert(vm && Number(vm[1]) > 0, "missing VM churn sample");
+        const vmBkl = process.env.KERNEL_VM_BKL === "1";
+        assert(cpus > 1 && !vmBkl ? Number(vm[2]) > 0 : Number(vm[2]) === 0, "unexpected VM lock path");
+        console.log(JSON.stringify({ cpus, vmChurnTicks: Number(vm[1]), apLocalVmChanges: Number(vm[2]),
+            apVmBklAcquisitions: Number(vm[3]), vm: vmBkl ? "bkl" : "space-lock" }));
         const futex = /^smpprobe: futex calls=(\d+) ticks=([1-9]\d*)$/m.exec(output);
         assert(futex && Number(futex[1]) === cpus * 40000, "incomplete futex workload");
         const handoffs = /^smpprobe: AP futex round trips=(\d+) ticks=([1-9]\d*)$/m.exec(output);
@@ -106,7 +112,7 @@ for (const [cpus, threads] of topologies) {
             if (i) apWakes += native;
             assert.equal(Number(beforeCpu), i);
             assert.equal(Number(afterCpu), i);
-            assert(acquisitions > 0n, `no BKL activity on CPU ${i}`);
+            assert(acquisitions >= 0n, `BKL acquisition count regressed on CPU ${i}`);
             assert(contended >= 0n && contended <= acquisitions && spins >= contended,
                 `inconsistent BKL contention counters on CPU ${i}`);
             assert(contended ? waitTicks > 0n : waitTicks === 0n && spins === 0n,

@@ -434,7 +434,7 @@ bool net_owner_ready(const Space *space, u32 cpu) {
 }
 
 static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool stop_on_delivery,
-                    NetFrameTiming *timing) {
+                    NetFrameTiming *timing, u32 rx_cpu) {
     u32 receiver = space ? endpoint_cpu() : BOOT_THREAD_ANY;
 #ifndef GREENFIELD_DOCS_BENCH_TRACE
     (void)timing;
@@ -463,7 +463,7 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
     }
     while (*budget) {
         u8 *p;
-        i64 n = nic->rx_peek(&p);
+        i64 n = rx_cpu == BOOT_THREAD_ANY ? nic->rx_peek(&p) : nic->rx_peek_on(rx_cpu, &p);
         if (n <= 0) {
 #ifdef GREENFIELD_DOCS_BENCH_TRACE
             rx_irq_at = 0;
@@ -567,9 +567,24 @@ void net_distribute(usize budget, bool stop_on_delivery) {
         traffic.empty_polls++;
         return;
     }
-    (void)net_read(0, 0, 0, &budget, stop_on_delivery, 0);
+    (void)net_read(0, 0, 0, &budget, stop_on_delivery, 0, BOOT_THREAD_ANY);
     if (!budget && net_rx_ready()) traffic.budget_hits++;
     nic->kick();
+}
+
+bool net_poll_pinned_rx(u32 cpu) {
+    if (!nic->rx_ready_on || !nic->rx_peek_on || !nic->arm_on)
+        panic("network: pinned queue has no polling operations");
+    traffic.polls++;
+    usize budget = NET_RX_BUDGET;
+    if (nic->rx_ready_on(cpu)) {
+        (void)net_read(0, 0, 0, &budget, false, 0, cpu);
+        nic->kick();
+    } else traffic.empty_polls++;
+    nic->arm_on(cpu);
+    bool stale = nic->rx_ready_on(cpu);
+    if (!budget && stale) traffic.budget_hits++;
+    return stale;
 }
 
 void net_interrupt_ack(void) {
@@ -719,7 +734,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
 #endif
         if (read) {
             usize budget = 16;
-            status = net_read(current, arg, len, &budget, false, 0);
+            status = net_read(current, arg, len, &budget, false, 0, BOOT_THREAD_ANY);
             nic->kick();
         } else {
             status = nic->write(bytes, len);
@@ -769,7 +784,7 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
             usize payload = slot + __builtin_offsetof(BootNetFrame, bytes);
             if (read) {
                 NetFrameTiming timing = {0};
-                result = net_read(current, payload, sizeof bytes, &budget, false, &timing);
+                result = net_read(current, payload, sizeof bytes, &budget, false, &timing, BOOT_THREAD_ANY);
                 if (result <= 0) break;
                 u32 received = (u32)result;
                 if (!copy_to_user(&current->vm, slot, &received, sizeof received)) {

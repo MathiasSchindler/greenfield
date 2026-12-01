@@ -490,7 +490,7 @@ kernel-rtl815x-check:
 kernel-tcp-host-check kernel-tcp-fuzz kernel-tcp-ipv6-check:
 	$(MAKE) -C src/projects/kernel $@
 
-.PHONY: kernel-gnd-check kernel-gnd-run kernel-block-check
+.PHONY: kernel-gnd-check kernel-gnd-run kernel-gnd-latency kernel-block-check
 kernel-block-check:
 	$(MAKE) -C src/projects/kernel $@
 
@@ -498,7 +498,7 @@ kernel-block-check:
 kernel-docs-tls-check kernel-docs-https-bench:
 	$(MAKE) -C src/projects/kernel $@ KERNEL_DOCS_TLS=1
 
-kernel-gnd-check kernel-gnd-run:
+kernel-gnd-check kernel-gnd-run kernel-gnd-latency:
 	$(MAKE) -C src/projects/kernel $@ KERNEL_GND=1 $(if $(GND_SNAPSHOT),GND_SNAPSHOT="$(abspath $(GND_SNAPSHOT))")
 
 .PHONY: kernel-minecraft-run kernel-minecraft-check

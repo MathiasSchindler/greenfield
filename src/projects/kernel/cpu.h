@@ -59,7 +59,7 @@ typedef struct Cpu {
     u32 work_ipis, id;
     bool smap, tsc_deadline;
     u32 timer_hz;
-    u32 tlb_pending;
+    u32 tlb_request, tlb_ack;
     struct Space *current;
     struct VmSpace *active_vm;
     struct KernelThread *thread;
@@ -83,12 +83,16 @@ typedef struct Cpu {
     u64 futex_native_wakes, futex_ap_parks;
     u64 ap_local_renewals, ap_local_switches, ap_local_stops;
     u64 bkl_contended, bkl_wait_ticks;
+    u64 rx_wake_samples, rx_wake_ticks, rx_wake_max, rx_wake_preferred;
+    u64 block_sleeps, block_polls;
+    u64 vm_local_changes;
 } Cpu;
 _Static_assert(__builtin_offsetof(Cpu, syscall_stack) == CPU_SYSCALL_STACK &&
                __builtin_offsetof(Cpu, self) == CPU_SELF &&
                __builtin_offsetof(Cpu, work_ipis) == CPU_WORK_IPIS &&
                __builtin_offsetof(Cpu, id) == CPU_ID &&
-               __builtin_offsetof(Cpu, tlb_pending) == CPU_TLB_PENDING &&
+               __builtin_offsetof(Cpu, tlb_request) == CPU_TLB_REQUEST &&
+               __builtin_offsetof(Cpu, tlb_ack) == CPU_TLB_ACK &&
                __builtin_offsetof(Cpu, smap) == CPU_SMAP, "CPU assembly offsets");
 
 enum { WORK_VECTOR = 0xf0, DISPATCH_VECTOR = 0xf1, QUANTUM_VECTOR = 0xf2, LAPIC_SPURIOUS = 0xff };

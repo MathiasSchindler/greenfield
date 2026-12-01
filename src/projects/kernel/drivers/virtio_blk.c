@@ -23,6 +23,7 @@ _Static_assert(sizeof(Desc) == 16 && sizeof(Header) == 16, "virtio block layout"
 typedef struct BlockQueue {
     DmaBuffer ring, bounce, command;
     VirtioQueue completion;
+    BlockWait wait;
     u16 seen, size;
     const VmSpace *owner;
     u64 token, deadline;
@@ -55,6 +56,7 @@ void block_shutdown(void) {
     if (!stopped) serial_text("kernel: virtio-blk reset unconfirmed; DMA pages quarantined\n");
     for (u16 i = 0; i < MAX_BLOCK_QUEUES; i++) {
         BlockQueue *q = &queues[i];
+        block_irq_wake(&q->wait);
         dma_release(&q->ring, stopped);
         dma_release(&q->bounce, stopped);
         dma_release(&q->command, stopped);
@@ -145,6 +147,8 @@ i64 block_size(void) {
             if (size < 4 || (size & (size - 1)) || !map_queue(q, size))
                 return fail("kernel: virtio-blk DMA queue unavailable\n");
             usize avail = size * sizeof(Desc), used = used_offset(size);
+            q->completion.wake = block_irq_wake;
+            q->completion.wake_context = &q->wait;
             if (!virtio_queue_init(&modern, &q->completion, i, size, cpu,
                     dma_address(&q->ring, 0, avail), dma_address(&q->ring, avail, used - avail),
                     dma_address(&q->ring, used, q->ring.size - used)))
@@ -295,9 +299,16 @@ i64 block_read(const VmSpace *vm, usize offset, usize dst, usize size_bytes) {
         i64 token = block_submit(vm, &submit);
         if (token < 0) return token;
         BootBlockCollect req = {.token = (u64)token, .buffer = (void *)(dst + done), .size = take};
+        BlockQueue *q = 0;
+        for (u16 i = 0; i < queue_count; i++)
+            if (queues[i].token == (u64)token) { q = &queues[i]; break; }
+        if (!q) panic("virtio-blk: issued token has no queue");
+        bool irq = modern.common != 0;
+        block_wait_arm(&q->wait, irq);
         i64 rc;
         while ((rc = block_collect(vm, &req)) == BOOT_BLOCK_BUSY)
-            interrupt_poll_unlocked();
+            block_wait_pause(irq, q->deadline);
+        block_wait_disarm(&q->wait, irq);
         if (rc < 0) return rc;
         done += take;
     }

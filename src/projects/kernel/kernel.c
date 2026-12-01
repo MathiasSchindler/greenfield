@@ -776,6 +776,13 @@ static void cpu_info(BootCpuInfo *out) {
         info.bkl_spins[i] = cpu->bkl_spins;
         info.bkl_contended[i] = cpu->bkl_contended;
         info.bkl_wait_ticks[i] = cpu->bkl_wait_ticks;
+        info.rx_wake_samples[i] = load_relaxed(&cpu->rx_wake_samples);
+        info.rx_wake_ticks[i] = load_relaxed(&cpu->rx_wake_ticks);
+        info.rx_wake_max[i] = load_relaxed(&cpu->rx_wake_max);
+        info.rx_wake_preferred[i] = load_relaxed(&cpu->rx_wake_preferred);
+        info.block_sleeps[i] = cpu->block_sleeps;
+        info.block_polls[i] = cpu->block_polls;
+        info.vm_local_changes[i] = load_relaxed(&cpu->vm_local_changes);
         info.futex_fast_waits[i] = load_relaxed(&cpu->futex_fast_waits);
         info.futex_fast_wakes[i] = load_relaxed(&cpu->futex_fast_wakes);
         info.futex_native_wakes[i] = load_relaxed(&cpu->futex_native_wakes);
@@ -887,10 +894,11 @@ Cpu *current_cpu(void) {
 }
 
 static void tlb_local(Cpu *cpu) {
-    if (!load_acquire(&cpu->tlb_pending)) return;
+    u32 request = load_acquire(&cpu->tlb_request);
+    if (load_relaxed(&cpu->tlb_ack) == request) return;
     u64 cr3;
     __asm__ volatile("mov %%cr3,%0; mov %0,%%cr3" : "=r"(cr3) :: "memory");
-    store_release(&cpu->tlb_pending, 0);
+    store_release(&cpu->tlb_ack, request);
 }
 
 void kernel_relax(void) {
@@ -939,6 +947,59 @@ void interrupt_poll_unlocked(void) {
     kernel_lock(cpu);
 }
 
+#ifdef GREENFIELD_BLOCK
+void block_irq_wake(void *context) {
+    BlockWait *wait = context;
+    u32 remote = load_acquire(&wait->cpus) & ~(1u << current_cpu()->id);
+    for (; remote; remote &= remote - 1) thread_kick((u32)__builtin_ctz(remote));
+}
+
+#ifdef GREENFIELD_BLOCK_BUSY_POLL
+enum { block_sleep_enabled = false };
+#else
+enum { block_sleep_enabled = true };
+#endif
+
+void block_wait_arm(BlockWait *wait, bool irq) {
+    if (irq && block_sleep_enabled) __atomic_fetch_or(&wait->cpus, 1u << current_cpu()->id, __ATOMIC_SEQ_CST);
+}
+
+void block_wait_disarm(BlockWait *wait, bool irq) {
+    if (irq && block_sleep_enabled) __atomic_fetch_and(&wait->cpus, ~(1u << current_cpu()->id), __ATOMIC_RELEASE);
+}
+
+void block_wait_pause(bool irq, u64 deadline) {
+    Cpu *cpu = current_cpu();
+    if (!irq || !block_sleep_enabled) {
+        cpu->block_polls++;
+        interrupt_poll_unlocked();
+        return;
+    }
+    u64 now = clock_ns();
+    if (now >= deadline) return;
+    u64 ns = min_size(deadline - now, 1000000000);
+    cpu->block_sleeps++;
+    if (cpu->tsc_deadline) {
+        u64 prior = rdmsr(0x6e0), start = boot_tsc();
+        u64 fallback = start + (ns * BOOT_CLOCK_UNIT + clock_scale - 1) / clock_scale;
+        bool override = !prior || fallback < prior;
+        if (override) wrmsr(0x6e0, fallback);
+        interrupt_wait();
+        if (override) wrmsr(0x6e0, prior);
+    } else {
+        u32 prior = lapic_read(0x390);
+        u64 prior_ns = (u64)prior * 1000000000 / cpu->timer_hz;
+        bool override = !prior || ns < prior_ns;
+        if (override) lapic_timer(ns);
+        interrupt_wait();
+        if (override) {
+            u64 elapsed = clock_ns() - now;
+            lapic_timer(prior ? (elapsed < prior_ns ? prior_ns - elapsed : 1) : 0);
+        }
+    }
+}
+#endif
+
 void thread_kick(u32 cpu_index) {
     lapic_send(cpu_at(cpu_index)->apic_id, THREAD_VECTOR);
 }
@@ -946,17 +1007,20 @@ void thread_kick(u32 cpu_index) {
 void tlb_shootdown(u32 cpus) {
     if (!cpus) return;
     Cpu *local = current_cpu();
+    u32 tickets[BOOT_MAX_CPUS];
     for (u32 bits = cpus; bits; bits &= bits - 1) {
         Cpu *target = cpu_at((u32)__builtin_ctz(bits));
-        store_release(&target->tlb_pending, 1);
+        tickets[target->id] = __atomic_add_fetch(&target->tlb_request, 1, __ATOMIC_ACQ_REL);
         if (target == local) tlb_local(local);
         else lapic_send(target->apic_id, TLB_VECTOR);
     }
     u64 start = clock_ns();
     for (u32 bits = cpus; bits; bits &= bits - 1) {
         Cpu *target = cpu_at((u32)__builtin_ctz(bits));
-        while (load_acquire(&target->tlb_pending)) {
+        /* Outstanding tickets are bounded by the CPU count, even across wrap. */
+        while (load_acquire(&target->tlb_ack) - tickets[target->id] >= 0x80000000u) {
             if (clock_ns() - start > 1000000000) panic("TLB shootdown acknowledgement timed out");
+            tlb_local(local);
             cpu_relax();
         }
     }
@@ -1609,14 +1673,20 @@ SysFrame *kernel_call(usize arg, usize len, SysFrame *frame, Cpu *cpu) {
         SysFrame *next = thread_futex_park_ap(cpu, frame, arg, len);
         if (next) return next;
     }
-    if (cpu->thread && !arg && !load(&cpu->current->thread_stopping)) {
+    if (cpu->thread && !load(&cpu->current->thread_stopping)) {
         /* Teardown waits for this running thread before destroying its VM. */
-        if (frame->rax == BOOT_VM_RESERVE) {
+        if (!arg && frame->rax == BOOT_VM_RESERVE) {
             frame->rax = (u64)vm_reserve_range(&cpu->current->vm, len);
             return frame;
         }
-        if (!len && (frame->rax == BOOT_CPU_ID || frame->rax == BOOT_CLOCK_SCALE)) {
+        if (!arg && !len && (frame->rax == BOOT_CPU_ID || frame->rax == BOOT_CLOCK_SCALE)) {
             frame->rax = frame->rax == BOOT_CPU_ID ? cpu->id : clock_scale;
+            return frame;
+        }
+        if (cpu->current->vm.mapping_lock && frame->rax >= BOOT_VM_COMMIT && frame->rax <= BOOT_VM_RELEASE) {
+            i64 status = vm_change(&cpu->current->vm, false, frame->rax, arg, len);
+            if (!status) __atomic_add_fetch(&cpu->vm_local_changes, 1, __ATOMIC_RELAXED);
+            frame->rax = (u64)status;
             return frame;
         }
     }

@@ -12,6 +12,9 @@ KERNEL_DOCS_PORT ?= 18443
 KERNEL_DOCS_BENCH ?= 0
 KERNEL_DOCS_BENCH_TRACE ?= 0
 KERNEL_NET_TX_FAULT ?= 0
+KERNEL_NET_WAKE_FIFO ?= 0
+KERNEL_BLOCK_BUSY_POLL ?= 0
+KERNEL_VM_BKL ?= 0
 KERNEL_NETWORK ?= off
 KERNEL_CPUS ?= 1
 KERNEL_THREADS ?= 1
@@ -251,6 +254,9 @@ endif
 ROOT := ../../..
 BUILD := $(ROOT)/build/kernel/x86_64$(if $(filter uefi,$(KERNEL_BOOT)),/uefi)$(if $(filter 1,$(KERNEL_UEFI_LENOVO_XHCI)),/lenovo-xhci)$(if $(filter 1,$(BOOT_TIMING)),/boot-timing)$(if $(filter 1,$(KERNEL_UEFI_FAULT)),/fault-test)$(if $(filter trap,$(KERNEL_UEFI_FAULT)),/trap-test)$(if $(filter 1,$(KERNEL_NET_TX_FAULT)),/net-tx-fault-test)$(if $(filter 1,$(KERNEL_GND)),/gnd)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_AP_READY)),/ap-ready)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_NET_WAKE_FIFO)),/net-wake-fifo)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BLOCK_BUSY_POLL)),/block-busy-poll)
+BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_VM_BKL)),/vm-bkl)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_SMP_TEST)),/smp-test)
 BUILD := $(BUILD)$(if $(filter 1,$(KERNEL_BLOCK_TEST)),/block-test)
 BUILD := $(BUILD)$(if $(filter nvme,$(KERNEL_BLOCK_TEST)),/nvme-test)
@@ -323,6 +329,8 @@ OBJECTS += $(BUILD)/dma.o $(BUILD)/$(if $(filter 1,$(KERNEL_DOCS_NVME)),nvme,vir
 KERNEL_FLAGS += -DGREENFIELD_BLOCK
 endif
 KERNEL_FLAGS += $(if $(filter 1 nvme,$(KERNEL_BLOCK_TEST)),-DGREENFIELD_BLOCK_TEST)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_BLOCK_BUSY_POLL)),-DGREENFIELD_BLOCK_BUSY_POLL)
+KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_VM_BKL)),-DGREENFIELD_VM_BKL)
 KERNEL_FLAGS += $(if $(filter 1,$(KERNEL_DOCS_NVME)),-DGREENFIELD_DOCS_NVME)
 ifeq ($(KERNEL_GND),1)
 KERNEL_FLAGS += -DGREENFIELD_GND
@@ -457,6 +465,18 @@ kernel-gnd-run: $(IMAGE)
 		-drive "if=none,id=gnddisk,format=raw,readonly=on,file=$(GND_DISK)" \
 		-device virtio-blk-pci,drive=gnddisk,disable-legacy=on,num-queues=2
 
+.PHONY: kernel-gnd-latency
+kernel-gnd-latency: $(IMAGE)
+	@test "$(KERNEL_BOOT)" = multiboot && test -f "$(GND_SNAPSHOT)" || \
+		{ echo 'Set GND_SNAPSHOT to a full snapshot and use Multiboot.' >&2; exit 2; }
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/snapshot.raw"; rmdir "$$tmp"' EXIT; \
+		node tests/gnd-disk.mjs "$(GND_SNAPSHOT)" "$$tmp/snapshot.raw"; \
+		for loops in 1 2 4; do \
+			KERNEL_GND_LATENCY=$$loops node tests/network-churn-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO) \
+				-drive "if=none,id=gnddisk,format=raw,readonly=on,file=$$tmp/snapshot.raw" \
+				-device virtio-blk-pci,drive=gnddisk,disable-legacy=on,num-queues=2; \
+		done
+
 kernel-gnd-check: $(IMAGE)
 ifeq ($(strip $(GND_SNAPSHOT)),)
 	$(MAKE) -C $(ROOT)/src/projects/gnd importer
@@ -464,7 +484,7 @@ endif
 	node tests/gnd-check.mjs "$(KERNEL_TIMEOUT)" "$(abspath $(ROOT)/build/gnd/gnd-import)" \
 		"$(GND_SNAPSHOT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
-kernel-gnd-run kernel-gnd-check:
+kernel-gnd-run kernel-gnd-check kernel-gnd-latency:
 	@printf '%s\n' 'GND checks require KERNEL_GND=1.' >&2; exit 2
 endif
 
@@ -536,7 +556,7 @@ kernel-net-check: $(IMAGE)
 
 .PHONY: kernel-net-ap-check kernel-net-flow-check
 kernel-net-ap-check: $(IMAGE)
-	node tests/net-ap-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+	KERNEL_NET_WAKE_FIFO=$(KERNEL_NET_WAKE_FIFO) node tests/net-ap-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
 kernel-net-flow-check: $(IMAGE)
 	node tests/net-flow-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
@@ -609,7 +629,7 @@ $(BUILD)/scheduler.o: scheduler.c $(KERNEL_PRIVATE_HEADERS) drivers/virtio_net.h
 	$(CC) $(CFLAGS) $(TIMING_FLAGS) $(KERNEL_FLAGS) -c $< -o $@
 
 $(BUILD)/thread.o: thread.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
-	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(KERNEL_FLAGS) $(if $(filter 1,$(KERNEL_NET_WAKE_FIFO)),-DGREENFIELD_NET_WAKE_FIFO) -c $< -o $@
 
 $(BUILD)/query.o: query.c $(KERNEL_PRIVATE_HEADERS) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) $(KERNEL_FLAGS) -c $< -o $@
@@ -704,6 +724,8 @@ $(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/userland/commands.h $(ROO
 
 $(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/blockprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/blockprobe.user.o: $(ROOT)/src/userland/commands.h
 
 $(BUILD)/probe.user.o: $(ROOT)/src/userland/commands.h
 $(BUILD)/probe.user.o: CFLAGS += $(USER_SIMD)
@@ -853,7 +875,8 @@ kernel-tcp-fuzz: $(BUILD)/tcp-fuzz
 ifneq ($(KERNEL_BLOCK_TEST),0)
 kernel-block-check: $(IMAGE)
 	$(if $(filter uefi,$(KERNEL_BOOT)),KERNEL_BLOCK_EFI_DIR="$(EFI_DIR)" KERNEL_BLOCK_ESP="$(BUILD)/esp") \
-		KERNEL_BLOCK_AMDVI=$(KERNEL_UEFI_AMDVI) node tests/block-check.mjs "$(KERNEL_TIMEOUT)" "$(KERNEL_BLOCK_TEST)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+		KERNEL_BLOCK_AMDVI=$(KERNEL_UEFI_AMDVI) KERNEL_BLOCK_BUSY_POLL=$(KERNEL_BLOCK_BUSY_POLL) \
+		node tests/block-check.mjs "$(KERNEL_TIMEOUT)" "$(KERNEL_BLOCK_TEST)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
 kernel-block-check:
 	$(MAKE) KERNEL_BLOCK_TEST=1 kernel-block-check
@@ -861,7 +884,7 @@ endif
 
 ifeq ($(KERNEL_SMP_TEST),1)
 kernel-smp-check: $(IMAGE)
-	node tests/smp-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+	KERNEL_VM_BKL=$(KERNEL_VM_BKL) node tests/smp-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
 kernel-smp-check:
 	$(MAKE) KERNEL_SMP_TEST=1 kernel-smp-check

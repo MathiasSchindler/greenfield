@@ -25,6 +25,9 @@ typedef struct NetDeviceOps {
     u64 (*stat)(usize which);
     i64 (*pin)(const void *owner, u32 cpu, usize pair);
     bool (*pinned)(const void *owner, u32 cpu);
+    bool (*rx_ready_on)(u32 cpu);
+    i64 (*rx_peek_on)(u32 cpu, u8 **frame);
+    void (*arm_on)(u32 cpu);
 } NetDeviceOps;
 
 /* Boot-time selection, before any endpoint or DMA loan exists. */
@@ -51,6 +54,7 @@ u64 net_deadline(void);
 bool net_link_current(const struct Space *space);
 bool net_owner_ready(const struct Space *space, u32 cpu);
 void net_distribute(usize budget, bool stop_on_delivery);
+bool net_poll_pinned_rx(u32 cpu);
 void net_space_destroy(struct Space *space);
 bool net_range_busy(usize address, usize size);
 i64 net_call(struct Space *space, u64 op, usize arg, usize len);

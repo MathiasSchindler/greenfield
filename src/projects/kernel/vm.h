@@ -26,6 +26,7 @@ typedef struct VmSpace {
     Region sealed;
     u32 active_cpus;
     bool reservation_lock;
+    bool *mapping_lock;
 } VmSpace;
 
 struct Cpu;

@@ -2,7 +2,7 @@
 
 BOOT_MAIN void _start(const BootArgs *args) {
     if (!args || args->count < 1 || args->count > 6) {
-        BOOT_WARN("usage: gnd [PORT [--ram] [--ap] [--no-cache] [--bench-search]]\n");
+        BOOT_WARN("usage: gnd [PORT [--ram] [--ap|--loops=N] [--no-cache] [--bench-search]]\n");
         boot_exit(2);
     }
     char *argv[] = {"gnd", "snapshot.gnd", args->count > 1 ? (char *)args->word[1] : "18084",

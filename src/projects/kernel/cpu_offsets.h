@@ -6,7 +6,8 @@
 #define CPU_WORK_IPIS 16
 #define CPU_ID 20
 #define CPU_SMAP 24
-#define CPU_TLB_PENDING 32
+#define CPU_TLB_REQUEST 32
+#define CPU_TLB_ACK 36
 #define DEVICE_VECTOR_FIRST 0x30
 #define DEVICE_VECTOR_END 0xf0
 #define TLB_VECTOR 0xf3

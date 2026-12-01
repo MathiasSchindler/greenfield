@@ -347,8 +347,25 @@ int tool_main(Ctx *ctx, int argc, char **argv) {
     }
     check(argc == 1, "usage: smpprobe [fault|guard|futex|preempt|teardown|stress [fault]]");
     check_reservations();
+    static BootCpuInfo vm_before, vm_after;
+    check(!boot_call(BOOT_CPU_INFO, (usize)&vm_before, sizeof vm_before), "SMP: VM activity snapshot");
+    u64 started = boot_tsc();
     check(par_for(ctx, 128, 1, churn, 0), "SMP: concurrent commit failed");
+    u64 elapsed = boot_tsc() - started;
     check(workers == 128, "SMP: lost parallel work");
+    check(!boot_call(BOOT_CPU_INFO, (usize)&vm_after, sizeof vm_after), "SMP: VM activity snapshot");
+    u64 changes = 0, acquisitions = 0;
+    for (u32 cpu = 1; cpu < vm_after.online; cpu++) {
+        changes += vm_after.vm_local_changes[cpu] - vm_before.vm_local_changes[cpu];
+        acquisitions += vm_after.bkl_acquisitions[cpu] - vm_before.bkl_acquisitions[cpu];
+    }
+    COMMAND_TEXT("smpprobe: VM churn ticks=");
+    command_decimal(elapsed);
+    COMMAND_TEXT(" AP local changes=");
+    command_decimal(changes);
+    COMMAND_TEXT(" AP BKL acquisitions=");
+    command_decimal(acquisitions);
+    COMMAND_TEXT("\n");
     usize sparse_size = 20ull << 30;
     u8 *sparse = vm_reserve(sparse_size);
     check(sparse && vm_commit(sparse + sparse_size - VM_GRANULE, VM_GRANULE), "SMP: sparse high address");

@@ -129,12 +129,19 @@ static void complete(void *context) {
     irq_notify_boot_cpu();
 }
 
-static bool vector(VirtioPci *vp, usize reg, u32 cpu, u64 *count) {
+static void complete_queue(void *context) {
+    VirtioQueue *queue = context;
+    complete_local(&queue->interrupts);
+    if (queue->wake) queue->wake(queue->wake_context);
+    else irq_notify_boot_cpu();
+}
+
+static bool vector(VirtioPci *vp, usize reg, u32 cpu, IrqHandler *handler, void *context) {
     u16 index = vp->allocated;
     if (index >= vp->msix.count || index == VIRTIO_MAX_ROUTES) return false;
     IrqRoute *route = &vp->route[index];
-    if (!irq_allocate_msi(cpu, complete, count, route) &&
-        (!cpu || !irq_allocate_msi(0, complete, count, route)))
+    if (!irq_allocate_msi(cpu, handler, context, route) &&
+        (!cpu || !irq_allocate_msi(0, handler, context, route)))
         return false;
     vp->allocated++;
     if (!pci_msix_route(&vp->msix, index, route)) return false;
@@ -148,7 +155,7 @@ bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u
         read16(vp, QUEUE_ENABLE)) return false;
     usize offset = (usize)read16(vp, QUEUE_NOTIFY) * vp->notify_multiplier;
     queue->vector_index = vp->allocated;
-    if (offset % 2 || offset > vp->notify_length - 2 || !vector(vp, QUEUE_VECTOR, cpu, &queue->interrupts))
+    if (offset % 2 || offset > vp->notify_length - 2 || !vector(vp, QUEUE_VECTOR, cpu, complete_queue, queue))
         return false;
     queue->notify = (volatile u16 *)(vp->notify + offset);
     queue->index = index;
@@ -160,7 +167,7 @@ bool virtio_queue_init(VirtioPci *vp, VirtioQueue *queue, u16 index, u16 size, u
     return read16(vp, QUEUE_ENABLE) == 1;
 }
 
-bool virtio_config_irq(VirtioPci *vp, u64 *count) { return vector(vp, CONFIG_VECTOR, 0, count); }
+bool virtio_config_irq(VirtioPci *vp, u64 *count) { return vector(vp, CONFIG_VECTOR, 0, complete, count); }
 
 bool virtio_queue_affinity(VirtioPci *vp, VirtioQueue *rx, VirtioQueue *tx, u32 cpu) {
     if (rx->vector_index >= vp->allocated || tx->vector_index >= vp->allocated) return false;

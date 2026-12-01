@@ -6,6 +6,8 @@
 static i64 fixture_call(usize op, usize arg, usize len);
 #define boot_call fixture_call
 #include "../../../system/greenfield/tcp_greenfield.c"
+
+static TcpLoop *const loop = &default_loop;
 #undef boot_call
 
 static u64 ticks = NET_SECOND;
@@ -98,14 +100,14 @@ void net_answer_echo(u8 *p, usize header, usize len, const u8 *src) {
 }
 
 static void reset_fixture(void) {
-    queued = 0;
-    if (storage) for (usize i = 0; i < CONNECTIONS; i++) free_conn(&connections[i]);
-    if (storage) memset(storage->time_wait, 0, sizeof storage->time_wait);
-    listener = 0;
-    unavailable = false;
-    challenge_period = challenges = 0;
+    loop->queued = 0;
+    if (loop->storage) for (usize i = 0; i < CONNECTIONS; i++) free_conn(loop, &connections[i]);
+    if (loop->storage) memset(loop->storage->time_wait, 0, sizeof loop->storage->time_wait);
+    loop->listener = 0;
+    loop->unavailable = false;
+    loop->challenge_period = loop->challenges = 0;
     assert(tcp_listen_connections(8080));
-    assert(!connections_used && free_count == CONNECTIONS && !ahead_used);
+    assert(!loop->connections_used && loop->free_count == CONNECTIONS && !loop->ahead_used);
 }
 
 static void feed(u16 port, u32 seq, u32 ack, u8 flags, const u8 *options, usize opts,
@@ -113,7 +115,7 @@ static void feed(u16 port, u32 seq, u32 ack, u8 flags, const u8 *options, usize 
     u8 packet[1514] = {0};
     usize ip_size = fixture_v6 ? NET_IP6 : IP, header = TCP + opts, total = ip_size + header + len;
     assert(!(opts % 4) && opts <= 40 && total <= sizeof packet - ETHER);
-    memcpy(packet, mac, 6);
+    memcpy(packet, loop->mac, 6);
     packet[6] = 2;
     u8 *ip = packet + ETHER, *tcp = ip + ip_size;
     u32 sum;
@@ -122,19 +124,19 @@ static void feed(u16 port, u32 seq, u32 ack, u8 flags, const u8 *options, usize 
         ip[0] = 0x60; ip[6] = 6; ip[7] = 64;
         put16(ip + 4, (u32)(header + len));
         memcpy(ip + 8, peer_ip6, 16);
-        memcpy(ip + 24, ipv6.link, 16);
+        memcpy(ip + 24, loop->ipv6.link, 16);
         sum = net_ipv6_sum(ip, 6, header + len);
     } else {
         put16(packet + 12, 0x0800);
         ip[0] = 0x45; ip[8] = 64; ip[9] = 6;
         put16(ip + 2, (u32)total);
         memcpy(ip + 12, peer_ip, 4);
-        memcpy(ip + 16, guest_ip, 4);
+        memcpy(ip + 16, loop->guest_ip, 4);
         put16(ip + 10, checksum(sum16(0, ip, IP)));
         sum = sum16(6 + (u32)(header + len), ip + 12, 8);
     }
     put16(tcp, port);
-    put16(tcp + 2, listener);
+    put16(tcp + 2, loop->listener);
     put32(tcp + 4, seq);
     put32(tcp + 8, ack);
     tcp[12] = (u8)(header / 4 << 4);
@@ -143,14 +145,14 @@ static void feed(u16 port, u32 seq, u32 ack, u8 flags, const u8 *options, usize 
     if (opts) memcpy(tcp + TCP, options, opts);
     if (len) memcpy(tcp + header, payload, len);
     put16(tcp + 16, checksum(sum16(sum, tcp, header + len)));
-    incoming(packet, ETHER + total, 0, 0);
+    incoming(loop, packet, ETHER + total, 0, 0);
 }
 
 static Conn *flow(u16 port) {
-    Conn key = {.local = listener, .remote = port, .ipv6 = fixture_v6};
+    Conn key = {.local = loop->listener, .remote = port, .ipv6 = fixture_v6};
     memcpy(key.ip, fixture_v6 ? peer_ip6 : peer_ip, fixture_v6 ? 16 : 4);
-    if (fixture_v6) memcpy(key.local_ip, ipv6.link, 16);
-    u16 slot = storage->flow[flow_slot(&key)];
+    if (fixture_v6) memcpy(key.local_ip, loop->ipv6.link, 16);
+    u16 slot = loop->storage->flow[flow_slot(loop, &key)];
     return slot ? &connections[slot - 1] : 0;
 }
 
@@ -168,12 +170,12 @@ static void check_key(void) {
 
 static void check_admission(void) {
     for (u16 i = 0; i < HANDSHAKES; i++) feed((u16)(49152 + i), i, 0, SYN, 0, 0, 0, 0);
-    assert(connections_used == HANDSHAKES && !buffers_used);
+    assert(loop->connections_used == HANDSHAKES && !loop->buffers_used);
     const u16 overflow = 53210;
     static const u8 offers[] = {2, 4, 5, 180, 3, 3, 7, 1, 4, 2, 0, 0};
     feed(overflow, 9, 0, SYN, offers, sizeof offers, 0, 0);
-    assert(connections_used == HANDSHAKES && !flow(overflow) && queued == 1);
-    u32 reply = get32(outgoing[0].bytes + ETHER + IP + 4);
+    assert(loop->connections_used == HANDSHAKES && !flow(overflow) && loop->queued == 1);
+    u32 reply = get32(loop->outgoing[0].bytes + ETHER + IP + 4);
     feed(overflow, 10, reply + 1, ACK, 0, 0, 0, 0);
     Conn *c = flow(overflow);
     assert(c && c->scaled && c->peer_shift == 7 && c->sack && c->rx_capacity == RX_SIZE);
@@ -254,7 +256,7 @@ static void check_lease_renewal(void) {
 
     ticks = fixture_expires;
     tcp_pump();
-    assert(!ipv4_enabled && !flow(port));
+    assert(!loop->ipv4_enabled && !flow(port));
     fixture_expires = (u64)-1;
     ticks += NET_SECOND;
     tcp_pump();
@@ -282,14 +284,14 @@ static void check_options_and_reset(void) {
     ts[5] = 21;
     feed(port, 902, ack, ACK, ts, sizeof ts, data + 1, 2);
     assert(c->ahead_count == 1 && c->rx_ahead == 2);
-    const u8 *reply = outgoing[queued - 1].bytes + ETHER + IP;
+    const u8 *reply = loop->outgoing[loop->queued - 1].bytes + ETHER + IP;
     TcpOptions parsed;
     assert(tcp_options_parse(reply + TCP, (usize)(reply[12] >> 4) * 4 - TCP, &parsed));
     assert(parsed.count == 1 && parsed.blocks[0].left == 902 && parsed.blocks[0].right == 904);
     feed(port, 901, ack, ACK, ts, sizeof ts, data, 1);
     u8 received[3];
     assert(tcp_recv((u64)handle, received, sizeof received) == 3 && !memcmp(data, received, 3));
-    assert(!ahead_used && !c->ahead_count);
+    assert(!loop->ahead_used && !c->ahead_count);
     feed(port, c->rcv + 1, ack, RST, 0, 0, 0, 0);
     assert(c->state == ESTABLISHED);
     feed(port, c->rcv, ack, RST, 0, 0, 0, 0);
@@ -367,7 +369,7 @@ static u64 check_wan(u32 bytes_to_send, u32 link_bps, bool loss, bool loan) {
     assert(handle > 0);
     wan_isn = c->snd;
     wan = true;
-    u64 start = ticks, fast_before = fast_retransmits, timeout_before = timeout_retransmits;
+    u64 start = ticks, fast_before = loop->fast_retransmits, timeout_before = loop->timeout_retransmits;
     u32 offered = 0;
     for (; ticks - start <= 12 * NET_SECOND && c->snd - wan_isn < wan_bytes; ticks += 1000000) {
         for (usize i = 0; i < WAN_EVENTS; i++) if (events[i].time && events[i].time <= ticks) {
@@ -391,8 +393,8 @@ static u64 check_wan(u32 bytes_to_send, u32 link_bps, bool loss, bool loan) {
         fprintf(stderr, "WAN deadline: %u/%u bytes received, %u bytes acknowledged, %u/%u segments lost\n",
                 wan_next, wan_bytes, c->snd - wan_isn, wan_dropped, wan_segments);
     assert(wan_next == wan_bytes && c->snd - wan_isn == wan_bytes);
-    if (loss) assert(wan_dropped >= 3 && fast_retransmits > fast_before);
-    else assert(!wan_dropped && fast_retransmits == fast_before && timeout_retransmits == timeout_before);
+    if (loss) assert(wan_dropped >= 3 && loop->fast_retransmits > fast_before);
+    else assert(!wan_dropped && loop->fast_retransmits == fast_before && loop->timeout_retransmits == timeout_before);
     u64 goodput = 8ull * wan_bytes * NET_SECOND / (ticks - start);
     fprintf(stderr, "WAN (%s): 100 ms path RTT, %llu/%u bit/s, %u/%u dropped segments\n",
             loan ? "loan" : "copy", (unsigned long long)goodput, link_bps, wan_dropped, wan_segments);

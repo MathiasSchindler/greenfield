@@ -45,7 +45,7 @@ void process_wait_end(Space *space, bool ready, u64 now) {
 
 void process_report(BootProcess *row, const Space *space, u64 now, u32 cpu, u32 state) {
     *row = (BootProcess){.pid = space->pid, .parent = space->parent, .cpu = cpu, .state = state,
-        .private_kib = space->vm.user_pages * (PAGE / KiB), .shared_kib = space->vm.shared_size / KiB,
+        .private_kib = load_relaxed(&space->vm.user_pages) * (PAGE / KiB), .shared_kib = space->vm.shared_size / KiB,
         .ready_ns = space->ready_ns, .max_ready_ns = space->max_ready_ns, .blocked_ns = space->blocked_ns,
         .ap_ticks = space->ap_ticks};
     if (!cpu) {
@@ -198,6 +198,9 @@ static i64 prepare_program(u32 depth, u64 parent, Space *child, const BootArgs *
     child->may_background = (image->flags & IMAGE_BACKGROUND) != 0;
     child->may_query = (image->flags & IMAGE_QUERY_OWNER) != 0;
     child->may_block = (image->flags & IMAGE_BLOCK) != 0;
+#ifndef GREENFIELD_VM_BKL
+    if (!child->may_net && !child->may_query && !child->may_block) child->vm.mapping_lock = &child->vm_mapping_lock;
+#endif
     child->may_input = (image->flags & IMAGE_INPUT) != 0;
     child->may_test_rtl8168 = (image->flags & IMAGE_RTL8168_TEST) != 0;
     child->may_sched_bench = (image->flags & IMAGE_SCHED_BENCH) != 0;

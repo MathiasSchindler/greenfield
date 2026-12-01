@@ -2,6 +2,7 @@
 #include "io.h"
 #if defined(GREENFIELD_GUEST)
 #include "kernel_boot.h"
+#include "platform.h"
 #elif defined(__APPLE__)
 #include "darwin.h"
 #define host_call darwin_call
@@ -30,18 +31,28 @@ struct BlockCache {
     u64 reads, hits;
     CachedBlock blocks[CACHE_SLOTS];
 };
+static u32 media_inflight;
 
 static bool media_read(u64 offset, void *out, usize len) {
+    /* The guest read-only VirtIO profile offers two outstanding requests. */
+    for (;;) {
+        u32 n = load(&media_inflight);
+        if (n >= 2) wait32(&media_inflight, n);
+        else if (cas(&media_inflight, &n, n + 1)) break;
+    }
     u8 *dst = out;
+    bool ok = true;
     while (len) {
         usize slice = min_size(len, BOOT_BLOCK_MAX - (usize)(offset % DISK_SECTOR));
         BootBlockRead request = {.offset = offset, .buffer = dst, .size = slice};
-        if (boot_call(BOOT_BLOCK_READ, (usize)&request, sizeof request) != (i64)slice) return false;
+        if (boot_call(BOOT_BLOCK_READ, (usize)&request, sizeof request) != (i64)slice) { ok = false; break; }
         dst += slice;
         offset += slice;
         len -= slice;
     }
-    return true;
+    __atomic_sub_fetch(&media_inflight, 1, __ATOMIC_RELEASE);
+    wake_one(&media_inflight);
+    return ok;
 }
 
 static bool detail_read(const Index *idx, u64 offset, void *out, usize len) {
@@ -66,6 +77,11 @@ static bool detail_read(const Index *idx, u64 offset, void *out, usize len) {
 
 u64 index_block_reads(const Index *idx) { return idx->cache ? idx->cache->reads : 0; }
 u64 index_cache_hits(const Index *idx) { return idx->cache ? idx->cache->hits : 0; }
+
+void index_share(Index *dst, const Index *src, Arena *arena) {
+    *dst = *src;
+    dst->cache = src->file ? 0 : new(arena, BlockCache);
+}
 
 static u8 *load_region(u64 offset, usize size) {
     usize reserve;

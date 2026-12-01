@@ -36,6 +36,7 @@ typedef struct Request {
 typedef struct Queue {
     DmaBuffer sq, cq;
     IrqRoute irq;
+    BlockWait wait;
     Request req[IO_DEPTH - 1];
     u16 id, head, tail, depth, phase;
 } Queue;
@@ -69,6 +70,7 @@ static bool wait_ready(bool ready) {
 
 static void release_queue(Queue *q, bool stopped) {
     if (q->irq.cpu) irq_release(&q->irq);
+    block_irq_wake(&q->wait);
     dma_release(&q->sq, stopped);
     dma_release(&q->cq, stopped);
     for (u16 i = 0; i + 1 < q->depth; i++) {
@@ -192,12 +194,6 @@ static bool identify(void) {
     return true;
 }
 
-static void io_interrupt(void *context) {
-    /* Async clients poll their token; synchronous callers also poll the CQ.
-       No process is sleeping on the boot CPU for this completion. */
-    (void)context;
-}
-
 static bool init_msix(PciBar bars[PCI_BARS]) {
     u64 caps;
     if (!pci_capabilities(&device, &caps)) return false;
@@ -218,7 +214,8 @@ static bool create_queues(u32 want, u16 depth) {
     for (u32 i = 0; i < queue_count; i++) {
         Queue *q = &io[i];
         u16 id = (u16)(i + 1);
-        if (!init_queue(q, id, depth) || !irq_allocate_msi(i % irq_cpu_count(), io_interrupt, 0, &q->irq) ||
+        if (!init_queue(q, id, depth) ||
+            !irq_allocate_msi(i % irq_cpu_count(), block_irq_wake, &q->wait, &q->irq) ||
             !pci_msix_route(&msix, id, &q->irq)) return false;
         u32 len_id = ((u32)(depth - 1) << 16) | id;
         if (!admin_command((Command){.op = ADMIN_CREATE_CQ, .prp1 = dma_address(&q->cq, 0, q->cq.size),
@@ -433,9 +430,17 @@ i64 block_read(const VmSpace *vm, usize offset, usize dst, usize len) {
         i64 token = block_submit(vm, &submit);
         if (token < 0) return token;
         BootBlockCollect req = {.token = (u64)token, .buffer = (void *)(dst + done), .size = take};
+        Queue *q = 0;
+        Request *r = 0;
+        for (u32 i = 0; !r && i < queue_count; i++)
+            for (u16 j = 0; j + 1 < io[i].depth; j++)
+                if (io[i].req[j].token == (u64)token) { q = &io[i]; r = &q->req[j]; break; }
+        if (!r) panic("NVMe: issued token has no queue");
+        block_wait_arm(&q->wait, true);
         i64 rc;
         while ((rc = block_collect(vm, &req)) == BOOT_BLOCK_BUSY)
-            interrupt_poll_unlocked();
+            block_wait_pause(true, r->deadline);
+        block_wait_disarm(&q->wait, true);
         if (rc < 0) return rc;
         done += take;
     }

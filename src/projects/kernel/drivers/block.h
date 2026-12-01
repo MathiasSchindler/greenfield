@@ -3,6 +3,12 @@
 
 #include "kernel_boot.h"
 
+typedef struct BlockWait { u32 cpus; } BlockWait;
+void block_irq_wake(void *context);
+void block_wait_arm(BlockWait *wait, bool irq);
+void block_wait_disarm(BlockWait *wait, bool irq);
+void block_wait_pause(bool irq, u64 deadline);
+
 i64 block_size(void);
 void block_shutdown(void);
 u8 block_pci_driver(u8 bus, u8 slot, u8 function);

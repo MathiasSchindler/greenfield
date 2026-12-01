@@ -1461,6 +1461,11 @@ queries also bypass it. On fixed ELF, initial-stack and argument mappings,
 that don't need to wake legacy scheduler tasks can avoid the big kernel
 lock. Native workers on APs can also park on fixed mappings and resume
 directly from their AP runqueue using the per-bucket and per-CPU locks.
+Native heap commit, decommit and release can also bypass the BKL in
+processes without network, block or shared-query capabilities. Guarded
+copies take the same address-space mapping lock, and TLB acknowledgement
+tickets prevent an earlier flush from satisfying a later request. The
+comparison switch is `KERNEL_VM_BKL=1`.
 On an AP without pending legacy dispatch, local network service or process
 teardown, native preemption uses only that CPU's runqueue lock. With no
 other runnable worker it just renews the quantum; otherwise it switches
@@ -1482,6 +1487,11 @@ poll immediately instead of waiting for the 50 ms link/config fallback.
 `make kernel-net-ap-check` exercises three pinned endpoints on a single
 VirtIO RX queue over an isolated Ethernet stream. It reports reply
 latency, direct handoffs, and immediate repolls.
+An AP receiving an RX wake can let one newly ready thread go ahead of
+the FIFO. Another ordinary dispatch must run before the queue grants
+another preference. `cpuinfo` reports receive wake sample counts, total
+and maximum wait ticks. Use `KERNEL_NET_AP_COMPETE=1` with
+`kernel-net-ap-check` and `KERNEL_NET_WAKE_FIFO=1` for the FIFO comparison.
 
 `BOOT_NET_BIND_SHARED` lets a pinned thread join a TCP listener at a port
 with a fixed CPU mask. All workers must be in the same process, at most
@@ -1492,8 +1502,8 @@ quoted ICMP errors, to route each packet to exactly one worker. A worker
 can rejoin idempotently; removing or resizing the group requires process
 teardown. This is software steering under the BKL, not hardware RSS.
 `make kernel-net-flow-check` tests one, two and four HTTP fixture workers
-on the same port. Docs, GND and the shell still handle network traffic
-on CPU 0.
+on the same port. GND can opt in with `--loops=N`; Docs and the shell
+retain their boot-CPU network loops.
 
 `make kernel-smp-check KERNEL_TIMEOUT=60` runs the guest `bench_parallel`
 and `bench_stream` binaries, a faulting worker, and the shared VM/TLB stress

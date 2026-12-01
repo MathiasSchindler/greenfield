@@ -149,6 +149,10 @@ typedef struct BootCpuInfo {
     u64 ap_local_renewals[BOOT_MAX_CPUS], ap_local_switches[BOOT_MAX_CPUS];
     u64 ap_local_stops[BOOT_MAX_CPUS];
     u64 bkl_contended[BOOT_MAX_CPUS], bkl_wait_ticks[BOOT_MAX_CPUS];
+    u64 rx_wake_samples[BOOT_MAX_CPUS], rx_wake_ticks[BOOT_MAX_CPUS];
+    u64 rx_wake_max[BOOT_MAX_CPUS], rx_wake_preferred[BOOT_MAX_CPUS];
+    u64 block_sleeps[BOOT_MAX_CPUS], block_polls[BOOT_MAX_CPUS];
+    u64 vm_local_changes[BOOT_MAX_CPUS];
 } BootCpuInfo;
 #define BOOT_QUERY_SNAPSHOT (64ull << 30)
 #define BOOT_THREAD_ANY ((u32)-1)

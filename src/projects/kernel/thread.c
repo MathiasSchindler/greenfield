@@ -12,10 +12,10 @@ typedef struct KernelThread {
     SysFrame saved;
     FxState fp;
     FutexWait wait;
-    u64 deadline;
+    u64 deadline, rx_ready_at;
     u32 cpu;
     ThreadState state;
-    bool pinned, local_net;
+    bool pinned, local_net, rx_preferred;
 } KernelThread;
 
 typedef struct RunQueue {
@@ -23,6 +23,7 @@ typedef struct RunQueue {
     KernelThread *head, *tail;
     u64 net_waiters;
     u32 local_net_waiters;
+    bool rx_credit_spent;
 } RunQueue;
 
 typedef struct FutexBucket {
@@ -94,7 +95,7 @@ static void push_locked(RunQueue *q, KernelThread *t) {
     q->tail = t;
 }
 
-static bool enqueue(KernelThread *t, bool notify) {
+static bool enqueue(KernelThread *t, bool notify, bool rx) {
     RunQueue *q = &queues[t->cpu];
     lock(&q->locked);
     if (load(&t->space->thread_stopping)) {
@@ -102,7 +103,18 @@ static bool enqueue(KernelThread *t, bool notify) {
         unlock(&q->locked);
         return false;
     }
-    push_locked(q, t);
+    t->rx_ready_at = rx ? boot_tsc() : 0;
+    t->rx_preferred = false;
+#ifndef GREENFIELD_NET_WAKE_FIFO
+    if (rx && t->cpu && q->head && !q->rx_credit_spent) {
+        /* At most one RX wake can pass the oldest runnable thread. */
+        q->rx_credit_spent = t->rx_preferred = true;
+        store_release(&t->state, READY_THREAD);
+        t->next = q->head;
+        q->head = t;
+    } else
+#endif
+        push_locked(q, t);
     unlock(&q->locked);
     if (notify) thread_kick(t->cpu);
     return true;
@@ -137,16 +149,31 @@ bool thread_ready(u32 cpu) {
 
 bool thread_pinned(const Cpu *cpu) { return cpu->thread && cpu->thread->pinned; }
 
-static KernelThread *pop_locked(RunQueue *q) {
+static KernelThread *pop_locked(Cpu *cpu, RunQueue *q) {
     while (q->head) {
         KernelThread *t = q->head;
         q->head = t->next;
         if (!q->head) q->tail = 0;
         t->next = 0;
         if (load(&t->space->thread_stopping)) {
+            if (t->rx_preferred) q->rx_credit_spent = false;
             store_release(&t->state, DEAD_THREAD);
             continue;
         }
+        if (!t->rx_preferred) q->rx_credit_spent = false;
+        if (t->rx_ready_at) {
+            u64 now = boot_tsc();
+            if (now >= t->rx_ready_at) {
+                u64 ticks = now - t->rx_ready_at;
+                __atomic_add_fetch(&cpu->rx_wake_samples, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&cpu->rx_wake_ticks, ticks, __ATOMIC_RELAXED);
+                if (ticks > load_relaxed(&cpu->rx_wake_max))
+                    __atomic_store_n(&cpu->rx_wake_max, ticks, __ATOMIC_RELAXED);
+            }
+            if (t->rx_preferred) __atomic_add_fetch(&cpu->rx_wake_preferred, 1, __ATOMIC_RELAXED);
+            t->rx_ready_at = 0;
+        }
+        t->rx_preferred = false;
         store_release(&t->state, RUNNING_THREAD);
         return t;
     }
@@ -156,7 +183,7 @@ static KernelThread *pop_locked(RunQueue *q) {
 SysFrame *thread_pick(Cpu *cpu) {
     RunQueue *q = &queues[cpu->id];
     lock(&q->locked);
-    KernelThread *t = pop_locked(q);
+    KernelThread *t = pop_locked(cpu, q);
     unlock(&q->locked);
     if (!t) return 0;
     enter_thread_space(cpu, t->space, &t->fp);
@@ -193,7 +220,7 @@ SysFrame *thread_preempt(Cpu *cpu, SysFrame *frame) {
     KernelThread *t = cpu->thread;
     if (load(&t->space->thread_stopping)) return thread_exit(cpu, 0);
     t->saved = *frame;
-    if (!enqueue(t, false)) return thread_exit(cpu, 0);
+    if (!enqueue(t, false, false)) return thread_exit(cpu, 0);
     return after_thread(cpu);
 }
 
@@ -220,7 +247,7 @@ SysFrame *thread_preempt_ap(Cpu *cpu, SysFrame *frame) {
         unlock(&q->locked);
         return 0;
     }
-    KernelThread *next = pop_locked(q);
+    KernelThread *next = pop_locked(cpu, q);
     if (next) {
         old->saved = *frame;
         /* Switch roots before teardown can see the outgoing thread as ready. */
@@ -250,6 +277,7 @@ void thread_stop_space(Space *space) {
             if (t->space == space) {
                 *link = t->next;
                 t->next = 0;
+                if (t->rx_preferred) q->rx_credit_spent = false;
                 store_release(&t->state, DEAD_THREAD);
             } else {
                 q->tail = t;
@@ -301,7 +329,7 @@ static i64 start(Cpu *cpu, usize ptr, usize len) {
     t->fp.valid = false;
     t->saved = (SysFrame){.rdi = request.arg, .ip = request.entry, .cs = 0x23,
                          .flags = 0x202, .sp = top - sizeof(u64), .ss = 0x1b};
-    enqueue(t, true);
+    enqueue(t, true, false);
     return 0;
 }
 
@@ -327,7 +355,7 @@ static bool wake(Space *space, usize addr, bool all, bool native_only, bool *wok
             legacy_end = &wait->next;
         } else {
             KernelThread *thread = wait->context;
-            if (enqueue(thread, false)) targets |= 1u << thread->cpu;
+            if (enqueue(thread, false, false)) targets |= 1u << thread->cpu;
         }
         if (!all) break;
     }
@@ -489,16 +517,17 @@ static u64 network_service(u32 cpu, u64 now, bool tx, bool device_ok) {
         KernelThread *t = &threads[__builtin_ctzll(waiters)];
         if (cpu && !t->local_net) continue;
         i64 status = 0;
+        bool rx = false;
         if (!net_link_current(t->space)) status = BOOT_NET_LINK_CHANGED;
         else if (!device_ok) status = BOOT_NOT_FOUND;
-        else if (!tx && !net_owner_ready(t->space, t->cpu) && (!t->deadline || now < t->deadline)) {
+        else if (!tx && !(rx = net_owner_ready(t->space, t->cpu)) && (!t->deadline || now < t->deadline)) {
             if (t->deadline && (!next || t->deadline < next)) next = t->deadline;
             continue;
         }
         t->saved.rax = (u64)status;
         remove_net_waiter(t);
         if (cpu) net_note_local_wake();
-        enqueue(t, !cpu);
+        enqueue(t, !cpu, rx);
     }
     return next;
 }
@@ -514,7 +543,7 @@ bool thread_network_rx_ready(Space *space, u32 cpu) {
         if (t->space != space) continue;
         t->saved.rax = 0;
         remove_net_waiter(t);
-        woke |= enqueue(t, false);
+        woke |= enqueue(t, false, true);
     }
     return woke;
 }
@@ -522,14 +551,13 @@ bool thread_network_rx_ready(Space *space, u32 cpu) {
 void thread_network_poll(Cpu *cpu) {
     if (!thread_has_local_net_waiters(cpu->id)) return;
     u64 now = clock_ns();
-    net_distribute(NET_RX_BUDGET, false);
-    net_arm();
+    bool rx_pending = net_poll_pinned_rx(cpu->id);
     bool tx = net_tx_ready();
     bool ok = net_service(now);
     u64 at = network_service(cpu->id, now, tx, ok);
     if (!ok || !thread_has_local_net_waiters(cpu->id)) return;
     /* A used descriptor can already be visible after rearming, with no new edge coming. */
-    if (net_rx_ready()) {
+    if (rx_pending) {
         net_note_ap_repoll();
         thread_kick(cpu->id);
         return;

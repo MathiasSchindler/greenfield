@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { ethernetFrame, ipv4Packet, tcpSegment } from "./network-wire.mjs";
 
@@ -18,12 +19,14 @@ const SYN = 2, ACK = 16, FIN = 1, RST = 4, PSH = 8;
 const fastStart = process.env.KERNEL_TCP_FAST_START === "1";
 const loadOnly = process.env.KERNEL_CHURN_LOAD === "1";
 const largePools = process.env.KERNEL_TCP_LARGE_POOLS === "1";
+const gndLoops = Number(process.env.KERNEL_GND_LATENCY || 0);
+assert([0, 1, 2, 4].includes(gndLoops) && !(gndLoops && (useEmu || loadOnly || largePools)));
 assert(!loadOnly || !useEmu, "the 600 requests/s load gate requires QEMU");
 const now = () => performance.now(), round = ms => Math.round(ms * 100) / 100;
 const flows = new Map(), missing = "/network-churn-fixture-missing";
 const assets = ["/", "/edit.wasm", "/visual.mjs"];
 const rates = useEmu ? [25, 100] : [25, 100, 250];
-let wire, udp, guestMac, guest, exited, failure, output = "", nextPort = 40000;
+let wire, udp, guestMac, guest, exited, failure, qmpDir, output = "", nextPort = 40000;
 const fixture = createServer(socket => {
     wire = socket;
     socket.setNoDelay(true);
@@ -265,6 +268,138 @@ async function readJson(f, path = "/net-health") {
     const result = await request(f, path);
     assert(result && result.status === 200, "established probe reset or returned an error");
     return { metrics: JSON.parse(result.body), ms: result.ms };
+}
+
+async function setGndReadLimit(bps) {
+    const socket = createConnection({ path: `${qmpDir}/qmp`, signal: deadline });
+    const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+    try {
+        await once(socket, "connect", { signal: deadline });
+        const greeting = await lines.next();
+        assert(!greeting.done && JSON.parse(greeting.value).QMP, "QEMU monitor greeting missing");
+        const command = async (execute, args, id) => {
+            socket.write(`${JSON.stringify({ execute, arguments: args, id })}\n`);
+            for (;;) {
+                const next = await lines.next();
+                assert(!next.done, `QEMU monitor closed during ${execute}`);
+                const reply = JSON.parse(next.value);
+                if (reply.id !== id) continue;
+                assert(!reply.error, JSON.stringify(reply));
+                return;
+            }
+        };
+        await command("qmp_capabilities", {}, 1);
+        await command("block_set_io_throttle", {
+            device: "gnddisk", bps: 0, bps_rd: bps, bps_wr: 0, iops: 0, iops_rd: 0, iops_wr: 0,
+        }, 2);
+    } finally { socket.destroy(); }
+}
+
+async function gndLatency() {
+    const lanes = [];
+    const cpus = new Map();
+    const budget = 20;
+    const bklBefore = await readBkl();
+    for (let attempt = 0; lanes.length < 4 && attempt < 64; attempt++) {
+        const flow = await open();
+        const { metrics } = await readJson(flow, "/health");
+        const { loopCpu, loopCount } = metrics;
+        assert(loopCpu >= 0 && loopCpu < gndLoops && loopCount === gndLoops);
+        const count = cpus.get(loopCpu) ?? 0;
+        if (count === 4 / gndLoops) { await finish(flow); continue; }
+        cpus.set(loopCpu, count + 1);
+        lanes.push({ flow, cpu: loopCpu });
+    }
+    assert.equal(lanes.length, 4, "failed to establish a balanced client set");
+    const warm = "/api/record/118564595";
+    const query = "/api/search?q=Helmut%20Kohl&limit=2";
+    const unique = (await readJson(lanes[0].flow, "/api/search?q=Biblioth&prefix=1&limit=25")).metrics.results;
+    assert(unique.length >= 16, "full GND snapshot required");
+    for (const { flow } of lanes) {
+        assert.equal((await readJson(flow, warm)).metrics.id, "118564595");
+        assert((await readJson(flow, query)).metrics.results.length > 0);
+    }
+    const coldSamples = [], warmSamples = [];
+    const readCount = async lane => (await readJson(lane.flow, "/health")).metrics.blockReads;
+    const distinct = lanes.filter((lane, i) => lanes.findIndex(other => other.cpu === lane.cpu) === i);
+    const readsBefore = await Promise.all(distinct.map(readCount));
+    const readLimit = 65536;
+    await setGndReadLimit(readLimit);
+    for (let i = 0; i < 16; i++) {
+        const coldLane = lanes[i % 4];
+        const warmLane = lanes.find(l => l.cpu !== coldLane.cpu) ?? lanes[(i + 1) % 4];
+        const [cold, hot] = await Promise.all([
+            request(coldLane.flow, `/api/record/${unique[i].id}`),
+            request(warmLane.flow, warm),
+        ]);
+        assert(cold?.status === 200 && JSON.parse(cold.body).id === unique[i].id);
+        assert(hot?.status === 200 && JSON.parse(hot.body).id === "118564595");
+        coldSamples.push(cold.ms);
+        warmSamples.push(hot.ms);
+    }
+    await setGndReadLimit(0);
+    const readsAfter = await Promise.all(distinct.map(readCount));
+    const diskReads = readsAfter.reduce((n, count, i) => n + count - readsBefore[i], 0);
+    assert(diskReads > 0, "mixed trial did not read disk");
+    console.log(JSON.stringify({ experiment: "gnd-mixed", loops: gndLoops, readLimit,
+        coldP99Ms: summary(coldSamples, 0.99), warmP99Ms: summary(warmSamples, 0.99), diskReads }));
+    let best = 0;
+    for (const [at, rate] of [100, 300, 600, 900, 1200, 1800, 2400].entries()) {
+        // Renew connections before the server's per-connection request limit.
+        if (at >= 2) for (const lane of lanes) {
+            await finish(lane.flow);
+            let matched;
+            for (let attempt = 0; !matched && attempt < 64; attempt++) {
+                const flow = await open();
+                const { metrics } = await readJson(flow, "/health");
+                if (metrics.loopCpu === lane.cpu) matched = flow;
+                else await finish(flow);
+            }
+            assert(matched, "could not renew a balanced client slot");
+            lane.flow = matched;
+        }
+        const latencies = [], pending = new Set();
+        let failed = 0, shed = 0, cursor = 0;
+        const offers = Math.min(rate, 900);
+        const start = now();
+        for (let i = 0; i < offers; i++) {
+            const due = start + i * 1000 / rate;
+            if (due > now()) await delay(due - now(), undefined, { signal: deadline });
+            let lane;
+            for (let n = 0; n < lanes.length; n++) {
+                const next = lanes[cursor++ % lanes.length];
+                if (!next.busy && !next.failed) { lane = next; break; }
+            }
+            if (!lane) { shed++; continue; }
+            lane.busy = true;
+            const done = request(lane.flow, i & 1 ? query : warm).then(result => {
+                if (result?.status !== 200) { failed++; lane.failed = true; return; }
+                latencies.push(result.at - due);
+            }, error => {
+                if (!(error instanceof FixtureTimeout)) failure ??= error;
+                failed++;
+                lane.failed = true;
+            }).finally(() => { lane.busy = false; pending.delete(done); });
+            pending.add(done);
+        }
+        await Promise.all(pending);
+        if (failure) throw failure;
+        const p99Ms = latencies.length ? summary(latencies, 0.99) : null;
+        if (!failed && !shed && p99Ms !== null && p99Ms <= budget) best = rate;
+        console.log(JSON.stringify({ experiment: "gnd-ladder", loops: gndLoops, rate, offers,
+            served: latencies.length, shed, failed, p99Ms }));
+        if (failed || shed) break;
+    }
+    assert(best >= 100, "GND failed the lowest offered rate");
+    const bklAfter = await readBkl();
+    const bkl = bklAfter.map((row, cpu) => ({
+        cpu,
+        acquisitions: row.acquisitions - bklBefore[cpu].acquisitions,
+        contended: row.contended - bklBefore[cpu].contended,
+        waitTicks: row.waitTicks - bklBefore[cpu].waitTicks,
+    }));
+    console.log(JSON.stringify({ experiment: "gnd-budget", loops: gndLoops,
+        p99BudgetMs: budget, bestTestedRate: best, bkl }));
 }
 
 async function finish(f) {
@@ -546,9 +681,11 @@ async function startGuest() {
     } else {
         fixture.listen(0, loopback);
         await once(fixture, "listening", { signal: deadline });
+        if (gndLoops) qmpDir = await mkdtemp("/tmp/greenfield-gnd-qmp-");
         guest = spawn(engine, [...args, "-netdev",
             `stream,id=gf,addr.type=inet,addr.host=${loopback},addr.port=${fixture.address().port}`,
-            "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6"], options);
+            "-device", "virtio-net-pci,netdev=gf,disable-legacy=on,mq=on,vectors=6",
+            ...(qmpDir ? ["-qmp", `unix:${qmpDir}/qmp,server=on,wait=off`] : [])], options);
     }
     guest.stdin.on("error", error => { failure ??= error; });
     guest.on("error", error => { failure ??= error; });
@@ -672,9 +809,11 @@ try {
     await until(() => output.includes("address 10.7.0.44 mask 255.255.255.0 gateway 10.7.0.1 dns 10.7.0.1\ngreenfield> "),
         "static IPv4 configuration", 5000);
     assert(guestMac && (wire || udp), "no guest ARP on fixture");
-    guest.stdin.write(`docs ${serverPort} &\n`);
-    await until(() => output.includes(`http://${loopback}:${serverPort}\n`), "Docs listener", 5000);
-    if (loadOnly) {
+    guest.stdin.write(gndLoops ? `gnd ${serverPort} --loops=${gndLoops} --no-cache &\n` : `docs ${serverPort} &\n`);
+    await until(() => output.includes(`http://${loopback}:${serverPort}${gndLoops ? "/" : ""}\n`),
+        "server listener", gndLoops ? 60000 : 5000);
+    if (gndLoops) await gndLatency();
+    else if (loadOnly) {
         const expected = await referenceAssets();
         const before = await readBkl();
         const result = await ramp(600, "asset-mix", expected, 3000);
@@ -697,7 +836,8 @@ try {
     assert.equal(signal, null);
     assert.equal(exit, useEmu ? 0 : 33);
     assert.match(output, /all allocated pages reclaimed/);
-    console.log(loadOnly ? "PASS: direct Ethernet load and healthy-client latency budget" :
+    console.log(gndLoops ? "PASS: GND pinned production loops over direct Ethernet" :
+        loadOnly ? "PASS: direct Ethernet load and healthy-client latency budget" :
         "PASS: teardown, admission pressure, shared-address clients and recovery over isolated Ethernet");
 } catch (error) {
     throw new Error(`${error}\n${output}${diagnostics}`, { cause: error });
@@ -707,4 +847,8 @@ try {
     if (fixture.listening) fixture.close();
     if (udp) await new Promise(resolve => udp.close(resolve));
     await exited?.catch(() => {});
+    if (qmpDir) {
+        await rm(`${qmpDir}/qmp`, { force: true });
+        await rmdir(qmpDir);
+    }
 }
