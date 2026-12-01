@@ -23,7 +23,7 @@ Do **not** take any claim in this file on faith. Code may have changed, an invar
 | C6 | The claimed maskable-IPI gap is not present: the waiter checks state under the BKL with IF clear, and `STI` defers delivery through the following `HLT`. The exiting worker marks its state under the BKL and kicks CPU 0. The four-vCPU test repeatedly exits a process with live workers on all three APs and checks that all pages are reclaimed. |
 | C7 | Copy failure still retires a completed request. Reset now also clears NVMe token/owner state and the block lease. Both QEMU drivers pass repeated unmapped-destination collect checks and reap uncollected writes and flushes after process exit. Physical device fault handling remains unverified. |
 | C8 | Fixed-mapping futex parks/wakes, native AP dispatch/preemption, and interrupt-driven stops of native AP workers bypass the BKL. The stop path detaches from the VM before publishing completion. The SMP test verifies local stops on every AP and mixes futex contention, runqueue pressure, mapping churn, and both normal and faulted teardown; 144 KVM and 32 TCG mixed runs passed through 16 vCPUs. A prior five-run KVM comparison reduced 1,792 AP futex round trips from 38.88M to 10.33M median TSC ticks at 16 vCPUs. CPU 0 scheduling, legacy dispatch and network service, mutable-mapping futexes, page-table mutation and I/O still have BKL paths. HTTP/I/O scaling remains unmeasured. |
-| C9 | Pinned VirtIO queue waiters are serviced on their owning AP instead of asking the boot scheduler; QEMU checks for an AP-local wake. NVMe MSI-X no longer sends an IPI to the boot CPU for work it does not service. Block clients still poll tokens; a sleeping, IRQ-driven block wait is not implemented. |
+| C9 | Pinned VirtIO queue waiters are serviced on their owning AP. When RX dispatch queues a frame for another AP, it makes that endpoint's waiter runnable before sending the IPI, even if the destination does not own a NIC queue. A pinned receiver also immediately repolls remaining RX descriptors rather than waiting for its fallback timer. NVMe MSI-X no longer sends an IPI to CPU 0; a sleeping, IRQ-driven block wait is still open. |
 | C10 | NVMe uses up to 32 entries per I/O ring with 31 usable CIDs, each carrying its own token, deadline and DMA buffers. Completions are matched by CID, not submission order or exact SQ head. QEMU verifies queue saturation and reverse-order collection for 512-byte and 4 KiB namespaces; physical NVMe validation remains open. |
 | C11 | Copy-send capacity and the congestion-window cap are now 128 KiB. At 100 ms RTT on a 10 Mbit/s modeled link, the 23 KiB cap delivered 1.60 Mbit/s in the baseline 512 KiB transfer; the new 2 MiB run reached 6.90 Mbit/s copying and 3.05 Mbit/s with one 64 KiB loan at a time. The 1 Mbit/s loss fixture still passes. The 16 payload slots now commit about 1.64 MiB more for send buffers. |
 | C12 | `KERNEL_TCP_LARGE_POOLS=1` enables 512 connections, 256 payload slots and 1,024 TIME_WAIT entries with 16-bit indices. Payload pages commit on demand. The host test sustains 256 concurrent payloads across four rounds; the QEMU direct-Ethernet gate holds 224 Docs response payloads at once, checks that they drain, and serves a new request. |
@@ -185,17 +185,9 @@ servers (C18) are still open. See the table for other remaining gates.
 
 ### C9. Eliminate boot-CPU interrupt and wakeup bounces for NVMe and pinned network threads
 
-- **Where to look:**
-  - [nvme.c](../src/projects/kernel/drivers/nvme.c) (`io_interrupt` → `irq_notify_boot_cpu()`)
-  - [thread.c](../src/projects/kernel/thread.c) (`thread_network_wait` → `thread_kick(0)`, `thread_network_service`)
-  - [drivers/virtio_net.c](../src/projects/kernel/drivers/virtio_net.c) (`virtio_net_pin`)
-- **Claimed issue:**
-  - Even though NVMe allocates MSI-X vectors across CPUs (`i % irq_cpu_count()`), `io_interrupt()` sends an IPI back to CPU 0 (`irq_notify_boot_cpu()`).
-  - Similarly, `thread_network_wait()` kicks CPU 0 so CPU 0's `scheduler.c` loop services `WAIT_NET` threads, instead of waking a pinned thread directly on its own CPU when that CPU's MSI-X queue interrupt fires.
-- **Verify independently first:**
-  - Trace the full wake path of a pinned `virtio-net` thread waiting in `BOOT_NET_IDLE` and an async NVMe request submitted from a non-boot CPU.
-- **Target fix & done when:**
-  - MSI-X queue completion interrupts on CPU *k* wake waiters bound to CPU *k* directly without routing through CPU 0.
+- **Verified:** `make kernel-net-ap-check` uses one VirtIO RX queue and three pinned AP threads with separate UDP endpoints. On the old path only the queue-owning AP replied in the first round; the other two slept despite queued frames. The check now verifies all 72 replies, direct remote wakeups, immediate repolls after bursts longer than one receive budget, and clean teardown.
+- **Locking:** RX publication and waiter bookkeeping still hold the BKL. The destination AP can pick the already-runnable waiter from its local runqueue without going through the boot scheduler or polling the NIC first. CPU 0 still handles fallback timer and TX readiness for workers without a dedicated queue.
+- **Remaining:** Same-port flow steering and per-loop TCP state (C18), per-queue I/O lock decomposition (C8), and sleeping block waits driven by the owning queue's completion IRQ.
 
 ### C10. Support true NVMe queue depth > 1 per I/O queue
 

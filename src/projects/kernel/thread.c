@@ -21,6 +21,7 @@ typedef struct KernelThread {
 typedef struct RunQueue {
     _Alignas(CACHE_LINE) bool locked;
     KernelThread *head, *tail;
+    u64 net_waiters;
     u32 local_net_waiters;
 } RunQueue;
 
@@ -31,8 +32,10 @@ typedef struct FutexBucket {
 } FutexBucket;
 
 static KernelThread threads[THREADS];
+_Static_assert(THREADS <= 64, "network waiter bitmap");
 static RunQueue queues[BOOT_MAX_CPUS];
 static FutexBucket futexes[FUTEX_BUCKETS];
+static u64 boot_net_waiters;
 static u32 next_cpu = 1;
 extern _Noreturn void ap_resume(Cpu *cpu);
 
@@ -105,10 +108,19 @@ static bool enqueue(KernelThread *t, bool notify) {
     return true;
 }
 
-static void remove_local_net_waiter(u32 cpu) {
-    u32 *count = &queues[cpu].local_net_waiters;
-    if (!load_relaxed(count)) panic("missing AP network waiter");
-    store_release(count, load_relaxed(count) - 1);
+/* Network waiter membership and saved wait results are protected by the BKL. */
+static u64 net_waiter_bit(const KernelThread *t) { return 1ull << (t - threads); }
+
+static void remove_net_waiter(KernelThread *t) {
+    RunQueue *q = &queues[t->cpu];
+    u64 bit = net_waiter_bit(t);
+    if (!(q->net_waiters & bit)) panic("missing network waiter");
+    q->net_waiters &= ~bit;
+    if (t->local_net) {
+        u32 count = load_relaxed(&q->local_net_waiters);
+        if (!count) panic("missing AP network waiter");
+        store_release(&q->local_net_waiters, count - 1);
+    } else boot_net_waiters &= ~bit;
 }
 
 bool thread_has_local_net_waiters(u32 cpu) {
@@ -255,7 +267,7 @@ void thread_stop_space(Space *space) {
                IF is clear until interrupt_wait's STI; HLT pair, so an early IPI stays pending. */
             while (load_acquire(&t->state) == RUNNING_THREAD) interrupt_wait();
         }
-        if (load_acquire(&t->state) == WAIT_NET && t->local_net) remove_local_net_waiter(t->cpu);
+        if (load_acquire(&t->state) == WAIT_NET) remove_net_waiter(t);
         futex_disarm(&t->wait);
         t->wait.space = 0;
         t->space = 0;
@@ -469,18 +481,13 @@ bool thread_allows_call(const Cpu *cpu, u64 op) {
     }
 }
 
-bool thread_network_waiting(void) {
-    for (usize i = 0; i < THREADS; i++)
-        if (threads[i].space && load_acquire(&threads[i].state) == WAIT_NET && !threads[i].local_net) return true;
-    return false;
-}
+bool thread_network_waiting(void) { return boot_net_waiters != 0; }
 
 static u64 network_service(u32 cpu, u64 now, bool tx, bool device_ok) {
     u64 next = 0;
-    for (usize i = 0; i < THREADS; i++) {
-        KernelThread *t = &threads[i];
-        if (!t->space || load_acquire(&t->state) != WAIT_NET ||
-            (cpu ? !t->local_net || t->cpu != cpu : t->local_net)) continue;
+    for (u64 waiters = cpu ? queues[cpu].net_waiters : boot_net_waiters; waiters; waiters &= waiters - 1) {
+        KernelThread *t = &threads[__builtin_ctzll(waiters)];
+        if (cpu && !t->local_net) continue;
         i64 status = 0;
         if (!net_link_current(t->space)) status = BOOT_NET_LINK_CHANGED;
         else if (!device_ok) status = BOOT_NOT_FOUND;
@@ -489,10 +496,8 @@ static u64 network_service(u32 cpu, u64 now, bool tx, bool device_ok) {
             continue;
         }
         t->saved.rax = (u64)status;
-        if (cpu) {
-            remove_local_net_waiter(cpu);
-            net_note_local_wake();
-        }
+        remove_net_waiter(t);
+        if (cpu) net_note_local_wake();
         enqueue(t, !cpu);
     }
     return next;
@@ -502,24 +507,38 @@ u64 thread_network_service(u64 now, bool tx, bool device_ok) {
     return network_service(0, now, tx, device_ok);
 }
 
+bool thread_network_rx_ready(Space *space, u32 cpu) {
+    bool woke = false;
+    for (u64 waiters = queues[cpu].net_waiters; waiters; waiters &= waiters - 1) {
+        KernelThread *t = &threads[__builtin_ctzll(waiters)];
+        if (t->space != space) continue;
+        t->saved.rax = 0;
+        remove_net_waiter(t);
+        woke |= enqueue(t, false);
+    }
+    return woke;
+}
+
 void thread_network_poll(Cpu *cpu) {
     if (!thread_has_local_net_waiters(cpu->id)) return;
-    for (usize i = 0; i < THREADS; i++) {
-        const KernelThread *t = &threads[i];
-        if (!t->space || t->cpu != cpu->id || load_acquire(&t->state) != WAIT_NET || !t->local_net) continue;
-        net_arm();
-        u64 now = clock_ns();
-        net_distribute(NET_RX_BUDGET, false);
-        bool tx = net_tx_ready();
-        bool ok = net_service(now);
-        u64 at = network_service(cpu->id, now, tx, ok);
-        if (thread_ready(cpu->id) || !ok) return;
-        u64 device = net_deadline();
-        if (device && (!at || device < at)) at = device;
-        /* Link/config interrupts are still routed to the BSP. */
-        lapic_timer(at ? (at > now ? min_size(at - now, 50000000) : 1) : 50000000);
+    u64 now = clock_ns();
+    net_distribute(NET_RX_BUDGET, false);
+    net_arm();
+    bool tx = net_tx_ready();
+    bool ok = net_service(now);
+    u64 at = network_service(cpu->id, now, tx, ok);
+    if (!ok || !thread_has_local_net_waiters(cpu->id)) return;
+    /* A used descriptor can already be visible after rearming, with no new edge coming. */
+    if (net_rx_ready()) {
+        net_note_ap_repoll();
+        thread_kick(cpu->id);
         return;
     }
+    if (thread_ready(cpu->id)) return;
+    u64 device = net_deadline();
+    if (device && (!at || device < at)) at = device;
+    /* Link/config interrupts are still routed to the BSP. */
+    lapic_timer(at ? (at > now ? min_size(at - now, 50000000) : 1) : 50000000);
 }
 
 SysFrame *thread_network_wait(Cpu *cpu, SysFrame *frame, u64 deadline) {
@@ -528,10 +547,14 @@ SysFrame *thread_network_wait(Cpu *cpu, SysFrame *frame, u64 deadline) {
     t->saved.rax = 0;
     t->deadline = deadline;
     t->local_net = net_local_wait(t->space, cpu->id);
+    RunQueue *q = &queues[cpu->id];
+    u64 bit = net_waiter_bit(t);
+    if (q->net_waiters & bit) panic("duplicate network waiter");
+    q->net_waiters |= bit;
     if (t->local_net) {
-        u32 *count = &queues[cpu->id].local_net_waiters;
+        u32 *count = &q->local_net_waiters;
         store_release(count, load_relaxed(count) + 1);
-    }
+    } else boot_net_waiters |= bit;
     store_release(&t->state, WAIT_NET);
     if (!t->local_net) thread_kick(0);
     return after_thread(cpu);

@@ -378,6 +378,7 @@ make -C src/projects/kernel kernel-rtl8168-check
 
 # Kernel virtio-net + TCP/IP + Docs + churn tests in QEMU
 make -C src/projects/kernel kernel-net-check
+make -C src/projects/kernel kernel-net-ap-check
 make -C src/projects/kernel kernel-network-check
 make -C src/projects/kernel kernel-docs-check
 make -C src/projects/kernel kernel-churn-check
@@ -393,6 +394,13 @@ make OS=linux ARCH=x86_64 docs-tls-check
 
 ### 5.2 Reproducible Benchmarks
 
+- **Pinned AP receive wakes:** `make kernel-net-ap-check` boots four
+  QEMU vCPUs and sends 24 Ethernet bursts, each containing ten unmatched
+  UDP frames followed by a request for each of three pinned workers.
+  CPU 1 owns the single VirtIO RX queue. The test checks direct handoffs,
+  repolls beyond the receive budget, all 72 replies, and no leaked pages
+  when the guest shuts down. Its p99 is fixture round-trip time, not
+  HTTP latency or a hardware line-rate measurement.
 - **Kernel virtio-net regression comparison** (baseline vs. candidate image):
   ```sh
   node src/projects/kernel/tests/docs-network-bench.mjs \

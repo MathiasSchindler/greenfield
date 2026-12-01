@@ -68,7 +68,7 @@ Move from asymmetric multiprocessing (BSP does all I/O and allocation; APs run s
   - `BOOT_WAIT32`, `BOOT_WAKE_ONE`, `BOOT_WAKE_ALL`: atomic address wait/wake (futex table keyed by `(VmSpace, address)`), obeying the spurious-wakeup semantics in [threading.md](./threading.md#wait-and-wake).
 - [x] **Implement per-CPU runqueues and symmetric scheduling.** [Native threads](../src/projects/kernel/thread.c) use per-CPU queues, LAPIC preemption and IPI wakeups. The shell's legacy process/job interface retains its boot-CPU queue; shared kernel operations are serialized by a coarse lock.
 - [x] **Run the shared executor natively on Greenfield.** [The guest runtime](../src/system/greenfield/os_greenfield.c) runs `par_for` and `par_stream` across CPUs. GND no longer uses the AP RPC path; that path remains in the legacy query test fixture.
-- [x] **Support shared-nothing per-core I/O pinning.** A pinned thread can claim and steer a modern virtio-net MSI-X queue pair and own receive endpoints on its CPU. NVMe and hardware RSS are not implemented here.
+- [x] **Support per-core receive endpoints and I/O pinning.** A pinned thread can claim and steer a modern virtio-net MSI-X queue pair. Software receive dispatch can wake pinned endpoint owners on other CPUs directly, including workers that share one physical RX queue. This does not implement same-port flow steering, hardware RSS, or a BKL-free I/O path.
 
 **Done when:** `bench_parallel`, `bench_stream`, and multi-threaded `vm_commit`/`vm_decommit` stress tests pass on 4+ CPUs with zero page leaks and zero TLB-shootdown races, and multi-core `gnd` search scales *up* with core count instead of regressing behind single-core boot-CPU execution.
 

@@ -1474,9 +1474,16 @@ An application with network access can claim an available modern virtio
 RX/TX pair with `BOOT_NET_QUEUE` from a pinned thread. The queue's MSI-X
 vectors move to that CPU, its TX submissions select that pair, and frames
 for endpoints it binds are delivered to that event loop. AP-local queue
-interrupts service pinned waiters without a boot-CPU IPI. This does not
-program hardware RSS. Existing Docs, GND and shell
-network handling remains on the boot CPU unless an application opts in.
+interrupts service pinned waiters without a boot-CPU IPI. RX dispatch also
+makes a remote AP waiter runnable before sending it an IPI, even if that
+worker does not own a hardware queue. If an AP receive poll leaves RX
+descriptors pending, it rearms interrupts and schedules another bounded
+poll immediately instead of waiting for the 50 ms link/config fallback.
+`make kernel-net-ap-check` exercises three pinned endpoints on a single
+VirtIO RX queue over an isolated Ethernet stream. It reports reply
+latency, direct handoffs, and immediate repolls. This is not hardware RSS
+or same-port TCP steering; Docs, GND and the shell still handle network
+traffic on CPU 0.
 
 `make kernel-smp-check KERNEL_TIMEOUT=60` runs the guest `bench_parallel`
 and `bench_stream` binaries, a faulting worker, and the shared VM/TLB stress

@@ -1,4 +1,4 @@
-#include "kernel_boot.h"
+#include "../../../userland/commands.h"
 
 static const u8 guest_ip[4] = {10, 0, 2, 15};
 
@@ -122,6 +122,74 @@ static _Noreturn void hold_endpoint(void) {
 }
 
 static u32 pinned_done;
+
+enum { AP_RX_PORT = 19000, AP_RX_ROUNDS = 24, AP_RX_WORKERS = 3 };
+static u32 ap_rx_ready, ap_rx_done;
+
+static _Noreturn void serve_ap_rx(void *arg) {
+    u32 cpu = (u32)(usize)arg;
+    u8 mac[6], frame[BOOT_NET_FRAME_MAX];
+    if (boot_call(BOOT_CPU_ID, 0, 0) != cpu ||
+        boot_call(BOOT_NET_OPEN, (usize)mac, sizeof mac) ||
+        (cpu == 1 && boot_call(BOOT_NET_QUEUE, 0, 0)) ||
+        boot_call(BOOT_NET_BIND, BOOT_NET_ENDPOINT(BOOT_NET_UDP, AP_RX_PORT + cpu), 1))
+        boot_exit(1);
+    fetch_add(&ap_rx_ready, 1);
+    (void)boot_call(BOOT_WAKE_ONE, (usize)&ap_rx_ready, 0);
+    for (u32 i = 0; i < AP_RX_ROUNDS;) {
+        i64 n = boot_call(BOOT_NET_READ, (usize)frame, sizeof frame);
+        if (n < 0) boot_exit(1);
+        if (!n) {
+            if (boot_call(BOOT_NET_IDLE, BOOT_NET_NO_DEADLINE, 0)) boot_exit(1);
+            continue;
+        }
+        if (n != 44 || be16(frame + 12) != 0x0800 || frame[14] != 0x45 || frame[23] != 17 ||
+            be16(frame + 36) != AP_RX_PORT + cpu || frame[42] != i || frame[43] != cpu)
+            boot_exit(1);
+        for (u32 j = 0; j < 6; j++) {
+            u8 byte = frame[j];
+            frame[j] = frame[j + 6];
+            frame[j + 6] = byte;
+        }
+        u32 address = be32(frame + 26), port = be16(frame + 34);
+        put32(frame + 26, be32(frame + 30));
+        put32(frame + 30, address);
+        put16(frame + 34, AP_RX_PORT + cpu);
+        put16(frame + 36, port);
+        if (boot_call(BOOT_NET_WRITE, (usize)frame, (usize)n) != n) boot_exit(1);
+        i++;
+    }
+    fetch_add(&ap_rx_done, 1);
+    (void)boot_call(BOOT_WAKE_ONE, (usize)&ap_rx_done, 0);
+    for (;;) if (boot_call(BOOT_NET_IDLE, BOOT_NET_NO_DEADLINE, 0)) boot_exit(1);
+}
+
+static void check_ap_rx(void) {
+    i64 handoffs = boot_call(BOOT_NET_STATS, BOOT_NET_RX_HANDOFFS, 0);
+    i64 repolls = boot_call(BOOT_NET_STATS, BOOT_NET_AP_REPOLLS, 0);
+    if (handoffs < 0 || repolls < 0) boot_exit(1);
+    for (u32 cpu = 1; cpu <= AP_RX_WORKERS; cpu++) {
+        BootThread thread = {.entry = (usize)serve_ap_rx, .arg = cpu, .cpu = cpu};
+        if (boot_call(BOOT_THREAD_START, (usize)&thread, sizeof thread)) boot_exit(1);
+    }
+    u32 seen;
+    while ((seen = load(&ap_rx_ready)) != AP_RX_WORKERS)
+        (void)boot_call(BOOT_WAIT32, (usize)&ap_rx_ready, seen);
+    BOOT_PRINT("netprobe: AP receive burst ready\n");
+    while ((seen = load(&ap_rx_done)) != AP_RX_WORKERS)
+        (void)boot_call(BOOT_WAIT32, (usize)&ap_rx_done, seen);
+    i64 after_handoffs = boot_call(BOOT_NET_STATS, BOOT_NET_RX_HANDOFFS, 0);
+    i64 after_repolls = boot_call(BOOT_NET_STATS, BOOT_NET_AP_REPOLLS, 0);
+    if (after_handoffs < handoffs || after_repolls < repolls) boot_exit(1);
+    COMMAND_TEXT("netprobe: AP receive handoffs=");
+    command_decimal((u64)(after_handoffs - handoffs));
+    COMMAND_TEXT(" repolls=");
+    command_decimal((u64)(after_repolls - repolls));
+    COMMAND_TEXT("\n");
+    /* Leave live network waiters for process teardown to remove. */
+    if (boot_call(BOOT_SLEEP, 5, 0)) boot_exit(1);
+    BOOT_PRINT("netprobe: AP receive burst complete\n");
+}
 
 static u32 loan_phase;
 enum { LOAN_REGION = 2 * MiB };
@@ -283,6 +351,8 @@ static _Noreturn void serve_pinned(void *arg) {
 BOOT_MAIN void _start(const BootArgs *args) {
     if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"loan", 5))
         check_tx_loan();
+    else if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"ap-rx", 6))
+        check_ap_rx();
     else if (args->count == 2 && same((const u8 *)args->word[1], (const u8 *)"pinned", 7)) {
         BootCpuInfo info;
         if (boot_call(BOOT_CPU_INFO, (usize)&info, sizeof info)) boot_exit(1);

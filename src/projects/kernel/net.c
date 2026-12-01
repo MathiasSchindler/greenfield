@@ -110,8 +110,10 @@ bool net_local_wait(const Space *space, u32 cpu) {
     return cpu && nic->pinned && nic->pinned(space, cpu);
 }
 
-static u64 local_wakes;
+static u64 local_wakes, rx_handoffs, ap_repolls;
+
 void net_note_local_wake(void) { local_wakes++; }
+void net_note_ap_repoll(void) { ap_repolls++; }
 
 #ifdef UEFI_RTL8168_MSI
 bool net_msi_pending(void) { return rtl_selected() && rtl8168_irq_pending(); }
@@ -434,7 +436,10 @@ static i64 net_read(Space *space, usize out, usize capacity, usize *budget, bool
                 frame->observed_ns = observed;
 #endif
                 delivered = true;
-                if (was_empty && target != current_cpu()->id) thread_kick(target);
+                if (was_empty && target != current_cpu()->id) {
+                    if (target && thread_network_rx_ready(owner, target)) rx_handoffs++;
+                    thread_kick(target);
+                }
             }
         }
         if (!released) nic->rx_release();
@@ -744,6 +749,8 @@ i64 net_call(Space *current, u64 op, usize arg, usize len) {
         if (arg == BOOT_NET_TIMER_ARMS) return (i64)net_timer_arms;
         if (arg == BOOT_NET_IRQ_WAITS) return (i64)net_irq_waits;
         if (arg == BOOT_NET_LOCAL_WAKES) return (i64)local_wakes;
+        if (arg == BOOT_NET_RX_HANDOFFS) return (i64)rx_handoffs;
+        if (arg == BOOT_NET_AP_REPOLLS) return (i64)ap_repolls;
         if (arg == BOOT_NET_ENDPOINT_DROPS) return (i64)endpoint_drops;
         if (arg == BOOT_NET_IRQS) return (i64)(load_relaxed(&net_irqs) + virtio_net_stat(BOOT_NET_IRQS));
         return (i64)nic->stat(arg);

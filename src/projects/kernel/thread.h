@@ -28,6 +28,7 @@ bool thread_allows_call(const Cpu *cpu, u64 op);
 bool thread_pinned(const Cpu *cpu);
 bool thread_network_waiting(void);
 u64 thread_network_service(u64 now, bool tx, bool device_ok);
+bool thread_network_rx_ready(struct Space *space, u32 cpu);
 void thread_network_poll(Cpu *cpu);
 bool thread_has_local_net_waiters(u32 cpu);
 SysFrame *thread_network_wait(Cpu *cpu, SysFrame *frame, u64 deadline);

@@ -534,6 +534,10 @@ kernel-memory-check: $(IMAGE)
 kernel-net-check: $(IMAGE)
 	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/net-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
+.PHONY: kernel-net-ap-check
+kernel-net-ap-check: $(IMAGE)
+	node tests/net-ap-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
+
 kernel-network-check: $(IMAGE)
 	node tests/network-tools-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 
@@ -546,7 +550,7 @@ kernel-churn-check: $(IMAGE)
 kernel-docs-check: $(IMAGE)
 	KERNEL_NET_TX_FAULT=$(KERNEL_NET_TX_FAULT) node tests/docs-check.mjs "$(KERNEL_TIMEOUT)" "$(QEMU)" $(QEMU_ARGS) $(QEMU_STDIO)
 else
-kernel-net-check kernel-network-check kernel-docs-check kernel-memory-check kernel-churn-check:
+kernel-net-check kernel-net-ap-check kernel-network-check kernel-docs-check kernel-memory-check kernel-churn-check:
 	@printf '%s\n' 'This check requires KERNEL_BOOT=multiboot.' >&2; exit 2
 endif
 
@@ -689,7 +693,7 @@ $(BUILD)/shutdown.user.o: $(ROOT)/src/userland/shutdown/shutdown.c $(ROOT)/src/s
 $(BUILD)/probe_start.user.o: tests/probe.S Makefile | $(BUILD)
 	$(CC) $(TARGET) $(USER_SIMD) -c $< -o $@
 
-$(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
+$(BUILD)/netprobe.user.o: tests/netprobe.c $(ROOT)/src/userland/commands.h $(ROOT)/src/shared/base.h $(BOOT_HEADER) Makefile | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/probe.user.o $(BUILD)/memprobe.user.o $(BUILD)/blockprobe.user.o $(BUILD)/queryprobe.user.o $(BUILD)/queryworker.user.o: $(BUILD)/%.user.o: tests/%.c $(SHARED)/base.h $(BOOT_HEADER) Makefile | $(BUILD)
