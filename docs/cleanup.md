@@ -22,13 +22,13 @@ Do **not** take any claim in this file on faith. Code may have changed, an invar
 | C5 | CPU membership is published before loading the new root and removed after switching away. PTE changes are fenced before the shootdown samples membership. Per-CPU request/acknowledgement tickets prevent one invalidation from clearing a later one; mapping-lock and shootdown waiters service pending invalidations. VM churn, remote TLB and teardown tests pass through 16 TCG vCPUs. |
 | C6 | The claimed maskable-IPI gap is not present: the waiter checks state under the BKL with IF clear, and `STI` defers delivery through the following `HLT`. The exiting worker marks its state under the BKL and kicks CPU 0. The four-vCPU test repeatedly exits a process with live workers on all three APs and checks that all pages are reclaimed. |
 | C7 | Copy failure still retires a completed request. Reset now also clears NVMe token/owner state and the block lease. Both QEMU drivers pass repeated unmapped-destination collect checks and reap uncollected writes and flushes after process exit. Physical device fault handling remains unverified. |
-| C8 | Fixed-mapping futex parks/wakes, native AP dispatch/preemption, and interrupt-driven stops of native AP workers bypass the BKL. The stop path detaches from the VM before publishing completion. The SMP test verifies local stops on every AP and mixes futex contention, runqueue pressure, mapping churn, and both normal and faulted teardown; 144 KVM and 32 TCG mixed runs passed through 16 vCPUs. A prior five-run KVM comparison reduced 1,792 AP futex round trips from 38.88M to 10.33M median TSC ticks at 16 vCPUs. CPU 0 scheduling, legacy dispatch and network service, mutable-mapping futexes, page-table mutation and I/O still have BKL paths. HTTP/I/O scaling remains unmeasured. |
+| C8 | Fixed-mapping futex parks/wakes, native AP dispatch/preemption, and interrupt-driven stops of native AP workers bypass the BKL. The stop path detaches from the VM before publishing completion. The SMP test verifies local stops on every AP and mixes futex contention, runqueue pressure, mapping churn, and both normal and faulted teardown; 144 KVM and 32 TCG mixed runs passed through 16 vCPUs. A prior five-run KVM comparison reduced 1,792 AP futex round trips from 38.88M to 10.33M median TSC ticks at 16 vCPUs. Hot I/O paths (`BOOT_NET_BATCH`, `BOOT_NET_IDLE`, `net_distribute`, `net_tail_spans` DMA-loan translation, `BOOT_BLOCK_*`, `BOOT_RANDOM`), CPU 0 scheduling, legacy dispatch, mutable-mapping futexes, and I/O-space page-table mutation still take the BKL. HTTP/I/O scaling remains unmeasured. |
 | C9 | Pinned VirtIO waiters poll and rearm their owned receive queue. RX dispatch makes remote waiters runnable before the IPI; an AP receive wake can pass one FIFO turn when compute work is queued. Synchronous block completions now notify only CPUs waiting on their queue. Native async block waits that let the same event loop serve other requests remain open. |
 | C10 | NVMe uses up to 32 entries per I/O ring with 31 usable CIDs, each carrying its own token, deadline and DMA buffers. Completions are matched by CID, not submission order or exact SQ head. QEMU verifies queue saturation and reverse-order collection for 512-byte and 4 KiB namespaces; physical NVMe validation remains open. |
 | C11 | Copy-send capacity and the congestion-window cap are now 128 KiB. At 100 ms RTT on a 10 Mbit/s modeled link, the 23 KiB cap delivered 1.60 Mbit/s in the baseline 512 KiB transfer; the new 2 MiB run reached 6.90 Mbit/s copying and 3.05 Mbit/s with one 64 KiB loan at a time. The 1 Mbit/s loss fixture still passes. The 16 payload slots now commit about 1.64 MiB more for send buffers. |
 | C12 | `KERNEL_TCP_LARGE_POOLS=1` enables 512 connections, 256 payload slots and 1,024 TIME_WAIT entries with 16-bit indices. Payload pages commit on demand. The host test sustains 256 concurrent payloads across four rounds; the QEMU direct-Ethernet gate holds 224 Docs response payloads at once, checks that they drain, and serves a new request. |
 | C13 | TCP host checks and bounded sanitizer fuzzing remain local targets; the GitHub workflow was removed. A standalone direct-Ethernet Docs run served 1,800 requests at 600/s with zero resets, timeouts or shedding. A concurrent run shed one offer at the host fixture's pending-work limit, with no reset. The GND smoke test passed, but the independent packetdrill adapter and full Docs/GND concurrency matrix remain open. |
-| C14 | NVMe and modern VirtIO-net use separate, verified AMD-Vi requester domains. Current DMA addresses are in the low 64 MiB; VirtIO-net copies user TX tails in this profile rather than mapping user pages. Mapping and unmapping synchronously invalidate the domain. The QEMU AMD-Vi NVMe/Docs check and the independent out-of-domain xHCI write check pass. |
+| C14 | NVMe and modern VirtIO-net use separate, verified AMD-Vi requester domains. Current DMA addresses are capped to the low 64 MiB and at most two dynamic requesters; VirtIO-net and RTL8168H fall back to copying user TX tails under `UEFI_AMDVI` rather than mapping user pages. Mapping and unmapping synchronously invalidate the domain. The QEMU AMD-Vi NVMe/Docs check and the independent out-of-domain xHCI write check pass. Above-64-MiB I/O page tables, dynamic TX-loan mapping, Intel VT-d translation/IR, and physical testing remain open; server/prosumer NIC drivers are deferred until needed. |
 | C15 | NVMe and initial VirtIO MSI-X queue setup can fall back to another online CPU when the preferred APIC ID cannot be encoded. Explicit queue pinning still requires an exact route, and boot-CPU-only routes are unchanged. Interrupt remapping and high-ID physical validation remain open. |
 | C16 | Four-vCPU OVMF smoke and AMD-Vi checks pass. An initial physical UEFI boot reached the shell and passed the SMAP self-test. A full capture and a second hardware configuration remain open; see the [kernel README](../src/projects/kernel/README.md#physical-uefi-validation) for the capture procedure. |
 | C17 | The kernel README and RTL815x driver distinguish the browser-Wasm/WebUSB transport from the PCIe NIC track. |
@@ -36,9 +36,16 @@ Do **not** take any claim in this file on faith. Code may have changed, an invar
 | C19 | The native heap spans 124 TiB, the sorted reservation table supports 4,096 ranges, and worker stacks are 8 MiB with an unmapped guard. The worker slot limit is the kernel's supported CPU count (16). The shared scratch reservation is 16 GiB on guest and host. QEMU tests 1,536 simultaneous reservations and sparse cross-PML4 commits. Running the full memory conformance suite unchanged on the guest remains open. |
 | C20 | The guest build exceptions are documented in [memory.md](./memory.md), and baseline/CET work is tracked in Milestone 5. No hardening flag was enabled by this documentation change. |
 | C21 | A same-address renewal installed before the old expiry now preserves established IPv4 TCP connections. The host fixture also verifies genuine expiry and listener recovery. Renewal is still manual; automatic T1/T2 scheduling remains open. |
+| C22 | Open: all 32 CPU exception vectors share `ist = 1` (`trap_stack`), risking stack overwrite on nested faults or bare-metal `#NMI`/`#MC`; `#NMI`-in-`SWAPGS` window also needs audit. |
+| C23 | Open: UEFI boot requires GOP (blocking headless servers), calibrates TSC solely against legacy 8254 PIT, and locks the kernel to a fixed 32 MiB physical base and 3 MiB image ceiling. |
+| C24 | Open: SSH host/authorized keys are compiled into `.rodata`, TLS certs live in raw block images (and GND lacks TLS), `init` exit halts the host with no supervisor, NIC/NVMe fault stops are permanent, and `random.c` does not reseed after boot. |
+| C25 | Open: RTL8168H defaults to 1 ms polling with 32/64 rings and disabled checksum/VLAN/TSO offloads; `interrupt_wait` uses bare `HLT` without adaptive busy-poll/moderation; default TCP/server pools stay small. Server/prosumer NICs are deferred until needed. |
+| C26 | Open: NVMe completions are not integrated into the user `Io` event loop for cold GND reads, GND's detail cache is 2 MiB with 4 KiB snapshot sharing, and `nvme.c` rejects >1 controller, uses a coarse `mdts < 4` heuristic, rotates queues instead of pinning per CPU, and lacks timeout reset recovery. |
+| C27 | Open: current scope targets servers with up to 16 hardware threads (`BOOT_MAX_CPUS = 16`). Remaining operability work: `FXSAVE` -> `XSAVE`/AVX when needed, persistent/remote crash logs, hardware watchdog, online dataset/binary reload, and consolidating the combinatorial `KERNEL_*` build matrix. |
 
-Full BKL decomposition (C8), physical UEFI validation (C16), and per-core
-servers (C18) are still open. See the table for other remaining gates.
+Full BKL decomposition (C8), physical UEFI validation (C16), per-core servers
+(C18), and bare-metal readiness items (C22–C27) are still open. See the table
+for other remaining gates.
 
 ---
 
@@ -167,7 +174,7 @@ servers (C18) are still open. See the table for other remaining gates.
   - [vm.c](../src/projects/kernel/vm.c) (`VmSpace` page tables vs. already-locked `PageCache`/`pool_lock`)
   - [net.c](../src/projects/kernel/net.c) (`endpoints[]`, virtio queue pairs)
 - **Remaining issue:**
-  - CPU 0 scheduling, device I/O and mutable-mapping futexes still take the BKL. Native heap mutations in processes without network, block or shared-query capabilities can use an address-space lock. Device-capable processes retain the BKL while the DMA and mapping lifetime protocol is still shared.
+  - Hot I/O syscalls (`BOOT_NET_BATCH`, `BOOT_NET_IDLE`, `net_distribute`, `net_tail_spans` DMA-loan translation, `BOOT_BLOCK_READ` / `BOOT_BLOCK_SUBMIT` / `BOOT_BLOCK_COLLECT`, and `BOOT_RANDOM`), CPU 0 scheduling, and mutable-mapping futexes still take the BKL. Native heap mutations in processes without network, block or shared-query capabilities can use an address-space lock. Device-capable processes retain the BKL while the DMA and mapping lifetime protocol is still shared.
   - Lock order is BKL (if needed), one futex bucket, then one runqueue. A blocking caller publishes its intent before rereading the user word; the empty-wake fast path orders the caller's prior stores before testing the bucket. A native AP detaches before publishing a parked state and switches to the next worker's VM before publishing a preempted worker as ready. Teardown marks the space stopping before sweeping runqueues; racing native parks, wakes and preemptions check that flag under the same runqueue lock.
 - **Verify independently first:**
   - `cpuinfo` now snapshots per-CPU contended acquisitions and elapsed wait ticks. Waiters poll with shared reads before retrying the atomic acquisition; they still service TLB acknowledgements. The mixed SMP suite showed contention and passed at 1, 4 and 16 vCPUs, including six mixed teardown runs per SMP topology. The isolated AP preemption probe still acquired no BKL.
@@ -178,7 +185,7 @@ servers (C18) are still open. See the table for other remaining gates.
     1. **Per-`VmSpace` mapping lock** also for device- and query-capable spaces, after separating DMA/borrowed mappings from mutation. Compute-only native workers already use a local mapping lock, and the reservation table keeps its existing dedicated lock.
     2. **Per-bucket futex spinlocks** for `BOOT_WAIT32` / `BOOT_WAKE_ONE` / `BOOT_WAKE_ALL` (independent buckets avoid global serialization; a hot address and hash collisions still share a lock).
     3. **Per-CPU runqueue locks** in `thread.c` so timer preemptions and IPI wakeups do not contend globally.
-    4. **Per-queue NIC & NVMe locks** so pinned threads on CPU *k* calling `BOOT_NET_BATCH` / `BOOT_BLOCK_SUBMIT` / `BOOT_BLOCK_COLLECT` never touch a global lock.
+    4. **Per-queue NIC & NVMe locks** so pinned threads on CPU *k* calling `BOOT_NET_BATCH` / `BOOT_NET_IDLE` / `BOOT_BLOCK_SUBMIT` / `BOOT_BLOCK_COLLECT` never touch a global lock, plus **per-CPU CSPRNG state** so `BOOT_RANDOM` does not serialize on the BKL or a single ChaCha20 spinlock.
     5. Keep a narrow legacy lock only around the single-CPU shell/process/job/ramfs control plane.
   - Document the strict lock ordering hierarchy in code comments (and assert against lock inversion in debug/stress builds).
   - Verify multi-core HTTP/I/O throughput scales *up* when moving from 1 to 2+ pinned network/worker CPUs.
@@ -253,7 +260,8 @@ servers (C18) are still open. See the table for other remaining gates.
   - [amdvi.c](../src/projects/kernel/drivers/amdvi.c) (`amdvi_start`, `map_region`)
   - [drivers/virtio_net.c](../src/projects/kernel/drivers/virtio_net.c) (currently bypasses `dma.h`)
 - **Claimed issue:**
-  - Under `UEFI_AMDVI`, `dma_map()` unconditionally fails, and `amdvi.c` only supports static boot-time domains inside `PHYS_LOW_LIMIT` (64 MiB) with ≤ 2 regions per device. Consequently, NVMe + AMD-Vi cannot run together, and dynamic unmap + `INVALIDATE_IOMMU_PAGES` + `COMPLETION_WAIT` is not implemented.
+  - `amdvi.c` is limited to the low 64 MiB (`PHYS_LOW_LIMIT`) and at most two dynamic requester domains (`amdvi.c:31`), and `net.c` falls back to copying user TX tails whenever `UEFI_AMDVI` is enabled rather than dynamically mapping DMA-loaned user pages. Intel `DMAR` is parsed in `acpi.c`, but VT-d DMA translation and Interrupt Remapping are not configured.
+  - On the NIC side, only single-queue Realtek RTL8168H is supported on bare-metal PCIe; **note:** server/prosumer NIC drivers (e.g., Intel `I210`/`I225`/`I226` or `ixgbe`) will be added later as needed rather than blocking initial bring-up.
 - **Verify independently first:**
   - Check which drivers currently use `dma.h` vs. direct physical addresses (`virtio_blk.c`, `nvme.c`, `virtio_net.c`, `xhci.c`).
   - Verify whether `amdvi.c` needs 3-level or 4-level I/O page tables to map DMA buffers above 64 MiB (e.g., if `dma_alloc` ever allocates above `PHYS_LOW_LIMIT` or maps user-loaned TX pages).
@@ -386,3 +394,118 @@ servers (C18) are still open. See the table for other remaining gates.
 - **Target fix & done when:**
   - A server process (or a kernel-side or dedicated helper, by documented design) renews at T1 and rebinds at T2 without operator action, with an isolated-fixture test proving that established IPv4 connections survive a renewal.
   - The README describes the actual expiry behaviour.
+
+### C22. Separate exception IST stacks and harden `#NMI`/`#DF`/`#MC` entry
+
+- **Where to look:**
+  - [kernel.c](../src/projects/kernel/kernel.c) (`traps_init`, `kernel_trap`, `kernel_user_fault`, `kernel_lock`, `interrupt_wait`)
+  - [entry.S](../src/projects/kernel/entry.S) (`syscall_entry`, `.Luser_return`, `trap_common`)
+  - [cpu.h](../src/projects/kernel/cpu.h) (`Tss.ist[7]`, `Cpu.trap_stack`)
+- **Claimed issue:**
+  - `traps_init()` wires all 32 CPU exception vectors (`0..31`)—including `#PF` (14), `#GP` (13), `#DF` (8), `#NMI` (2), and `#MC` (18)—to the same `ist = 1` (`cpu->tss.ist[0] = cpu->trap_stack`).
+  - On a user fault, `kernel_user_fault()` executes on `trap_stack`, acquires `kernel_lock()` (which runs `sti; pause; cli`), and enters teardown paths that may sleep in `interrupt_wait()`. Any nested exception (`#PF` inside a user copy, `#DF`) or asynchronous bare-metal `#NMI`/`#MC` reloads `RSP = trap_stack` and overwrites the active fault handler frame.
+  - In `entry.S`, an `#NMI` landing in the 2-instruction `swapgs` window of `syscall_entry` or `.Luser_return` observes Ring-0 `CS` and skips `swapgs`; any `#NMI` also enters `kernel_trap()` and halts the host.
+- **Verify independently first:**
+  - Confirm `traps_init()` IST assignments and trace `kernel_user_fault()` through `process_exit_status()` / `thread_exit()` to see where interrupts are re-enabled on `trap_stack`.
+  - Check per-CPU stack allocations in `kernel.ld` and `vm_ap_stack()` for adding dedicated `#DF`/`#NMI`/`#MC` IST stacks with unmapped guard pages.
+- **Target fix & done when:**
+  - Ordinary synchronous exceptions (`#PF`, `#GP`, `#UD`, etc.) use `ist = 0` (the per-CPU kernel stack `tss.rsp[0]`), while `#DF`, `#NMI`, and `#MC` each use a separate dedicated IST stack.
+  - The `#NMI` entry path handles the `swapgs` window safely (reading/restoring `MSR_GS_BASE` rather than relying solely on `CS & 3`), and a regression test verifies nested fault safety without corrupting the outer frame.
+
+### C23. Remove bare-metal UEFI/firmware boot assumptions
+
+- **Where to look:**
+  - [loader.c](../src/system/uefi/loader.c) (`efi_main`, `load_kernel`)
+  - [uefi_platform.c](../src/projects/kernel/uefi_platform.c) (`uefi_framebuffer_map`, `lenovo_xhci_matches`)
+  - [kernel.c](../src/projects/kernel/kernel.c) (`uefi_clock_init`, `pit_tsc_sample`, `kernel_uefi_main`)
+  - [kernel.ld](../src/projects/kernel/kernel.ld) (`__image_end - __image_start <= 3M`)
+- **Claimed issue:**
+  - **Headless boot fails:** `efi_main()` and `uefi_framebuffer_map()` abort boot when UEFI GOP is absent (or exceeds the 64 MiB console aperture), blocking headless/rack servers without a display.
+  - **PIT-only TSC calibration:** `uefi_clock_init()` calibrates the TSC solely against legacy 8254 PIT ports (`0x42`/`0x43`/`0x61`) and panics on failure; modern UEFI servers may omit or clock-gate the legacy PIT.
+  - **Fixed load address and 3 MiB image ceiling:** `load_kernel()` calls `AllocateAddress` at fixed `UEFI_KERNEL_BASE` (`32 MiB`) and fails if firmware reserves that range, while `kernel.ld` caps kernel + embedded ELFs + static DMA `.bss` at `3 MiB`.
+  - **APIC IDs `>= 255`:** MSI/MSI-X routing rejects `apic_id >= 255` without IOMMU Interrupt Remapping (tracked in C15).
+- **Verify independently first:**
+  - Boot a QEMU OVMF VM without `-device VGA` to confirm the exact GOP failure point in `loader.c` and `kernel_uefi_main()`.
+  - Inspect CPUID `0x15`/`0x16` and ACPI FADT/HPET availability on target physical hardware and OVMF.
+- **Target fix & done when:**
+  - UEFI boot succeeds without GOP (using serial/network logging and skipping framebuffer setup cleanly).
+  - TSC calibration tries CPUID `0x15`/`0x16` and ACPI PM Timer / HPET before falling back to PIT.
+  - The UEFI loader allocates relocatable kernel memory dynamically (coordinating with Milestone 5 KASLR) and lifts the rigid 3 MiB image ceiling.
+
+### C24. Harden credential lifecycle, service resilience, and CSPRNG reseeding
+
+- **Where to look:**
+  - [ssh_keys.S](../src/userland/sshd/ssh_keys.S), [sshd.c](../src/userland/sshd/sshd.c)
+  - [io_greenfield.c](../src/system/greenfield/io_greenfield.c) (`docs.chain.der` / `docs.key.der` raw block layout), [gnd/server.c](../src/projects/gnd/server.c)
+  - [process.c](../src/projects/kernel/process.c) (`process_exit_status`)
+  - [nvme.c](../src/projects/kernel/drivers/nvme.c) (`fail`), [rtl8168.c](../src/projects/kernel/drivers/rtl8168.c)
+  - [random.c](../src/projects/kernel/random.c) (`random_init`, `random_user`)
+- **Claimed issue:**
+  - **Image-baked and raw-block credentials:** `ssh_keys.S` compiles the SSH host private key (`host.der`) and authorized public key into `.rodata`, TLS certs/keys for Docs live in a static raw block image without rotation/reload, and GND has no TLS path.
+  - **No service supervision or device recovery:** Exiting `init` panics or halts the machine with no automatic service restart, and NVMe/RTL8168H timeout or DMA-stop failures permanently disable the device instead of resetting and reinitializing it.
+  - **No periodic CSPRNG reseed:** `random.c` seeds ChaCha20 once at boot under a global lock with no periodic reseeding over long bare-metal uptimes (extends C3).
+- **Verify independently first:**
+  - Trace what happens when Docs/GND crashes or exits on bare metal, and verify whether `nvme.c` / `rtl8168.c` have any controller-reinit path after a timeout.
+  - Check whether GND should terminate TLS directly or run behind a documented TLS terminator on bare metal.
+- **Target fix & done when:**
+  - SSH host/authorized keys and TLS certificates are provisioned per host and rotatable without rebuilding the kernel image (and GND's TLS posture is implemented or explicitly documented).
+  - A minimal supervisor restarts crashed services cleanly, NIC/NVMe drivers support bounded reset-and-reinitialize recovery (keeping DMA quarantine when stop cannot be confirmed), and `random.c` periodically mixes fresh hardware entropy.
+
+### C25. Improve bare-metal network dataplane latency and throughput
+
+- **Where to look:**
+  - [rtl8168.c](../src/projects/kernel/drivers/rtl8168.c) (`TX_COUNT`, `RX_COUNT`, `CPLUS`, MSI/polling paths)
+  - [kernel.c](../src/projects/kernel/kernel.c) (`interrupt_wait`)
+  - [tcp_greenfield.c](../src/system/greenfield/tcp_greenfield.c) (default `CONNECTIONS = 48`, `BUFFERS = 16`, `KERNEL_TCP_LARGE_POOLS`)
+  - [gnd/server.c](../src/projects/gnd/server.c) (`CONNECTIONS = 6`, `--loops=N`), [docs/server/server.c](../src/projects/docs/server/server.c) (8-client table)
+  - [src/projects/kernel/docs/network.md](../src/projects/kernel/docs/network.md)
+- **Claimed issue:**
+  - RTL8168H defaults to 1 ms polling unless `KERNEL_RTL8168_MSI=1` is set, uses small compile-time rings (`32` TX / `64` RX), and disables RX checksum/VLAN offload with no TSO/LSOv2.
+  - `interrupt_wait()` drops directly into `sti; hlt; cli` without a short adaptive busy-poll or `MWAIT`/C-state policy, risking tens of microseconds of C-state wakeup latency under intermittent bare-metal traffic, and lacks NAPI-style adaptive interrupt moderation under bursts.
+  - Default TCP and server pools remain lab-sized (`48` TCP connections / `16` payload buffers; `6` guest GND connections; `8` Docs clients), and per-core shared-nothing loops (`C18`) are not yet the default.
+  - **Note:** Adding server/prosumer multi-queue NIC drivers (e.g., Intel `I210`/`I225`/`I226`, `ixgbe`) is explicitly deferred until needed.
+- **Verify independently first:**
+  - Benchmark RTL8168H MSI vs polling, larger rings, and checksum/TSO offloads on bare metal per [network.md](../src/projects/kernel/docs/network.md), measuring p50/p99/p999 RTT and `bad_checksums == 0`.
+  - Measure bare-metal idle-wake latency (`HLT` vs bounded busy-poll / `MWAIT`) on the target CPU.
+- **Target fix & done when:**
+  - Bare-metal profiles default to MSI with appropriately sized rings, verified RX/TX checksum (and where supported, TSO/LSOv2) offloads, and tuned adaptive interrupt moderation / bounded busy-poll.
+  - Production server profiles default to scaled TCP/server connection pools (`KERNEL_TCP_LARGE_POOLS=1`, higher GND/Docs client limits) and per-core loops (`C18`).
+
+### C26. Integrate async NVMe completions and scale bibliographic dataset caching
+
+- **Where to look:**
+  - [nvme.c](../src/projects/kernel/drivers/nvme.c) (controller discovery, `mdts`, queue selection, `fail`, `block_read` / `block_submit` / `block_collect`)
+  - [gnd/reader.c](../src/projects/gnd/reader.c) (256 × 8 KiB detail cache, synchronous cold reads)
+  - [vm.c](../src/projects/kernel/vm.c) (`vm_share_snapshot` 4 KiB page walk)
+  - [io_greenfield.c](../src/system/greenfield/io_greenfield.c)
+- **Claimed issue:**
+  - Cold detail reads in `gnd/reader.c` still block their event loop synchronously, and the direct-mapped detail cache is only `256 × 8 KiB` (`2 MiB`) unless `--ram` preloads the whole dataset.
+  - `nvme.c` fails if more than one NVMe controller is present, selects only one namespace, uses a coarse `mdts && mdts < 4` transfer-size heuristic instead of deriving the limit from `CAP.MPSMIN` and `MDTS`, rotates queues round-robin rather than submitting to the local CPU's queue, and permanently fails the controller on timeout instead of resetting/reinitializing.
+  - `vm_share_snapshot()` maps sealed pages at 4 KiB granularity rather than using 2 MiB huge pages where aligned, increasing TLB pressure on large bibliographic snapshots.
+- **Verify independently first:**
+  - Confirm `nvme.c` `MDTS`/`CAP.MPSMIN` math against the NVMe specification and test multi-controller/multi-namespace enumeration in QEMU.
+  - Measure warm-request p99 latency on the same GND loop while a throttled cold read is in flight.
+- **Target fix & done when:**
+  - NVMe completions wake the user-space `Io` event loop alongside network events so cold reads do not stall warm HTTP requests on the same core.
+  - `nvme.c` tolerates multiple controllers/namespaces, computes max transfer size from `CAP.MPSMIN` + `MDTS`, pins submissions to the local CPU queue, and recovers cleanly from timeouts.
+  - GND's detail cache is sized appropriately for server RAM (or backed by 2 MiB huge-page read-only mappings).
+
+### C27. Bare-metal operability, `XSAVE`/AVX, and scheduler scope
+
+- **Where to look:**
+  - [src/projects/kernel/Makefile](../src/projects/kernel/Makefile) (combinatorial `KERNEL_*` guards blocking UEFI + GND + NVMe + TLS + PCIe NIC)
+  - [kernel.c](../src/projects/kernel/kernel.c) (`log_byte` 64-line RAM ring, `cpu_init` SIMD setup)
+  - [process.c](../src/projects/kernel/process.c) (`fxsave64`/`fxrstor64`)
+  - [scheduler.c](../src/projects/kernel/scheduler.c), [thread.c](../src/projects/kernel/thread.c) (5 ms quantum, 64 thread slots, `BOOT_MAX_CPUS = 16`)
+- **Claimed issue:**
+  - **Target CPU scope:** At the moment, the focus is servers with **up to 16 hardware threads**, so `BOOT_MAX_CPUS = 16` is sufficient for now. Revisit the 16-CPU cap, 64-thread limit, and 5 ms preemption quantum only if >16-thread servers or mixed non-pinned workloads become targets.
+  - **Build-matrix fragmentation:** 30+ combinatorial `KERNEL_*` flags and mutually exclusive Makefile guards currently forbid building a single UEFI bare-metal image combining GND, NVMe, TLS, and PCIe networking (and couple RTL8168H to hardcoded Lenovo xHCI).
+  - **SIMD/AVX:** Optional user SIMD uses legacy 512-byte `FXSAVE`/`FXRSTOR` (SSE2 + AES-NI/PCLMULQDQ); there is no `XSAVE`/`XRSTOR` path for AVX2/AVX-512.
+  - **Bare-metal operations:** Diagnostics rely on a 64-line RAM `dmesg` ring with no persistent/remote crash dump; there is no hardware watchdog (ACPI WDAT/TCO) to auto-reboot a wedged host; and updating datasets or binaries requires reflashing/rebooting. (Automatic DHCP renewal is tracked in C21; packetdrill and shared-loop IPv6/link recovery in C13/C18.)
+- **Verify independently first:**
+  - Audit the `Makefile` guards for `KERNEL_GND`, `KERNEL_DOCS_TLS`, `KERNEL_DOCS_NVME`, and `KERNEL_UEFI_RTL8168_NET` to identify which restrictions are real technical dependencies versus stale prototype guards.
+  - Check ACPI WDAT / chipset watchdog availability on the bare-metal test host.
+- **Target fix & done when:**
+  - A single supported UEFI bare-metal profile builds and boots `GND` (or `Docs`) + `NVMe` + `TLS` + PCIe NIC without hardcoded Lenovo xHCI dependencies.
+  - Crash logs survive reboot or ship remotely, a hardware watchdog guards against silent hangs, and datasets/binaries can be updated without reflashing.
+  - Optional `XSAVE`/`XRSTOR` support is added if and when bibliographic search or crypto workloads adopt AVX2/AVX-512.
